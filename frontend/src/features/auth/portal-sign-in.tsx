@@ -23,7 +23,7 @@ export function PortalSignIn({ leave = leaveForPortal }: { leave?: (url: string)
   const [status, setStatus] = useState<Status>('idle')
   const [error, setError] = useState<ErrorCode | ''>('')
   const action = useRef<HTMLButtonElement>(null)
-  const returnTo = publicDestination(params.get('returnTo'))
+  const [returnTo] = publicDestination(params.get('returnTo')).split('#', 1)
   useEffect(() => {
     if (status === 'failed' || (status === 'idle' && navigationState?.fromPortalCallback)) {
       action.current?.focus()

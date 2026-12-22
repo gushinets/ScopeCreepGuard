@@ -1,12 +1,14 @@
 """Portal-delegated entry, callback, session read and logout."""
 
+import hmac
+import re
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request
-from scope_guard.domain.auth.portal import CALLBACK_PATH, local_destination
+from scope_guard.domain.auth.portal import CALLBACK_PATH, SESSION_TOKEN, digest, local_destination
 from scope_guard.services.activity.context import browser_key
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
 from scope_guard.services.auth.use_cases import AuthService
@@ -36,6 +38,9 @@ router = APIRouter(
 AuthDependency = Annotated[AuthService, Depends(auth_service)]
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 ENTRY_PATH = "/login"
+LOGOUT_RETRY = "scg_logout_retry"
+LOGOUT_PATH = "/api/auth/logout"
+RETRY_SECONDS = 600
 CODE_SCHEMA = {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "writeOnly": True}
 START_REQUEST = {
     "requestBody": {
@@ -136,14 +141,52 @@ async def me(request: Request, service: AuthDependency):
     return JSONResponse({"user": await service.owner(token)}, headers=NO_STORE)
 
 
+def retry_signature(secret: bytes, reference: str) -> str:
+    return hmac.digest(secret, f"logout:{reference}".encode(), "sha256").hex()
+
+
+def retry_session(request: Request, secret: bytes) -> str | None:
+    value = request.cookies.get(LOGOUT_RETRY, "")
+    if not secret or not re.fullmatch(r"[a-f0-9]{64}\.[0-9]{1,12}\.[a-f0-9]{64}", value):
+        return None
+    reference, signature = value.rsplit(".", 1)
+    if not hmac.compare_digest(signature, retry_signature(secret, reference)):
+        return None
+    session_hash, deadline = reference.split(".")
+    return session_hash if int(deadline) > request.app.state.clock() else None
+
+
 @router.post("/logout", response_model=OkResponse)
 async def logout(request: Request, service: AuthDependency):
+    settings = request.app.state.settings
+    secret = settings.auth_secret.get_secret_value().encode() if settings.auth_secret else b""
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    retry_hash = retry_session(request, secret)
     try:
-        await service.logout(request.cookies.get(SESSION_COOKIE_NAME), browser_key.get())
+        await service.logout(token, browser_key.get(), retry_hash)
     except Exception:
-        # The browser session always ends; a server-side failure is reported, not hidden.
         response = JSONResponse({"error": ErrorCode.request_failed.value}, 503, headers=NO_STORE)
+        if secret and token and SESSION_TOKEN.fullmatch(token):
+            # A browser restart can change scg_browser. Keep only a signed revocation reference.
+            reference = f"{digest(token)}.{int(request.app.state.clock()) + RETRY_SECONDS}"
+            response.set_cookie(
+                LOGOUT_RETRY,
+                f"{reference}.{retry_signature(secret, reference)}",
+                max_age=RETRY_SECONDS,
+                path=LOGOUT_PATH,
+                secure=settings.production,
+                httponly=True,
+                samesite="strict",
+            )
     else:
         response = JSONResponse({"ok": True}, headers=NO_STORE)
+        if LOGOUT_RETRY in request.cookies:
+            response.delete_cookie(
+                LOGOUT_RETRY,
+                path=LOGOUT_PATH,
+                secure=settings.production,
+                httponly=True,
+                samesite="strict",
+            )
     session_cookie(response, request, "", 0)
     return response

@@ -11,9 +11,12 @@ export function adoptHistoryState() {
 
 /** Only application destinations may be resumed after authentication. */
 export function publicDestination(value: string | null | undefined): string {
-  if (!value || !value.startsWith('/') || value.startsWith('//') || /[\\\r\n]/.test(value)) return '/'
+  if (!value || !value.startsWith('/') || value.startsWith('//') || /[\\\p{Cc}]/u.test(value)) return '/'
   const url = new URL(value, 'https://same-origin.test')
   if (url.origin !== 'https://same-origin.test' || !(/^\/(?:projects(?:\/new|\/[^/]+\/edit)?|history|drafts|check)?$/.test(url.pathname)) || /(?:token|userId|password)=/i.test(url.search + url.hash)) return '/'
+  for (const key of url.searchParams.keys()) {
+    if (/^(token|userId|password)$/i.test(key)) return '/'
+  }
   return `${url.pathname}${url.search}${url.hash}`
 }
 

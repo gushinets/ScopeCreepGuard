@@ -21,7 +21,7 @@ export function ProtectedWorkspace() {
   const t = useTranslations()
   if (loading) return <main className="p-10" role="status">{t('workspace.loadingTitle')}</main>
   if (error && !user) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
-  if (!user) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname + location.search + location.hash)}`} replace />
+  if (!user) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`} replace />
   return <OnboardingProvider key={user.id}><WorkspaceProvider key={user.id}><WorkspaceLayout /></WorkspaceProvider></OnboardingProvider>
 }
 
