@@ -293,6 +293,7 @@
     "requestFailed": "The request failed. Please try again.",
     "authServiceUnavailable": "Unable to reach the auth service. Please try again.",
     "logoutFailed": "We couldn’t confirm sign-out. Try again to end your session.",
+    "logoutUnconfirmed": "We couldn’t confirm sign-out. Try again to check which session is active.",
     "workspaceLoadFailed": "Unable to load your workspace. Please refresh the page.",
     "saveProjectFailed": "Unable to save this project.",
     "analysisUnavailable": "Analysis is temporarily unavailable. Please try again later.",

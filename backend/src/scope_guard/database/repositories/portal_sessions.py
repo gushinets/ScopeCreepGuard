@@ -68,14 +68,14 @@ class PortalSessions:
         verifier: str,
         return_to: str,
         now: datetime,
-    ) -> None:
+    ) -> UUID:
         """Replace this browser's pending attempt; the state itself is never stored."""
         await self.cancel_attempts(browser_hash, now)
-        await self.session.execute(
+        attempt_id = await self.session.scalar(
             text(
                 "INSERT INTO portal_login_attempts(browser_key_hash,state_hash,code_challenge,"
                 "code_verifier,return_to,created_at,expires_at) "
-                "VALUES(:browser,:state,:challenge,:verifier,:return_to,:now,:expires)"
+                "VALUES(:browser,:state,:challenge,:verifier,:return_to,:now,:expires) RETURNING id"
             ),
             {
                 "browser": browser_hash,
@@ -87,6 +87,7 @@ class PortalSessions:
                 "expires": now + ATTEMPT_TTL,
             },
         )
+        return attempt_id
 
     async def _lock_browser(self, browser_hash: str) -> None:
         # Serialize starts even when there is no previous attempt to lock.
@@ -134,18 +135,29 @@ class PortalSessions:
             {"now": now, "browser": browser_hash},
         )
 
-    async def current_attempt(self, browser_hash: str, state: str, now: datetime) -> bool:
-        # Logout or a newer start removes spent attempts, including in-flight exchanges.
-        return (
-            await self.session.scalar(
-                text(
-                    "SELECT true FROM portal_login_attempts WHERE browser_key_hash=:browser "
-                    "AND state_hash=:state AND consumed_at IS NOT NULL AND expires_at>:now "
-                    "FOR UPDATE"
-                ),
-                {"browser": browser_hash, "state": digest(state), "now": now},
-            )
-            is True
+    async def current_attempt(self, browser_hash: str, state: str, now: datetime) -> UUID | None:
+        # Serialize publication with start, logout and retry, after the Portal call.
+        await self._lock_browser(browser_hash)
+        return await self.session.scalar(
+            text(
+                "SELECT id FROM portal_login_attempts WHERE browser_key_hash=:browser "
+                "AND state_hash=:state AND consumed_at IS NOT NULL AND expires_at>:now "
+                "FOR UPDATE"
+            ),
+            {"browser": browser_hash, "state": digest(state), "now": now},
+        )
+
+    async def revoke_attempt(self, browser_hash: str, attempt_id: UUID) -> None:
+        """Revoke one attempt whether pending, in flight or already published."""
+        await self._lock_browser(browser_hash)
+        params = {"browser": browser_hash, "id": attempt_id}
+        await self.session.execute(
+            text("DELETE FROM portal_login_attempts WHERE browser_key_hash=:browser AND id=:id"),
+            params,
+        )
+        await self.session.execute(
+            text("DELETE FROM portal_sessions WHERE browser_key_hash=:browser AND id=:id"),
+            params,
         )
 
     async def close_browser(self, browser_hash: str) -> None:
@@ -157,6 +169,7 @@ class PortalSessions:
     async def open_session(
         self,
         *,
+        attempt_id: UUID,
         session_hash: str,
         browser_hash: str,
         credential: PortalCredential,
@@ -170,12 +183,14 @@ class PortalSessions:
     ) -> None:
         await self.session.execute(
             text(
-                "INSERT INTO portal_sessions(browser_key_hash,session_hash,portal_token,user_id,"
+                "INSERT INTO portal_sessions(id,browser_key_hash,session_hash,portal_token,user_id,"
                 "consumer_id,tenant_id,region,portal_user_id,created_at,expires_at) "
-                "VALUES(:browser,:hash,:token,:owner,:consumer,:tenant,:region,:portal_user,:now,:expires)"
+                "VALUES(:id,:browser,:hash,:token,:owner,:consumer,:tenant,"
+                ":region,:portal_user,:now,:expires)"
             ),
             {
                 "browser": browser_hash,
+                "id": attempt_id,
                 "hash": session_hash,
                 "token": credential.value,
                 "owner": user_id,

@@ -19,6 +19,7 @@ from scope_guard_api.errors import (
     json_error,
 )
 from scope_guard_api.origin import OriginMiddleware
+from scope_guard_api.routes.auth import auth_failure
 from scope_guard_api.routes.auth import router as auth_router
 from scope_guard_api.routes.drafts import router as drafts_router
 from scope_guard_api.routes.evaluations import router as evaluations_router
@@ -84,11 +85,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
 
     @application.exception_handler(AuthError)
     async def auth_error(_request, error: AuthError):
-        # Entry answers and every refusal stay uncached; a dependency may ask for a retry.
-        headers = {"Cache-Control": "no-store"}
-        if error.retry_after is not None:
-            headers["Retry-After"] = str(error.retry_after)
-        return JSONResponse({"error": ErrorCode(error.code).value}, error.status, headers=headers)
+        return auth_failure(error)
 
     @application.exception_handler(ProjectError)
     async def project_error(_request, error: ProjectError):

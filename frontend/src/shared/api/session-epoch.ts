@@ -1,17 +1,31 @@
-/** Owner epoch: a refusal that belongs to an earlier owner never ends the current session. */
+/** A repeat sign-in replaces the requests, while the same owner's workspace survives. */
 let epoch = 0
 let owner: string | undefined
+let target: string | undefined
+let workspace = new AbortController()
 let requests = new AbortController()
+
+function suspend() {
+  epoch += 1
+  requests.abort()
+}
 
 export const sessionEpoch = {
   current: () => epoch,
   owner: () => owner,
-  signal: () => requests.signal,
-  advance: (id?: string) => {
-    requests.abort()
+  target: () => target,
+  signal: () => workspace.signal,
+  requestSignal: () => requests.signal,
+  suspend,
+  advance: (id?: string, selector?: string) => {
+    suspend()
+    if (!id || id !== owner) {
+      workspace.abort()
+      workspace = new AbortController()
+    }
     requests = new AbortController()
     owner = id
-    epoch += 1
+    target = selector
     return epoch
   },
 }

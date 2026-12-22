@@ -9,14 +9,17 @@ id and a clock; no transport or persistence type crosses this boundary.
 - `start(browser_hash, return_to)` requires a configured Portal and database. It
   purges expired records, cancels this browser's pending attempt and stores one
   short-lived attempt: hashed state, PKCE challenge, private verifier and a local
-  `return_to`. The state itself is never stored. It returns the authorize URL built
-  by the Portal client.
+  `return_to`. The state itself is never stored. It returns the authorize URL and
+  the attempt ID. The API keeps that ID in a logout-only HttpOnly cookie so a
+  failed database transaction can still identify the attempt.
 - `callback(browser_hash, code, state, previous_token)` refuses anything that is
   not the product's own 43-character code and state before touching a dependency.
   It spends the attempt atomically and commits before any Portal call, so a lost
   answer never retries the exchange. Only after exchange and introspection does
   it resolve or create the owner, create the profile for a new owner, record the
-  policy revision floor and open a server session. Recording browser activity
+  policy revision floor and open a server session. Publication takes the same
+  browser lock as start and logout. The session inherits the attempt UUID
+  and uses a separate random credential. Recording browser activity
   and replacing the previous session share a savepoint. If either fails, the
   previous session remains usable and the attempt stays spent. The verified
   policy revision for an existing owner survives rollback of the login writes.
@@ -26,12 +29,16 @@ id and a clock; no transport or persistence type crosses this boundary.
   protected request introspects again. An expired delegation or revoked parent
   closes the session. A dependency failure keeps the session and denies access
   with a retry hint. An invalid code is a login refusal only during exchange.
-- `logout(token, browser_hash)` ends the current session and this browser's
-  pending attempt without calling the Portal.
-- `retry_logout(session_hash)` revokes only the session identified by a signed
-  HttpOnly cookie. The cookie covers the 30-minute maximum V2 delegation
-  lifetime. Each tab sends its original `X-SCG-Logout-Target` selector, so
-  retries leave newer sessions and pending login attempts alone.
+- `logout(token, browser_hash)` cancels this browser's pending and in-flight
+  attempts without calling the Portal. Session deletion uses a savepoint so
+  its failure can still commit the cancellation.
+- `retry_logout(session_hash, browser_hash, attempt_id)` receives the original
+  scope from a signed HttpOnly cookie valid for the 30-minute maximum V2
+  delegation lifetime. Under the browser lock it removes the original attempt
+  and any session that attempt published, then closes the original session.
+  Later sign-ins have distinct IDs even at the same clock tick. Each tab
+  selects its own retry with `X-SCG-Logout-Target`. This selector grants no
+  access and is available even when introspection is temporarily unavailable.
 
 ## Failures
 

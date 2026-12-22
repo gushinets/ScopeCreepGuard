@@ -15,7 +15,7 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     !new URL(path, 'https://same-origin.test').pathname.startsWith('/api/')) {
     throw new ApiClientError(ERROR_CODES.requestFailed, 0)
   }
-  // The owner epoch is fixed when the request starts, so a late refusal is attributed to that owner.
+  // Capture the particular sign-in, even when its replacement has the same owner.
   const epoch = sessionEpoch.current()
   const protectedRequest = !path.startsWith('/api/auth/') && path !== '/api/locale'
   const owner = sessionEpoch.owner()
@@ -23,7 +23,8 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     const headers = new Headers(init?.headers)
     headers.set('X-SCG-Owner', owner)
     // Fetch resolves before downloads finish. Cancel body reads on owner changes too.
-    const session = sessionEpoch.signal()
+    const session = sessionEpoch.requestSignal()
+    session.throwIfAborted()
     const signal = init?.signal ? AbortSignal.any([init.signal, session]) : session
     init = { ...init, headers, signal }
   }
@@ -31,7 +32,7 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
   if (protectedRequest && response.ok && epoch !== sessionEpoch.current()) {
     throw new DOMException('Session changed', 'AbortError')
   }
-  if (response.status === 401 && protectedRequest && typeof window !== 'undefined') {
+  if (response.status === 401 && protectedRequest && epoch === sessionEpoch.current() && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('scg:session-expired', { detail: { epoch } }))
   }
   if (!response.ok) {

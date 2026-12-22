@@ -87,12 +87,16 @@ def test_start_binds_one_browser_attempt_and_returns_the_authorize_page(disposab
             assert set(response.json()) == {"authorizeUrl"}
             assert response.headers["cache-control"] == "no-store"
             assert response.headers["referrer-policy"] == "no-referrer"
-            assert response.headers["set-cookie"] == (
+            assert (
                 f"scg_browser={client.cookies['scg_browser']}; HttpOnly; Path=/; SameSite=lax"
-            )
+            ) in response.headers.get_list("set-cookie")
             params = authorize_params(response)
             assert stand.double.calls == []
             attempt = await stand.one("SELECT * FROM portal_login_attempts")
+            assert (
+                f"scg_login_attempt={attempt['id'].hex}; HttpOnly; "
+                "Path=/api/auth/logout; SameSite=strict"
+            ) in response.headers.get_list("set-cookie")
             assert attempt["browser_key_hash"] == stand.browser_hash(client)
             assert attempt["state_hash"] == digest(params["state"])
             assert attempt["code_challenge"] == params["code_challenge"]
@@ -1074,6 +1078,133 @@ def test_logout_ends_the_session_and_late_answers_cannot_restore_access(
     asyncio.run(exercise())
 
 
+def test_unavailable_me_keeps_only_the_logout_selector(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            login = await stand.login(client, stand.double.account())
+            header = "X-SCG-Logout-Target"
+            stand.double.fail_next(INTROSPECT_PATH, status=503, retry_after=7)
+            outage = await client.get("/api/auth/me")
+            assert outage.status_code == 503
+            assert outage.json() == {"error": "errors.portalUnavailable"}
+            assert outage.headers["retry-after"] == "7"
+            assert outage.headers["cache-control"] == "no-store"
+            assert "set-cookie" not in outage.headers
+            assert outage.headers[header] == login.headers[header]
+            assert await stand.scalar(SESSIONS) == 1
+            replacement = await stand.login(client, stand.double.account())
+            stale = await client.post("/api/auth/logout", headers={header: outage.headers[header]})
+            assert stale.status_code == 400
+            assert (await client.get("/api/auth/me")).json()["user"] == replacement.json()["user"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failure", ["close_session", "cancel_attempts"])
+@pytest.mark.parametrize("order", ["pending", "during_exchange", "before_retry"])
+def test_logout_covers_the_original_attempt_across_failures(
+    disposable_url, monkeypatch, failure, order
+):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            signed_in = await stand.login(client, account)
+            header = "X-SCG-Logout-Target"
+            headers = {header: signed_in.headers[header]}
+            started = await stand.start(client)
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+            reached, release = asyncio.Event(), asyncio.Event()
+
+            async def delay(path):
+                if path == INTROSPECT_PATH:
+                    stand.double.on_answer = None
+                    reached.set()
+                    await release.wait()
+
+            async def callback():
+                return await client.post("/api/auth/callback", json={"code": code, "state": state})
+
+            async def fail(self, *args, **kwargs):
+                raise RuntimeError("synthetic transaction failure")
+
+            if order != "pending":
+                stand.double.on_answer = delay
+                task = asyncio.create_task(callback())
+                await asyncio.wait_for(reached.wait(), timeout=2)
+            with monkeypatch.context() as patch:
+                patch.setattr(PortalSessions, failure, fail)
+                failed = await client.post("/api/auth/logout", headers=headers)
+            assert failed.status_code == 503
+            assert "scg_session" not in client.cookies
+            if order == "before_retry":
+                release.set()
+                result = await task
+                if failure == "cancel_attempts":
+                    assert result.status_code == 200
+                    assert (await client.get("/api/auth/me")).status_code == 200
+            retry = await client.post("/api/auth/logout", headers=headers)
+            if order == "during_exchange":
+                release.set()
+                result = await task
+            elif order == "pending":
+                result = await callback()
+            assert retry.status_code == 200
+            if order != "before_retry" or failure == "close_session":
+                assert result.status_code == 401
+                assert "set-cookie" not in result.headers
+            assert await stand.scalar(SESSIONS) == 0
+            assert await stand.scalar(PENDING) == 0
+            assert (await client.get("/api/auth/me")).status_code == 401
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("same_owner", [True, False])
+@pytest.mark.parametrize("finish_first", [True, False])
+def test_retry_preserves_login_started_after_failure_at_same_clock_tick(
+    disposable_url, monkeypatch, same_owner, finish_first
+):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            alice = stand.double.account()
+            first = await stand.login(client, alice)
+            headers = {"X-SCG-Logout-Target": first.headers["X-SCG-Logout-Target"]}
+            await stand.start(client)
+
+            async def fail(self, *args, **kwargs):
+                raise RuntimeError("unavailable database")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PortalSessions, "cancel_attempts", fail)
+                assert (await client.post("/api/auth/logout", headers=headers)).status_code == 503
+            account = alice if same_owner else stand.double.account()
+            later = await stand.start(client)
+            code, state = stand.double.authorize(later.json()["authorizeUrl"], account)
+
+            async def callback():
+                return await client.post("/api/auth/callback", json={"code": code, "state": state})
+
+            if finish_first:
+                result = await callback()
+            retry = await client.post("/api/auth/logout", headers=headers)
+            assert retry.status_code == 200
+            assert "scg_session=" not in retry.headers.get("set-cookie", "")
+            if not finish_first:
+                result = await callback()
+            assert result.status_code == 200
+            assert (result.json()["user"] == first.json()["user"]) is same_owner
+            assert (await client.get("/api/auth/me")).json()["user"] == result.json()["user"]
+            assert await stand.scalar(SESSIONS) == 1
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("delay", [0, 601, int(DELEGATION_TTL.total_seconds()) - 1])
 def test_logout_retry_after_browser_restart_revokes_the_original_session(
     disposable_url, monkeypatch, delay
@@ -1209,6 +1340,41 @@ def test_logout_retry_and_current_sign_out_have_independent_targets(
                 assert await stand.scalar(SESSIONS) == 1
                 assert (await client.post("/api/auth/logout", headers=retry)).status_code == 200
             assert await stand.scalar(SESSIONS) == 0
+
+    asyncio.run(exercise())
+
+
+def test_pending_logouts_require_their_own_selectors(disposable_url, monkeypatch):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            targets = []
+
+            async def fail_delete(self, session_hash):
+                raise RuntimeError("synthetic rollback")
+
+            for _ in range(2):
+                login = await stand.login(client, stand.double.account())
+                token = client.cookies["scg_session"]
+                headers = {"X-SCG-Logout-Target": login.headers["X-SCG-Logout-Target"]}
+                targets.append((headers, token))
+                client.cookies.jar.clear_session_cookies()
+                assert (await client.get("/api/auth/me")).status_code == 200
+                with monkeypatch.context() as patch:
+                    patch.setattr(PortalSessions, "close_session", fail_delete)
+                    failed = await client.post("/api/auth/logout", headers=headers)
+                assert failed.status_code == 503
+
+            assert (await client.post("/api/auth/logout")).status_code == 400
+            assert await stand.scalar(SESSIONS) == 2
+            while targets:
+                headers, token = targets.pop()
+                retry = await client.post("/api/auth/logout", headers=headers)
+                assert retry.status_code == 200
+                async with stand.browser(scg_session=token) as stale:
+                    assert (await stale.get("/api/auth/me")).status_code == 401
+                assert await stand.scalar(SESSIONS) == len(targets)
 
     asyncio.run(exercise())
 

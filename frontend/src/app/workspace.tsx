@@ -67,10 +67,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     void beforeTransition().then(() => blocker.proceed()).catch(failure => { editor.report(failure); blocker.reset() }).finally(() => { resolving.current = false })
   })
 
-  const initial = useRef({ editor, location })
+  const initial = useRef({ editor, location, ready: false })
   useEffect(() => {
     let active = true
     const start = initial.current
+    // A repeat sign-in can interrupt initialization. Never reinstall an editor in use.
+    if (start.ready) return
     async function initialize() {
       try {
         const loaded = await resources.reload()
@@ -102,12 +104,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             if (active && start.editor.controller.current === current && current.status === 'saved') start.editor.install(refreshed.draft)
           }
         }
+        if (active) { start.ready = true; setProjectError('') }
       } catch (failure) { if (active) setProjectError(draftErrorCode(failure)) }
       finally { if (active) setLoading(false) }
     }
     void initialize()
     return () => { active = false }
-  }, [resources.reload, commands])
+  }, [resources.reload, commands, user.logoutTarget])
 
   // POP navigation and direct URL changes activate the requested resource only after the save barrier.
   useEffect(() => {
