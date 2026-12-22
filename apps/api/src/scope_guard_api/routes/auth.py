@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Annotated
 from urllib.parse import quote
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from scope_guard.domain.auth.portal import CALLBACK_PATH, local_destination
@@ -20,7 +19,7 @@ from scope_guard_api.contracts import (
     ErrorResponse,
     OkResponse,
 )
-from scope_guard_api.dependencies import auth_service, profile_service
+from scope_guard_api.dependencies import auth_service
 from scope_guard_api.errors import ApiError, ErrorCode, read_json_object
 
 router = APIRouter(
@@ -124,9 +123,6 @@ async def callback(request: Request, service: AuthDependency):
     user, token, expires_at, return_to = await service.callback(
         browser_key.get(), code, state, request.cookies.get(SESSION_COOKIE_NAME)
     )
-    if getattr(request.app.state, "database", None) is not None:
-        # Signing in observes this browser's product session, exactly as local login did.
-        await profile_service(request).observe(UUID(user["id"]))
     now = datetime.fromtimestamp(request.app.state.clock(), UTC)
     response = JSONResponse({"user": user, "returnTo": return_to}, headers=NO_STORE)
     session_cookie(response, request, token, max(1, int((expires_at - now).total_seconds())))

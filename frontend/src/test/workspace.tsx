@@ -32,7 +32,7 @@ function TestProviders({ children, value }: { children: ReactNode; value: StoreV
   return <SessionContext.Provider value={value}><ProjectsContext.Provider value={value as ProjectsValue}>
     <DraftsContext.Provider value={value as DraftsValue}><AnalysisContext.Provider value={value as AnalysisValue}>
       <AgreementContext.Provider value={combined}><HistoryContext.Provider value={value.workflow ?? {} as StoreValue['workflow']}>
-        <NavigationContext.Provider value={{ ...value, beforeLeave: async () => {}, registerForm: () => {} }}>{children}</NavigationContext.Provider>
+        <NavigationContext.Provider value={{ ...value, beforeLeave: async () => true, registerForm: () => {} }}>{children}</NavigationContext.Provider>
       </HistoryContext.Provider></AgreementContext.Provider>
     </AnalysisContext.Provider></DraftsContext.Provider>
   </ProjectsContext.Provider></SessionContext.Provider>

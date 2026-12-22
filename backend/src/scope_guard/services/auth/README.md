@@ -16,13 +16,14 @@ id and a clock; no transport or persistence type crosses this boundary.
   It spends the attempt atomically and commits before any Portal call, so a lost
   answer never retries the exchange. Only after exchange and introspection does
   it resolve or create the owner, create the profile for a new owner, record the
-  policy revision floor and open a server session. A previous session cookie of
-  the same browser is closed.
+  policy revision floor and open a server session. Recording browser activity
+  and replacing the previous session share a transaction. If activity recording
+  fails, the previous session remains usable and the attempt stays spent.
 - `owner(token)` refuses an absent or foreign cookie before any dependency is
   consulted. A stored session only says which delegation to introspect: every
-  protected request introspects again. A confirmed refusal (invalid code, expired
-  delegation, revoked parent) closes the session; a dependency failure keeps the
-  session and fails closed with a retry hint.
+  protected request introspects again. An expired delegation or revoked parent
+  closes the session. A dependency failure keeps the session and denies access
+  with a retry hint. An invalid code is a login refusal only during exchange.
 - `logout(token, browser_hash)` ends the server session and this browser's
   pending attempt without calling the Portal.
 

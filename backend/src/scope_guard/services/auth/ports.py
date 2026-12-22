@@ -33,6 +33,8 @@ class PortalOwnersPort(Protocol):
 class PortalProfilesPort(Protocol):
     async def create(self, owner: UUID) -> Any: ...
 
+    async def observe(self, owner: UUID) -> UUID | None: ...
+
 
 class PortalSessionsPort(Protocol):
     async def begin_attempt(
