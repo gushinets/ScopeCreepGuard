@@ -17,17 +17,21 @@ id and a clock; no transport or persistence type crosses this boundary.
   answer never retries the exchange. Only after exchange and introspection does
   it resolve or create the owner, create the profile for a new owner, record the
   policy revision floor and open a server session. Recording browser activity
-  and replacing the previous session share a transaction. If activity recording
-  fails, the previous session remains usable and the attempt stays spent.
+  and replacing the previous session share a savepoint. If either fails, the
+  previous session remains usable and the attempt stays spent. The verified
+  policy revision for an existing owner survives rollback of the login writes.
+  A failed first login rolls back the new owner and its policy together.
 - `owner(token)` refuses an absent or foreign cookie before any dependency is
   consulted. A stored session only says which delegation to introspect: every
   protected request introspects again. An expired delegation or revoked parent
   closes the session. A dependency failure keeps the session and denies access
   with a retry hint. An invalid code is a login refusal only during exchange.
-- `logout(token, browser_hash, retry_hash)` ends the server session and this
-  browser's pending attempt without calling the Portal. The optional hash
-  comes from a signed, ten-minute logout cookie and can only revoke the
-  original session after a failed deletion.
+- `logout(token, browser_hash)` ends the current session and this browser's
+  pending attempt without calling the Portal.
+- `retry_logout(session_hash)` revokes only the session identified by a signed
+  HttpOnly cookie. The cookie covers the 30-minute maximum V2 delegation
+  lifetime. Each tab sends its original `X-SCG-Logout-Target` selector, so
+  retries leave newer sessions and pending login attempts alone.
 
 ## Failures
 

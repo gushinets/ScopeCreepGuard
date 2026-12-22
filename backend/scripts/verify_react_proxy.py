@@ -123,6 +123,8 @@ def main():
             self.send_header("Set-Cookie", "scg_browser=browser; Path=/; HttpOnly; SameSite=lax")
             self.send_header("Retry-After", "30")
             self.send_header("X-Request-ID", self.headers.get("X-Request-ID", "upstream"))
+            if self.path == "/api/auth/me":
+                self.send_header("X-SCG-Logout-Target", "a" * 64)
             if status == 307:
                 self.send_header("Location", "https://external.invalid/")
             self.end_headers()
@@ -158,6 +160,10 @@ def main():
                     assert response.headers["referrer-policy"] == "no-referrer"
                     checks += 1
                 assert client.get("/assets/missing.js").status_code == 404
+                checks += 1
+                target = client.get("/api/auth/me").headers["X-SCG-Logout-Target"]
+                client.post("/api/auth/logout", headers={"X-SCG-Logout-Target": target})
+                assert calls[-1][2].get("X-SCG-Logout-Target") == target
                 checks += 1
                 for method, path in [
                     ("GET", "/api"),

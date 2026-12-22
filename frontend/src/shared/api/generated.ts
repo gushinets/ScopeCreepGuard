@@ -2533,6 +2533,7 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    "X-SCG-Logout-Target"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2598,6 +2599,7 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    "X-SCG-Logout-Target"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2654,7 +2656,9 @@ export interface operations {
     logout_api_auth_logout_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "X-SCG-Logout-Target"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2708,6 +2712,7 @@ export interface operations {
             /** @description Service Unavailable */
             503: {
                 headers: {
+                    "X-SCG-Logout-Target"?: string;
                     [name: string]: unknown;
                 };
                 content: {

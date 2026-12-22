@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useTranslations } from 'use-intl'
-import { apiJson, ApiClientError } from '@/shared/api/client'
+import { ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
 import { publicDestination } from '@/shared/config/navigation'
 import { Button } from '@/shared/ui/button'
 import { AuthShell } from './auth-shell'
 import { clearCallback, currentCallback, exchangeOnce } from './portal'
-import { useSession, type AuthUser } from './session'
+import { sessionResponse, useSession, type AuthUser } from './session'
 
 type Status = 'waiting' | 'failed' | 'invalid'
 
@@ -29,7 +29,7 @@ export function PortalCallbackPage() {
     }
     let active = true
     void exchangeOnce(pair, () =>
-      apiJson<{ user: AuthUser; returnTo: string }>('/api/auth/callback', {
+      sessionResponse<{ user: AuthUser; returnTo: string }>('/api/auth/callback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: pair.code, state: pair.state }),

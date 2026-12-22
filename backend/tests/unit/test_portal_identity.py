@@ -1,6 +1,7 @@
 """Delegation V2 transport and identity checks against a controlled Portal double."""
 
 import asyncio
+import gzip
 import json
 import logging
 import re
@@ -377,10 +378,59 @@ def test_a_non_json_success_never_becomes_an_owner(content_type):
     assert len(double.requests) == 1
 
 
-def test_an_oversized_answer_never_becomes_an_owner():
-    padding = "x" * 20_000
-    error, _ = refused(introspect, answer({**introspection_body(), "pad": padding}))
+class ResponseStream(httpx.AsyncByteStream):
+    def __init__(self):
+        self.chunks = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for _ in range(64):
+            self.chunks += 1
+            yield b" " * 8192
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("status,expected_chunks", [(200, 3), (401, 3), (503, 0)])
+def test_portal_limits_reads_and_always_closes_responses(status, expected_chunks):
+    stream = ResponseStream()
+    headers = {"Content-Type": "application/json", "Retry-After": "7"}
+    error, _ = refused(introspect, httpx.Response(status, headers=headers, stream=stream))
     assert type(error) is PortalUnavailable
+    assert error.retry_after == 7
+    assert stream.closed
+    assert stream.chunks == expected_chunks
+
+
+def test_portal_response_limit_applies_to_decoded_bytes():
+    payload = json.dumps(introspection_body()).encode().ljust(16_384)
+    owner, _ = call(introspect, answer(payload))
+    assert isinstance(owner, VerifiedOwner)
+    compressed = gzip.compress(payload + b" ")
+    assert len(compressed) < 16_384
+    error, _ = refused(introspect, answer(compressed, headers={"Content-Encoding": "gzip"}))
+    assert type(error) is PortalUnavailable
+
+
+def test_body_read_shares_the_call_deadline_and_closes_on_timeout():
+    class Stalled(ResponseStream):
+        async def __aiter__(self):
+            yield b"{"
+            await asyncio.Event().wait()
+
+    async def scenario():
+        stream = Stalled()
+        response = httpx.Response(200, headers={"Content-Type": "application/json"}, stream=stream)
+        client = build(Double(response), introspect_timeout=0.1)
+        try:
+            with pytest.raises(PortalUnavailable):
+                await asyncio.wait_for(introspect(client), timeout=2)
+            assert stream.closed
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_inconsistent_answers_fail_closed():
