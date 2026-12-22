@@ -65,6 +65,7 @@ export const ERROR_CODES = {
   requestFailed: 'errors.requestFailed',
   authServiceUnavailable: 'errors.authServiceUnavailable',
   logoutFailed: 'errors.logoutFailed',
+  logoutUnconfirmed: 'errors.logoutUnconfirmed',
   workspaceLoadFailed: 'errors.workspaceLoadFailed',
   saveProjectFailed: 'errors.saveProjectFailed',
   analysisUnavailable: 'errors.analysisUnavailable',

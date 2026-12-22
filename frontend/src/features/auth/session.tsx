@@ -17,24 +17,43 @@ export async function sessionResponse<T extends { user: AuthUser }>(path: string
   return result
 }
 
-type SessionState = { user: AuthUser | null; loading: boolean; error: ErrorCode | ''; refresh: () => Promise<AuthUser | null>; authenticated: (user: AuthUser) => void; logout: () => Promise<void> }
+type SessionState = {
+  user: AuthUser | null
+  phase: Session['phase']
+  error: ErrorCode | ''
+  refresh: () => Promise<AuthUser | null>
+  authenticated: (user: AuthUser) => void
+  logout: () => Promise<void>
+}
 export const [SessionContext, useSession] = featureContext<SessionState>('Session')
 
+type Session =
+  | { phase: 'ready'; user: AuthUser | null }
+  | { phase: 'signedOut'; user: null }
+  | { phase: 'checking' | 'unavailable' | 'suspended'; user: AuthUser | null; target?: string }
+  | { phase: 'logoutFailed'; user: null; target?: string }
+
+function logoutTarget(state: Session) {
+  return state.user?.logoutTarget ?? ('target' in state ? state.target : undefined)
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<AuthUser | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<ErrorCode | ''>('')
+  const [state, setState] = useState<Session>({ phase: 'checking', user: null })
+  const { user, phase } = state
+  const logoutFailed = phase === 'logoutFailed'
+  const error = logoutFailed ? (state.target ? ERROR_CODES.logoutFailed : ERROR_CODES.logoutUnconfirmed)
+    : phase === 'unavailable' || phase === 'suspended' ? ERROR_CODES.authServiceUnavailable : ''
   const pending = useRef<Promise<AuthUser | null> | null>(null)
   const signingOut = useRef(false)
-  const logoutRetry = useRef<string | null>(null)
-  const adopt = useCallback((identity: AuthUser | null) => {
-    sessionEpoch.advance(identity?.id)
+  const rejected = useRef(false)
+  const replace = useCallback((next: Session) => {
+    sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
     pending.current = null
-    setUser(identity)
-    setError('')
-    setLoading(false)
+    rejected.current = false
+    setState(next)
   }, [])
-  const refresh = useCallback((rejectedOwner?: string) => {
+  const adopt = useCallback((identity: AuthUser | null) => replace({ phase: 'ready', user: identity }), [replace])
+  const refresh = useCallback(() => {
     if (signingOut.current) return Promise.resolve(null)
     if (pending.current) return pending.current
     const run = sessionEpoch.current()
@@ -44,40 +63,52 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       return result.user
     }).then(identity => {
       if (stale()) return null
-      // Reopening the same rejected workspace could loop on its initial requests.
-      if (identity.id === rejectedOwner) { adopt(null); return null }
-      if (identity.id !== sessionEpoch.owner()) adopt(identity)
-      else { setUser(identity); setError(''); setLoading(false) }
+      // Reopening the rejected sign-in can loop. A new sign-in can have the same owner.
+      const sameOwner = identity.id === sessionEpoch.owner()
+      const sameSession = sameOwner && identity.logoutTarget === sessionEpoch.target()
+      if (rejected.current && sameOwner && (!identity.logoutTarget || sameSession)) {
+        adopt(null)
+        return null
+      }
+      if (sessionEpoch.requestSignal().aborted || !sameSession) adopt(identity)
+      else setState({ phase: 'ready', user: identity })
       return identity
     }).catch((failure: unknown) => {
       if (stale()) return null
       if (failure instanceof ApiClientError && failure.status === 401) adopt(null)
-      else { setError(ERROR_CODES.authServiceUnavailable); setLoading(false) }
+      else {
+        const target = failure instanceof ApiClientError ? failure.headers.get(targetHeader) ?? undefined : undefined
+        // A different cookie proves the sign-in changed even if Portal cannot name its owner yet.
+        const current = sessionEpoch.target()
+        if (target && current && target !== current) sessionEpoch.suspend()
+        const phase = sessionEpoch.requestSignal().aborted ? 'suspended' : 'unavailable'
+        setState(previous => ({ phase, user: previous.user, target: logoutTarget(previous) ?? target }))
+      }
       return null
     }).finally(() => { if (pending.current === task) pending.current = null })
     pending.current = task
     return task
   }, [adopt])
-  const logoutFailed = error === ERROR_CODES.logoutFailed
+  useEffect(() => { void refresh() }, [refresh])
   useEffect(() => {
     if (logoutFailed) return
     const focus = () => { void refresh() }
-    const recheck = (rejectedOwner?: string) => {
+    const recheck = (refused = false) => {
       if (signingOut.current) return
-      adopt(null)
-      setLoading(true)
-      void refresh(rejectedOwner)
+      rejected.current ||= refused
+      sessionEpoch.suspend()
+      pending.current = null
+      setState(previous => ({ phase: 'checking', user: previous.user, target: logoutTarget(previous) }))
+      void refresh()
     }
     const restored = (event: PageTransitionEvent) => {
       if (event.persisted) recheck()
     }
     const expired = (event: Event) => {
-      // A protected 401 may mean another tab replaced the cookie. Discard all
-      // requests for the old owner, including a concurrent focus check.
-      const owner = sessionEpoch.owner()
-      if (owner && event instanceof CustomEvent && event.detail?.epoch === sessionEpoch.current()) recheck(owner)
+      if (sessionEpoch.owner() && event instanceof CustomEvent && event.detail?.epoch === sessionEpoch.current()) {
+        recheck(true)
+      }
     }
-    focus()
     window.addEventListener('focus', focus)
     window.addEventListener('pageshow', restored)
     window.addEventListener('scg:session-expired', expired)
@@ -86,28 +117,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('pageshow', restored)
       window.removeEventListener('scg:session-expired', expired)
     }
-  }, [adopt, refresh, logoutFailed])
+  }, [refresh, logoutFailed])
   async function logout() {
     if (signingOut.current) return
+    const target = logoutTarget(state)
+    if (logoutFailed && !target) {
+      await refresh()
+      return
+    }
     signingOut.current = true
     try {
-      logoutRetry.current ??= user?.logoutTarget ?? null
-      const target = logoutRetry.current
       await apiJson('/api/auth/logout', {
         method: 'POST',
         headers: target ? { [targetHeader]: target } : undefined,
       })
-      logoutRetry.current = null
+      if (!logoutFailed) return replace({ phase: 'signedOut', user: null })
     } catch (failure) {
-      // Sign-out can also start on an outage screen without a loaded user.
-      if (failure instanceof ApiClientError) logoutRetry.current ??= failure.headers.get(targetHeader)
-      adopt(null)
-      setError(ERROR_CODES.logoutFailed)
-      return
+      const response = failure instanceof ApiClientError ? failure : null
+      if (response?.status !== 400 && response?.status !== 401) {
+        return replace({ phase: 'logoutFailed', user: null, target: target ?? response?.headers.get(targetHeader) ?? undefined })
+      }
     } finally {
       signingOut.current = false
     }
-    adopt(null)
+    // A scoped retry or an expired selector says nothing about the current cookie.
+    replace({ phase: 'checking', user: null })
+    await refresh()
   }
-  return <SessionContext.Provider value={{ user, loading, error, refresh, authenticated: adopt, logout }}>{children}</SessionContext.Provider>
+  return <SessionContext.Provider value={{ user, phase, error, refresh, authenticated: adopt, logout }}>{children}</SessionContext.Provider>
 }

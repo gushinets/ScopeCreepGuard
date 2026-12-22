@@ -8,6 +8,7 @@ import secrets
 from asyncio import CancelledError
 from collections.abc import Callable
 from datetime import datetime
+from uuid import UUID
 
 from scope_guard.domain.auth.portal import (
     SESSION_TOKEN,
@@ -37,7 +38,7 @@ class AuthService:
             raise AuthError("errors.requestFailed", 503)
         return self.work, self.portal
 
-    async def start(self, browser_hash: str | None, return_to: object) -> str:
+    async def start(self, browser_hash: str | None, return_to: object) -> tuple[str, UUID]:
         """Bind one short-lived attempt to this browser and return the authorize URL."""
         work, portal = self.configured()
         if browser_hash is None:
@@ -46,7 +47,7 @@ class AuthService:
         now = self.clock()
         async with work() as unit:
             await unit.sessions.purge(now)
-            await unit.sessions.begin_attempt(
+            attempt_id = await unit.sessions.begin_attempt(
                 browser_hash=browser_hash,
                 state=attempt.state,
                 challenge=attempt.code_challenge,
@@ -55,7 +56,7 @@ class AuthService:
                 now=now,
             )
             await unit.commit()
-        return attempt.authorize_url
+        return attempt.authorize_url, attempt_id
 
     async def callback(
         self,
@@ -94,8 +95,8 @@ class AuthService:
         now = self.clock()
         identity = grant.owner.tenant_id, grant.owner.region, grant.owner.user_id
         async with work() as unit:
-            current = await unit.sessions.current_attempt(browser_hash, state, now)
-            if not current or grant.owner.valid_until <= self.clock():
+            attempt_id = await unit.sessions.current_attempt(browser_hash, state, now)
+            if attempt_id is None or grant.owner.valid_until <= self.clock():
                 # Keep verified revisions for existing owners without provisioning a failed login.
                 existing = await unit.owners.find(*identity)
                 if existing is not None:
@@ -121,6 +122,7 @@ class AuthService:
                         await unit.sessions.close_session(digest(previous_token))
                     await unit.sessions.close_browser(browser_hash)
                     await unit.sessions.open_session(
+                        attempt_id=attempt_id,
                         browser_hash=browser_hash,
                         session_hash=digest(token),
                         credential=grant.credential,
@@ -198,16 +200,29 @@ class AuthService:
         async with self.work() as unit:
             if browser_hash:
                 await unit.sessions.cancel_attempts(browser_hash, self.clock())
-                await unit.sessions.close_browser(browser_hash)
-            if isinstance(token, str) and SESSION_TOKEN.fullmatch(token):
-                await unit.sessions.close_session(digest(token))
+            try:
+                async with unit.savepoint():
+                    if browser_hash:
+                        await unit.sessions.close_browser(browser_hash)
+                    if isinstance(token, str) and SESSION_TOKEN.fullmatch(token):
+                        await unit.sessions.close_session(digest(token))
+            except (Exception, CancelledError):
+                # Keep the cancellation even if deleting the session failed.
+                await unit.commit()
+                raise
             await unit.commit()
 
-    async def retry_logout(self, session_hash: str) -> None:
-        """A previous logout may only revoke its own session, even after a new login."""
+    async def retry_logout(
+        self, session_hash: str, browser_hash: str, attempt_id: UUID | None
+    ) -> None:
+        """Only the original attempt and session are in scope, even after a rollback."""
         if self.work is None:
             raise AuthError("errors.requestFailed", 503)
-        await self._close(self.work, session_hash)
+        async with self.work() as unit:
+            if attempt_id is not None:
+                await unit.sessions.revoke_attempt(browser_hash, attempt_id)
+            await unit.sessions.close_session(session_hash)
+            await unit.commit()
 
     async def _close(self, work: Callable[[], PortalWork], session_hash: str) -> None:
         async with work() as unit:

@@ -37,6 +37,7 @@ SESSION_INSERT = (
 
 def open_session(store, owner, portal_user, raw, *, now=NOW, expires=None):
     return store.open_session(
+        attempt_id=uuid4(),
         browser_hash=digest("browser-" + raw),
         session_hash=digest(raw),
         credential=PortalCredential(TOKEN),

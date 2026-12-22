@@ -47,7 +47,7 @@ class PortalSessionsPort(Protocol):
         verifier: str,
         return_to: str,
         now: datetime,
-    ) -> None: ...
+    ) -> UUID: ...
 
     async def consume_attempt(
         self, *, browser_hash: str, state: str, now: datetime
@@ -55,13 +55,18 @@ class PortalSessionsPort(Protocol):
 
     async def cancel_attempts(self, browser_hash: str, now: datetime) -> None: ...
 
-    async def current_attempt(self, browser_hash: str, state: str, now: datetime) -> bool: ...
+    async def current_attempt(
+        self, browser_hash: str, state: str, now: datetime
+    ) -> UUID | None: ...
+
+    async def revoke_attempt(self, browser_hash: str, attempt_id: UUID) -> None: ...
 
     async def close_browser(self, browser_hash: str) -> None: ...
 
     async def open_session(
         self,
         *,
+        attempt_id: UUID,
         session_hash: str,
         browser_hash: str,
         credential: PortalCredential,

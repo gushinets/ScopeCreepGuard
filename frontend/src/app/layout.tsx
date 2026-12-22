@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Navigate, Outlet, useLocation, useNavigate } from 'react-router'
+import { Activity, useState } from 'react'
+import { Navigate, Outlet, useLocation } from 'react-router'
 import { useTranslations } from 'use-intl'
 import { LogOut, ScanLine, FolderOpen, History, FilePenLine, Menu, X, ChevronRight } from 'lucide-react'
 import { AuthShell, useSession, ProductSession } from '@/features/auth'
@@ -16,20 +16,26 @@ import { WorkspaceProvider } from './workspace'
 import { OnboardingProvider, SkipOnboarding, OnboardingGuide } from '@/features/onboarding'
 
 export function ProtectedWorkspace() {
-  const { user, loading, error } = useSession()
+  const { user, phase, error } = useSession()
   const location = useLocation()
   const t = useTranslations()
-  if (loading) return <main className="p-10" role="status">{t('workspace.loadingTitle')}</main>
-  if (error && !user) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
-  if (!user) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`} replace />
-  return <OnboardingProvider key={user.id}><WorkspaceProvider key={user.id}><WorkspaceLayout /></WorkspaceProvider></OnboardingProvider>
+  const checking = phase === 'checking'
+  const hidden = checking || phase === 'suspended'
+  if (!checking && !user && !error) return <Navigate to={phase === 'signedOut' ? '/login' : `/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`} replace />
+  return <>
+    {checking && <main className="p-10" role="status">{t('workspace.loadingTitle')}</main>}
+    {error && (!user || hidden) && <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>}
+    {user && <OnboardingProvider key={user.id}><WorkspaceProvider>
+      <Activity mode={hidden ? 'hidden' : 'visible'}><WorkspaceLayout /></Activity>
+    </WorkspaceProvider></OnboardingProvider>}
+  </>
 }
 
 export function PublicAuthLayout() {
-  const { user, loading, error } = useSession()
+  const { user, phase, error } = useSession()
   const t = useTranslations()
   const location = useLocation()
-  if (loading) return <AuthShell title={t('auth.portalTitle')}><p role="status">{t('auth.sessionChecking')}</p></AuthShell>
+  if (phase === 'checking') return <AuthShell title={t('auth.portalTitle')}><p role="status">{t('auth.sessionChecking')}</p></AuthShell>
   if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
   // A retry after a failed callback must reach a new sign-in, not the previous workspace.
   if (user && !location.state?.fromPortalCallback) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
@@ -37,11 +43,13 @@ export function PublicAuthLayout() {
 }
 
 function SessionRetry({ allowSignOut = false }: { allowSignOut?: boolean }) {
-  const { error, refresh, logout } = useSession()
+  const { user, phase, error, refresh, logout } = useSession()
   const t = useTranslations()
   const retryLogout = error === ERROR_CODES.logoutFailed
+  const checkLogout = error === ERROR_CODES.logoutUnconfirmed
   const [pending, setPending] = useState<'refresh' | 'logout' | null>(null)
   async function run(action: 'refresh' | 'logout') {
+    if (action === 'logout' && phase === 'suspended' && user && !window.confirm(t('projects.confirmLeave'))) return
     setPending(action)
     try {
       if (action === 'logout') await logout()
@@ -55,7 +63,7 @@ function SessionRetry({ allowSignOut = false }: { allowSignOut?: boolean }) {
     <Button type="button" disabled={pending !== null} focusableWhenDisabled onClick={() => { void run(retryLogout ? 'logout' : 'refresh') }}>
       {t('drafts.retry')}
     </Button>
-    {allowSignOut && !retryLogout && <Button type="button" variant="outline" disabled={pending !== null} focusableWhenDisabled onClick={() => { void run('logout') }}>
+    {allowSignOut && !retryLogout && !checkLogout && <Button type="button" variant="outline" disabled={pending !== null} focusableWhenDisabled onClick={() => { void run('logout') }}>
       {t('nav.logout')}
     </Button>}
   </>
@@ -65,13 +73,12 @@ function WorkspaceLayout() {
   const { logout, error: sessionError } = useSession()
   const { view, setView, beforeLeave } = useWorkspaceNavigation()
   const { isLoadingProjects, projectError, selectedProject } = useProjects()
-  const navigate = useNavigate()
   const t = useTranslations()
   const [menuOpen, setMenuOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
   const active = view === 'new_project' || view === 'edit_project' ? 'projects' : view
   async function leave() {
-    const session = sessionEpoch.signal()
+    const session = sessionEpoch.requestSignal()
     setLoggingOut(true)
     let proceed
     try {
@@ -84,7 +91,6 @@ function WorkspaceLayout() {
       return
     }
     await logout()
-    void navigate('/login', { replace: true })
   }
   const icons = { check: ScanLine, projects: FolderOpen, history: History, drafts: FilePenLine }
   return <div className="workspace-shell"><ProductSession />

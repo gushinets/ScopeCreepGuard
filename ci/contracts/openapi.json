@@ -339,6 +339,14 @@
           },
           "503": {
             "description": "Service Unavailable",
+            "headers": {
+              "X-SCG-Logout-Target": {
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {

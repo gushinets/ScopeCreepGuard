@@ -2645,6 +2645,7 @@ export interface operations {
             /** @description Service Unavailable */
             503: {
                 headers: {
+                    "X-SCG-Logout-Target"?: string;
                     [name: string]: unknown;
                 };
                 content: {

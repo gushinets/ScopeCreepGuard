@@ -51,6 +51,23 @@ it('ends the session on a refusal from the current owner', async () => {
   await waitFor(() => expect(screen.getByTestId('owner').textContent).toBe('anonymous'))
 })
 
+it('coalesces simultaneous refusals and blocks protected calls until identity is confirmed', async () => {
+  const confirmation = pending()
+  const me = vi.fn().mockResolvedValueOnce(Response.json({ user: { id: 'A' } })).mockReturnValue(confirmation.promise)
+  const protectedCall = vi.fn(async () => refused())
+  vi.stubGlobal('fetch', (path: string) => path === '/api/auth/me' ? me() : protectedCall())
+  renderSession()
+  await screen.findByText('A')
+  await act(async () => {
+    await Promise.allSettled([apiJson('/api/v2/projects'), apiJson('/api/v2/profile/onboarding')])
+    await expect(apiJson('/api/v2/projects')).rejects.toMatchObject({ name: 'AbortError' })
+  })
+  expect(protectedCall).toHaveBeenCalledTimes(2)
+  expect(me).toHaveBeenCalledTimes(2)
+  await act(async () => confirmation.resolve(Response.json({ user: { id: 'B' } })))
+  await screen.findByText('B')
+})
+
 it('clears the identity on sign-out and ignores refusals that were already in flight', async () => {
   const protectedRequest = pending()
   const fetcher = vi.fn(async (input: RequestInfo | URL) => {
@@ -85,15 +102,18 @@ it('does not let a stale session answer replace a newer owner', async () => {
 
 it('does not recheck an owner mismatch while signing out', async () => {
   const logout = pending()
+  const signOut = vi.fn(() => logout.promise)
   const me = vi.fn(async () => Response.json({ user: { id: 'A' } }))
   vi.stubGlobal('fetch', (path: string) => {
     if (path === '/api/auth/me') return me()
-    if (path === '/api/auth/logout') return logout.promise
+    if (path === '/api/auth/logout') return signOut()
     return Promise.resolve(refused())
   })
   renderSession()
   await screen.findByText('A')
   fireEvent.click(screen.getByRole('button', { name: 'sign out' }))
+  fireEvent.click(screen.getByRole('button', { name: 'sign out' }))
+  expect(signOut).toHaveBeenCalledOnce()
   await expect(apiJson('/api/v2/profile/onboarding')).rejects.toMatchObject({ status: 401 })
   fireEvent(window, new Event('focus'))
   await act(async () => logout.resolve(Response.json({ ok: true })))

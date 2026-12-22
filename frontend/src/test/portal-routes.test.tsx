@@ -20,7 +20,204 @@ function renderAt(entry: string, handler: Handler = guest) {
 }
 
 beforeEach(() => { document.cookie = 'locale=en; Path=/' })
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); document.cookie = 'locale=; Max-Age=0; Path=/' })
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.cookie = 'locale=; Max-Age=0; Path=/' })
+
+const target = 'X-SCG-Logout-Target'
+const identity = (id: string, session: string) => Response.json({ user: { id } }, { headers: { [target]: session } })
+const outage = (session?: string) => Response.json({ error: 'errors.portalUnavailable' }, {
+  status: 503, headers: session ? { [target]: session } : {},
+})
+const expired = () => Response.json({ error: 'errors.requestBodyInvalid' }, { status: 400 })
+const workspace = (path: string) => path === '/api/v2/projects'
+  ? Response.json({ projects: [] })
+  : Response.json({ status: 'completed', step: 4 })
+const button = (name: string) => screen.findByRole('button', { name })
+
+it.each(['A2', 'B', 'guest', 'outage'])('rechecks after losing an unbound exit before %s', async next => {
+  let checks = 0
+  const exits: (string | null)[] = []
+  renderAt('/projects', (path, init) => {
+    if (path === '/api/auth/me') {
+      if (++checks === 1 || next === 'outage') return outage()
+      return next === 'guest' ? guest(path) : identity(next[0], next)
+    }
+    if (path === '/api/auth/logout') {
+      exits.push(new Headers(init?.headers).get(target))
+      throw new TypeError('no response')
+    }
+    return workspace(path)
+  })
+  fireEvent.click(await button(en.nav.logout))
+  await waitFor(() => expect(screen.queryByRole('button', { name: en.nav.logout })).toBeNull())
+  fireEvent(window, new Event('focus'))
+  expect(checks).toBe(1)
+  fireEvent.click(await button(en.drafts.retry))
+  await waitFor(() => expect(checks).toBe(2))
+  expect(exits).toEqual([null])
+  if (next === 'guest') await button(en.auth.portalAction)
+  else if (next === 'outage') await button(en.drafts.retry)
+  else {
+    fireEvent.click(await button(en.nav.logout))
+    await waitFor(() => expect(exits).toEqual([null, next]))
+  }
+})
+
+it.each([false, true])('keeps the outage selector across a lost sign-out with lost focus response %s', async loseFocus => {
+  const exits: (string | null)[] = []
+  let checks = 0
+  renderAt('/projects', (path, init) => {
+    if (path === '/api/auth/me') {
+      if (exits.length > 1) return identity('B', 'B1')
+      if (++checks > 1) throw new TypeError('no response')
+      return outage('A1')
+    }
+    if (path === '/api/auth/logout') {
+      exits.push(new Headers(init?.headers).get(target))
+      if (exits.length === 1) throw new TypeError('no response')
+      return expired()
+    }
+    return workspace(path)
+  })
+  await button(en.nav.logout)
+  if (loseFocus) await act(async () => { fireEvent(window, new Event('focus')) })
+  expect(checks).toBe(loseFocus ? 2 : 1)
+  fireEvent.click(await button(en.nav.logout))
+  await waitFor(() => expect(screen.queryByRole('button', { name: en.nav.logout })).toBeNull())
+  fireEvent.click(await button(en.drafts.retry))
+  await waitFor(() => expect(exits).toEqual(['A1', 'A1']))
+  await button(en.nav.logout)
+})
+
+it('drops the previous workspace destination on explicit logout', async () => {
+  const router = renderAt('/projects?draftPage=2', path => path === '/api/auth/me'
+    ? identity('A', 'A1') : workspace(path))
+  fireEvent.click(await button(en.nav.logout))
+  await button(en.auth.portalAction)
+  expect(router.state.location.pathname + router.state.location.search).toBe('/login')
+})
+
+it('finishes loading the workspace if a repeat sign-in interrupts the first read', async () => {
+  let checks = 0, reads = 0
+  renderAt('/projects/new', path => {
+    if (path === '/api/auth/me') return identity('A', ++checks === 1 ? 'A1' : 'A2')
+    if (path === '/api/v2/projects' && ++reads === 1) return Response.json({}, { status: 401 })
+    return workspace(path)
+  })
+  await screen.findByRole('textbox', { name: /Project name/ })
+  expect(reads).toBe(2)
+  expect(checks).toBe(2)
+})
+
+it.each(['A', 'B', 'guest'])('hides edits during an unavailable recheck and recovers for %s', async next => {
+  let checks = 0
+  let refuse!: () => void
+  const old = new Promise<Response>(resolve => { refuse = () => resolve(Response.json({}, { status: 401 })) })
+  renderAt('/projects/new', (path, init) => {
+    if (path === '/api/auth/me') {
+      if (++checks === 1) return identity('A', 'A1')
+      if (checks === 2) return outage('A2')
+      return next === 'guest' ? guest(path) : identity(next, next + '2')
+    }
+    if (path === '/api/v2/profile/onboarding' && !init?.method && checks === 1) return old
+    return workspace(path)
+  })
+  const input = await screen.findByRole('textbox', { name: /Project name/ })
+  fireEvent.change(input, { target: { value: 'Private edit' } })
+  await act(async () => refuse())
+  const retry = await button(en.drafts.retry)
+  expect(screen.queryByRole('textbox', { name: /Project name/ })).toBeNull()
+  const discard = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  fireEvent.click(await button(en.nav.logout))
+  expect(discard).toHaveBeenCalledOnce()
+  fireEvent.click(retry)
+  if (next === 'guest') await button(en.auth.portalAction)
+  else await screen.findByRole('textbox', { name: /Project name/ })
+  expect(screen.queryByDisplayValue('Private edit')).toBe(next === 'A' ? input : null)
+  expect(checks).toBe(3)
+})
+
+it.each(['A1', 'A2', 'B1'])('uses the cookie selector to protect an editor during a focus outage for %s', async next => {
+  let checks = 0
+  renderAt('/projects/new', path => {
+    if (path !== '/api/auth/me') return workspace(path)
+    if (++checks === 1) return identity('A', 'A1')
+    if (checks === 2) return outage(next)
+    return identity(next[0], next)
+  })
+  const input = await screen.findByRole('textbox', { name: /Project name/ })
+  fireEvent.change(input, { target: { value: 'Private edit' } })
+  await act(async () => { fireEvent(window, new Event('focus')) })
+  const retry = await button(en.drafts.retry)
+  expect(screen.queryByRole('textbox', { name: /Project name/ })).toBe(next === 'A1' ? input : null)
+  fireEvent.click(retry)
+  await screen.findByRole('textbox', { name: /Project name/ })
+  expect(screen.queryByDisplayValue('Private edit')).toBe(next === 'B1' ? null : input)
+})
+
+it.each(['guest', 'B', 'outage', 'lost body'])('leaves a terminal logout refusal for %s', async next => {
+  let checks = 0
+  const exits: (string | null)[] = []
+  renderAt('/projects', (path, init) => {
+    if (path === '/api/auth/me') {
+      if (++checks === 1) return identity('A', 'A1')
+      if (next === 'outage') return outage()
+      return next === 'B' ? identity('B', 'B1') : guest(path)
+    }
+    if (path === '/api/auth/logout') {
+      exits.push(new Headers(init?.headers).get(target))
+      return next === 'lost body' && exits.length === 1 ? new Response('') : expired()
+    }
+    return workspace(path)
+  })
+  fireEvent.click(await button(en.nav.logout))
+  if (next === 'lost body') fireEvent.click(await button(en.drafts.retry))
+  await waitFor(() => expect(checks).toBe(2))
+  if (next === 'outage') expect((await screen.findByRole('alert')).textContent).toBe(en.errors.authServiceUnavailable)
+  else await button(next === 'B' ? en.nav.logout : en.auth.portalAction)
+  expect(exits).toEqual(next === 'lost body' ? ['A1', 'A1'] : ['A1'])
+})
+
+it.each(['before', 'after'])('retains a dirty form when A1 refuses %s focus confirms A2', async order => {
+  let releaseOld!: () => void, releaseFocus!: () => void, releaseCheck!: () => void
+  const old = new Promise<Response>(resolve => { releaseOld = () => resolve(Response.json({}, { status: 401 })) })
+  const focus = new Promise<Response>(resolve => { releaseFocus = () => resolve(identity('A', 'A2')) })
+  const fresh = new Promise<Response>(resolve => { releaseCheck = () => resolve(identity('A', 'A2')) })
+  let checks = 0, onboarding = 0
+  const exits: (string | null)[] = []
+  const router = renderAt('/projects/new', (path, init) => {
+    if (path === '/api/auth/me') {
+      checks++
+      if (checks === 1) return identity('A', 'A1')
+      return checks === 2 ? focus : fresh
+    }
+    if (path === '/api/v2/profile/onboarding' && !init?.method && ++onboarding === 1) return old
+    if (path === '/api/auth/logout') {
+      exits.push(new Headers(init?.headers).get(target))
+      return Response.json({ ok: true })
+    }
+    return workspace(path)
+  })
+  const input = await screen.findByRole('textbox', { name: /Project name/ })
+  fireEvent.change(input, { target: { value: 'Unsaved name' } })
+  fireEvent(window, new Event('focus'))
+  await waitFor(() => expect(checks).toBe(2))
+  if (order === 'before') {
+    await act(async () => releaseOld())
+    await waitFor(() => expect(checks).toBe(3))
+    expect(screen.queryByRole('textbox', { name: /Project name/ })).toBeNull()
+    await act(async () => { releaseFocus(); releaseCheck() })
+  } else {
+    await act(async () => releaseFocus())
+    await act(async () => releaseOld())
+    expect(checks).toBe(2)
+  }
+  expect(router.state.location.pathname).toBe('/projects/new')
+  expect(screen.getByRole('textbox', { name: /Project name/ })).toBe(input)
+  expect(screen.getByDisplayValue('Unsaved name')).toBe(input)
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+  fireEvent.click(await button(en.nav.logout))
+  await waitFor(() => expect(exits).toEqual(['A2']))
+})
 
 it.each(['/forgot-password', '/reset-password', '/verify-email', '/confirm-email'])('leads a removed account link to Portal sign-in without its fragment: %s', async path => {
   const router = renderAt(`${path}#userId=10000000-0000-4000-8000-000000000001&token=secret-token`)
