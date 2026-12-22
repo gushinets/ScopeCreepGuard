@@ -1,4 +1,5 @@
 import { ERROR_CODES, isErrorCode, type ErrorCode } from '@/shared/api/errors'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 
 export class ApiClientError extends Error {
   constructor(public readonly code: ErrorCode, public readonly status: number,
@@ -14,9 +15,24 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     !new URL(path, 'https://same-origin.test').pathname.startsWith('/api/')) {
     throw new ApiClientError(ERROR_CODES.requestFailed, 0)
   }
+  // The owner epoch is fixed when the request starts, so a late refusal is attributed to that owner.
+  const epoch = sessionEpoch.current()
+  const protectedRequest = !path.startsWith('/api/auth/') && path !== '/api/locale'
+  const owner = sessionEpoch.owner()
+  if (protectedRequest && owner) {
+    const headers = new Headers(init?.headers)
+    headers.set('X-SCG-Owner', owner)
+    // Fetch resolves before downloads finish. Cancel body reads on owner changes too.
+    const session = sessionEpoch.signal()
+    const signal = init?.signal ? AbortSignal.any([init.signal, session]) : session
+    init = { ...init, headers, signal }
+  }
   const response = await fetch(path, { ...init, credentials: 'same-origin' })
-  if (response.status === 401 && !path.startsWith('/api/auth/') && typeof window !== 'undefined') {
-    window.dispatchEvent(new Event('scg:session-expired'))
+  if (protectedRequest && response.ok && epoch !== sessionEpoch.current()) {
+    throw new DOMException('Session changed', 'AbortError')
+  }
+  if (response.status === 401 && protectedRequest && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('scg:session-expired', { detail: { epoch } }))
   }
   if (!response.ok) {
     let code: ErrorCode = ERROR_CODES.requestFailed
@@ -33,7 +49,6 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
         }
       }
     } catch { /* Gateway responses can be HTML or empty. */ }
-    if (response.status === 403 && code === ERROR_CODES.emailVerificationRequired && !path.startsWith('/api/auth/') && typeof window !== 'undefined') window.dispatchEvent(new Event('scg:email-verification-required'))
     throw new ApiClientError(code, response.status, terminal, fields, response.headers)
   }
   return response

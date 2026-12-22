@@ -2,40 +2,62 @@ import { useState } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate } from 'react-router'
 import { useTranslations } from 'use-intl'
 import { LogOut, ScanLine, FolderOpen, History, FilePenLine, Menu, X, ChevronRight } from 'lucide-react'
-import { useSession, ProductSession } from '@/features/auth'
+import { AuthShell, useSession, ProductSession } from '@/features/auth'
 import { useProjects } from '@/features/projects'
 import { SaveFeedback, useDrafts } from '@/features/drafts'
 import { LanguageSwitcher } from '@/shared/i18n/language-switcher'
 import { useWorkspaceNavigation } from '@/shared/ui/navigation'
 import { Brand } from '@/shared/ui/brand'
+import { Button } from '@/shared/ui/button'
 import { publicDestination } from '@/shared/config/navigation'
+import { ERROR_CODES } from '@/shared/api/errors'
 import { WorkspaceProvider } from './workspace'
 import { OnboardingProvider, SkipOnboarding, OnboardingGuide } from '@/features/onboarding'
 
 export function ProtectedWorkspace() {
-  const { user, loading, error, refresh } = useSession()
+  const { user, loading, error } = useSession()
   const location = useLocation()
   const t = useTranslations()
   if (loading) return <main className="p-10" role="status">{t('workspace.loadingTitle')}</main>
-  if (error && (!user || user.workspaceAccess === 'email_confirmation_required')) return <main className="p-10"><p role="alert">{t(error)}</p><button onClick={() => { void refresh().catch(() => {}) }}>{t('drafts.retry')}</button></main>
+  if (error && !user) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry /></AuthShell>
   if (!user) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname + location.search + location.hash)}`} replace />
-  if (user.workspaceAccess === 'email_confirmation_required') return <Navigate to={`/verify-email?returnTo=${encodeURIComponent(publicDestination(location.pathname + location.search + location.hash))}`} replace />
   return <OnboardingProvider key={user.id}><WorkspaceProvider key={user.id}><WorkspaceLayout /></WorkspaceProvider></OnboardingProvider>
 }
 
 export function PublicAuthLayout() {
-  const { user, loading, error, refresh } = useSession()
+  const { user, loading, error } = useSession()
   const t = useTranslations()
   const location = useLocation()
-  if (loading) return null
-  if (error) return <main className="auth-shell"><p role="alert">{t(error)}</p><button onClick={() => { void refresh().catch(() => {}) }}>{t('drafts.retry')}</button></main>
-  if (user?.workspaceAccess === 'email_confirmation_required') return <Navigate to={`/verify-email?returnTo=${encodeURIComponent(publicDestination(new URLSearchParams(location.search).get('returnTo')))}`} replace />
+  if (loading) return <AuthShell title={t('auth.portalTitle')}><p role="status">{t('auth.sessionChecking')}</p></AuthShell>
+  if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry /></AuthShell>
   if (user) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
   return <Outlet />
 }
 
+function SessionRetry() {
+  const { error, refresh, logout } = useSession()
+  const t = useTranslations()
+  const signingOut = error === ERROR_CODES.logoutFailed
+  const [retrying, setRetrying] = useState(false)
+  async function retry() {
+    setRetrying(true)
+    try {
+      if (signingOut) await logout()
+      else await refresh()
+    } finally {
+      setRetrying(false)
+    }
+  }
+  return <>
+    {retrying ? <p role="status">{t(signingOut ? 'nav.loggingOut' : 'auth.sessionChecking')}</p> : error && <p role="alert">{t(error)}</p>}
+    <Button type="button" disabled={retrying} focusableWhenDisabled onClick={() => { void retry() }}>
+      {t('drafts.retry')}
+    </Button>
+  </>
+}
+
 function WorkspaceLayout() {
-  const { user, logout, error: sessionError, refresh } = useSession()
+  const { logout, error: sessionError } = useSession()
   const { view, setView, beforeLeave } = useWorkspaceNavigation()
   const { isLoadingProjects, projectError, selectedProject } = useProjects()
   const { saveDraft, currentDraftId } = useDrafts()
@@ -63,7 +85,6 @@ function WorkspaceLayout() {
           })}
         </nav>
         <div className="workspace-account">
-          <p className="workspace-account-email">{user?.email}</p>
           <button type="button" onClick={() => { void leave() }} disabled={loggingOut} className="inline-flex items-center gap-2 text-sm text-muted-foreground disabled:opacity-60"><LogOut size={16} aria-hidden="true" />{t(loggingOut ? 'nav.loggingOut' : 'nav.logout')}</button>
         </div>
       </div>
@@ -76,7 +97,7 @@ function WorkspaceLayout() {
     <div className="mobile-guidance"><SkipOnboarding /></div>
     <div className="workspace-content">
       <main className="workspace-main">
-        {sessionError && <div role="alert"><p>{t(sessionError)}</p><button onClick={() => { void refresh().catch(() => {}) }}>{t('drafts.retry')}</button></div>}
+        {sessionError && <div><SessionRetry /></div>}
         {logoutError && <p role="alert">{t('errors.requestFailed')}</p>}
         {isLoadingProjects ? <div className="panel"><p role="status">{t('workspace.loadingTitle')}</p></div> : projectError ? <p role="alert">{t(projectError)}</p> : <><SaveFeedback /><Outlet /></>}
       </main>

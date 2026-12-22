@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { ERROR_CODES } from '@/shared/api/errors'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import { WorkflowApiError, workflowApi } from '@/features/drafts/model/workflow-client'
 
 it.each([401, 503])('preserves HTTP %s when a gateway returns a non-JSON error body', async status => {
@@ -26,6 +27,25 @@ it('polls read-only status after 202 and returns the existing successful envelop
   expect(provider.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
   expect(gets).toBe(2)
   vi.useRealTimers(); vi.unstubAllGlobals()
+})
+
+it('does not resume a pending operation with another owner’s session', async () => {
+  vi.useFakeTimers()
+  const provider = vi.fn().mockResolvedValueOnce(Response.json(pending(), { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ status: 'running' }))
+    .mockResolvedValueOnce(Response.json({ status: 'succeeded', result: {} }))
+  vi.stubGlobal('fetch', provider)
+  try {
+    sessionEpoch.advance('a')
+    const result = workflowApi('drafts/d1/regenerate', { operationId })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(provider).toHaveBeenCalledTimes(2)
+    sessionEpoch.advance('b')
+    const rejected = expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.runAllTimersAsync()
+    await rejected
+    expect(provider).toHaveBeenCalledTimes(2)
+  } finally { sessionEpoch.advance(); vi.useRealTimers(); vi.unstubAllGlobals() }
 })
 
 it('marks exhausted validation as terminal without presenting partial output', async () => {

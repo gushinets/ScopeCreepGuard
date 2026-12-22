@@ -43,10 +43,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./ci/actions/setup-frontend
       - uses: ./ci/actions/setup-backend
-      # The Python auth compatibility test invokes the frozen frontend jose and
-      # bcryptjs fixture script; this is not frontend migration tooling.
+      # check-contracts.sh generates TypeScript from the OpenAPI snapshot.
+      - uses: ./ci/actions/setup-frontend
       - run: pnpm --dir frontend install --frozen-lockfile
       - name: Backend integration, static analysis, contract, and PDF checks
         run: ci/scripts/check-backend.sh
@@ -60,9 +59,6 @@ jobs:
         run: ci/scripts/check-containers.sh
       - name: Full disposable Compose stack smoke test
         run: ci/scripts/smoke-compose.sh
-      # Additional recovery checks reuse the freshly built images.
-      - name: Password recovery Compose journey without llm-worker
-        run: ci/scripts/smoke-password-recovery.sh
 
   compose-minimum:
     runs-on: ubuntu-latest

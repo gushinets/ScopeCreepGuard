@@ -1,0 +1,78 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createMemoryRouter, RouterProvider } from 'react-router'
+import { routes } from '@/app/router'
+import { SessionProvider } from '@/features/auth'
+import { LocalizationProvider } from '@/shared/i18n/provider'
+import en from '@/shared/i18n/messages/en.json'
+
+type Handler = (path: string) => Response | Promise<Response>
+const guest: Handler = path => path === '/api/auth/me'
+  ? Response.json({ error: 'errors.authRequired' }, { status: 401 })
+  : Response.json({ error: 'errors.requestFailed' }, { status: 500 })
+
+function renderAt(entry: string, handler: Handler = guest) {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => handler(String(input))))
+  const router = createMemoryRouter(routes, { initialEntries: [entry] })
+  render(<LocalizationProvider><SessionProvider><RouterProvider router={router} /></SessionProvider></LocalizationProvider>)
+  return router
+}
+
+beforeEach(() => { document.cookie = 'locale=en; Path=/' })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); document.cookie = 'locale=; Max-Age=0; Path=/' })
+
+it.each(['/forgot-password', '/reset-password', '/verify-email', '/confirm-email'])('leads a removed account link to Portal sign-in without its fragment: %s', async path => {
+  const router = renderAt(`${path}#userId=10000000-0000-4000-8000-000000000001&token=secret-token`)
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(router.state.location.pathname).toBe('/login')
+  expect(router.state.location.hash).toBe('')
+  expect(document.body.textContent).not.toContain('secret-token')
+})
+
+it('offers the single Portal action on /register without a local form', async () => {
+  renderAt('/register')
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(screen.getAllByRole('button', { name: en.auth.portalAction })).toHaveLength(1)
+  expect(screen.queryByLabelText(/email/i)).toBeNull()
+  expect(document.querySelector('input[type="password"]')).toBeNull()
+})
+
+it('keeps the callback page reachable for a signed-in owner', async () => {
+  renderAt('/portal-session/callback', path => path === '/api/auth/me' ? Response.json({ user: { id: 'owner-a' } }) : guest(path))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.auth.callbackInvalid)
+  expect(screen.queryByRole('button', { name: en.nav.logout })).toBeNull()
+  expect(screen.getByRole('button', { name: en.auth.portalRetry })).toBeTruthy()
+})
+
+it('returns keyboard focus to the sign-in action after leaving a failed callback', async () => {
+  renderAt('/portal-session/callback')
+  const retry = await screen.findByRole('button', { name: en.auth.portalRetry })
+  expect(screen.getByRole('heading', { name: en.auth.callbackFailed })).toBeTruthy()
+  await waitFor(() => expect(document.activeElement).toBe(retry))
+  fireEvent.click(retry)
+  const signIn = await screen.findByRole('button', { name: en.auth.portalAction })
+  await waitFor(() => expect(document.activeElement).toBe(signIn))
+})
+
+it('never offers guest actions while the session cannot be loaded', async () => {
+  let available = false
+  let release!: () => void
+  const recovery = new Promise<Response>(resolve => { release = () => resolve(guest('/api/auth/me')) })
+  const router = renderAt('/', path => path === '/api/auth/me'
+    ? (available ? recovery : Response.json({ error: 'errors.requestFailed' }, { status: 503 }))
+    : guest(path))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.authServiceUnavailable)
+  expect(screen.queryByRole('button', { name: en.auth.portalAction })).toBeNull()
+  expect(router.state.location.pathname).toBe('/')
+  available = true
+  const retry = screen.getByRole('button', { name: en.drafts.retry })
+  retry.focus()
+  fireEvent.click(retry)
+  expect((await screen.findByRole('status')).textContent).toBe(en.auth.sessionChecking)
+  expect(retry.getAttribute('aria-disabled')).toBe('true')
+  expect(document.activeElement).toBe(retry)
+  release()
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(router.state.location.pathname).toBe('/login')
+})

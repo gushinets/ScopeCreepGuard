@@ -21,7 +21,7 @@ def docker(*args):
 
 
 @contextmanager
-def container(image, port, environment):
+def container(image, port, environment, *, network=None, name=None):
     owner = uuid4().hex
     arguments = [
         "run",
@@ -30,6 +30,8 @@ def container(image, port, environment):
         "--label",
         "scope-guard.disposable=" + owner,
         *([] if os.name == "nt" else ["--add-host", "host.docker.internal:host-gateway"]),
+        *([] if network is None else ["--network", network]),
+        *([] if name is None else ["--name", name]),
         "-p",
         f"127.0.0.1::{port}",
     ]
@@ -94,47 +96,76 @@ def main():
             ["docker", "build", "-t", f"scg-any640-{name}-check", *args], cwd=ROOT, check=True
         )
     allowed = '["https://app.test"]'
-    with container(
-        "scg-any640-backend-check", 8000, {"SCOPE_GUARD_ALLOWED_ORIGINS": allowed}
-    ) as backend:
-        wait_ready(backend + "/health/live")
-        assert json.loads(request(backend + "/health/live")[2]) == {"status": "ok"}
-        status, _, body = request(backend + "/api/locale", "POST", {}, "https://evil.test")
-        assert status == 403 and json.loads(body) == {"error": "errors.requestFailed"}
-        backend_from_container = backend.replace("127.0.0.1", "host.docker.internal")
+    # The proxy reaches the API over one owned network; host-published ports stay on loopback.
+    network = "scg-any640-" + uuid4().hex
+    backend_name = "scg-any640-backend-" + uuid4().hex
+    docker("network", "create", network)
+    try:
         with container(
-            "scg-any640-frontend-check",
-            3000,
-            {
-                "SCOPE_GUARD_API_ORIGIN": backend_from_container,
-            },
-        ) as frontend:
-            wait_ready(frontend + "/login")
-            for path in ("/api/locale", "/api/auth/register", "/api/analyze"):
-                status, _, body = request(frontend + path, "POST", {}, "https://evil.test")
-                assert status == 403 and json.loads(body) == {"error": "errors.requestFailed"}
+            "scg-any640-backend-check",
+            8000,
+            {"SCOPE_GUARD_ALLOWED_ORIGINS": allowed},
+            network=network,
+            name=backend_name,
+        ) as backend:
+            wait_ready(backend + "/health/live")
+            assert json.loads(request(backend + "/health/live")[2]) == {"status": "ok"}
+            status, _, body = request(backend + "/api/locale", "POST", {}, "https://evil.test")
+            assert status == 403 and json.loads(body) == {"error": "errors.requestFailed"}
+            # Without Portal configuration the entry fails closed and stays uncached.
             status, headers, body = request(
-                frontend + "/api/locale", "POST", {"locale": "ru"}, "https://app.test"
+                backend + "/api/auth/start", "POST", {}, "https://app.test"
             )
-            assert status == 200 and json.loads(body) == {"ok": True}
-            assert "locale=ru" in headers["set-cookie"] and "HttpOnly" not in headers["set-cookie"]
-            status, _, body = request(frontend + "/api/analyze", "POST", {}, "https://app.test")
-            assert status == 401 and json.loads(body) == {"error": "errors.authRequired"}
-            status, _, body = request(frontend + "/api/drafts")
-            assert status == 401 and json.loads(body) == {"error": "errors.authRequired"}
-            assert request(frontend + "/api/locale", "POST", {"locale": "en"})[0] == 200
-        with container(
-            "scg-any640-frontend-check",
-            3000,
-            {
-                "SCOPE_GUARD_API_ORIGIN": "http://127.0.0.1:9",
-            },
-        ) as frontend:
-            wait_ready(frontend + "/login")
-            for path in ("/api/drafts", "/api/drafts/not-a-uuid"):
-                status, headers, body = request(frontend + path)
+            assert status == 503 and json.loads(body) == {"error": "errors.requestFailed"}
+            assert headers["cache-control"] == "no-store"
+            with container(
+                "scg-any640-frontend-check",
+                3000,
+                {
+                    "SCOPE_GUARD_API_ORIGIN": f"http://{backend_name}:8000",
+                },
+                network=network,
+            ) as frontend:
+                wait_ready(frontend + "/login")
+                for path in ("/api/locale", "/api/auth/start", "/api/analyze"):
+                    status, _, body = request(frontend + path, "POST", {}, "https://evil.test")
+                    assert status == 403 and json.loads(body) == {"error": "errors.requestFailed"}
+                status, headers, body = request(
+                    frontend + "/api/locale", "POST", {"locale": "ru"}, "https://app.test"
+                )
+                assert status == 200 and json.loads(body) == {"ok": True}
+                assert (
+                    "locale=ru" in headers["set-cookie"] and "HttpOnly" not in headers["set-cookie"]
+                )
+                status, _, body = request(frontend + "/api/analyze", "POST", {}, "https://app.test")
+                assert status == 401 and json.loads(body) == {"error": "errors.authRequired"}
+                status, _, body = request(frontend + "/api/drafts")
+                assert status == 401 and json.loads(body) == {"error": "errors.authRequired"}
+                # The proxy keeps the fail-closed entry uncached; local credentials are gone.
+                status, headers, body = request(
+                    frontend + "/api/auth/start", "POST", {}, "https://app.test"
+                )
                 assert status == 503 and json.loads(body) == {"error": "errors.requestFailed"}
                 assert headers["cache-control"] == "private, no-store"
+                status, _, body = request(frontend + "/api/auth/me")
+                assert status == 401 and json.loads(body) == {"error": "errors.authRequired"}
+                for path in ("/api/auth/register", "/api/auth/login"):
+                    assert request(frontend + path, "POST", {})[0] == 404
+                assert request(frontend + "/api/locale", "POST", {"locale": "en"})[0] == 200
+            with container(
+                "scg-any640-frontend-check",
+                3000,
+                {
+                    "SCOPE_GUARD_API_ORIGIN": "http://127.0.0.1:9",
+                },
+            ) as frontend:
+                wait_ready(frontend + "/login")
+                for path in ("/api/drafts", "/api/drafts/not-a-uuid"):
+                    status, headers, body = request(frontend + path)
+                    assert status == 503 and json.loads(body) == {"error": "errors.requestFailed"}
+                    assert headers["cache-control"] == "private, no-store"
+    finally:
+        docker("network", "rm", network)
     subprocess.run(
         [
             __import__("sys").executable,
@@ -146,8 +177,8 @@ def main():
         check=True,
     )
     print(
-        "Container builds, production HTTP smoke and static proxy checks passed; "
-        "owned containers removed."
+        "Container builds, production HTTP smoke, fail-closed Portal entry and static proxy "
+        "checks passed; owned containers removed."
     )
     return 0
 

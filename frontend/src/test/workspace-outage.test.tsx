@@ -9,6 +9,24 @@ import { LocalizationProvider } from '@/shared/i18n/provider'
 import { workflowFixture } from './workflow-fixture'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+it('closes the workspace when sign-out fails and retries sign-out without reopening it on focus', async () => {
+  const { state } = workflowFixture()
+  document.cookie = 'locale=en; Path=/'
+  const router = createMemoryRouter(routes, { initialEntries: ['/projects/new'] })
+  render(<LocalizationProvider><SessionProvider><RouterProvider router={router} /></SessionProvider></LocalizationProvider>)
+  await screen.findByRole('textbox', { name: /Project name/ })
+  state.failure = '/api/auth/logout'
+  fireEvent.click(screen.getByRole('button', { name: en.nav.logout }))
+  await screen.findByRole('alert')
+  expect(screen.queryByRole('textbox', { name: /Project name/ })).toBeNull()
+  fireEvent(window, new Event('focus'))
+  expect(state.calls.filter(call => call.path === '/api/auth/me')).toHaveLength(1)
+  state.failure = ''
+  fireEvent.click(screen.getByRole('button', { name: en.drafts.retry }))
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(state.calls.filter(call => call.path === '/api/auth/logout')).toHaveLength(2)
+})
+
 it('retains an unsaved project form when a background session refresh returns 503', async () => {
   const fixture = workflowFixture()
   document.cookie = 'locale=en; Path=/'

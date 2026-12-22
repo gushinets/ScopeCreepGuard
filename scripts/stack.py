@@ -10,21 +10,17 @@ COMPONENTS = {
     "front": "frontend",
     "back": "backend",
     "postgres": "postgres",
-    "mailpit": "mailpit",
     "llm_worker": "llm-worker",
     "export_worker": "export-worker",
-    "email_worker": "email-worker",
 }
 SERVICES = {
     "front": "app",
     "back": "backend",
     "postgres": "postgres",
-    "mailpit": "mailpit",
     "llm_worker": "llm-worker",
     "export_worker": "export-worker",
-    "email_worker": "email-worker",
 }
-APPLICATION_SERVICES = ("app", "backend", "llm-worker", "export-worker", "email-worker")
+APPLICATION_SERVICES = ("app", "backend", "llm-worker", "export-worker")
 
 
 def main():
@@ -94,7 +90,6 @@ def main():
                 "backend",
                 "llm-worker",
                 "export-worker",
-                "email-worker",
             )
             compose("up", "-d", "--no-deps", "--no-build", "--force-recreate", "--wait", "app")
         elif args.action == "up":

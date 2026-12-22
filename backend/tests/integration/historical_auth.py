@@ -1,52 +1,55 @@
-"""Test-only auth for deliberately pre-0009 workflow fixtures.
+"""Test-only owner resolution for deliberately pre-0012 workflow fixtures.
 
-Never selected by runtime composition: current auth must require session_version.
-Historical tests exercise the former version-zero service contract explicitly.
+Never selected by runtime composition. Historical revisions have no Portal
+tables, so these fixtures seed their own owner rows and resolve the API owner
+dependency from an in-memory cookie map instead of product authentication.
 """
 
+import secrets
 from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import Request
+from scope_guard_api import dependencies
+from sqlalchemy import text
 
-from scope_guard.database.models import UserRow
-from scope_guard.database.repositories.users import AuthUnitOfWork
-from scope_guard.domain.auth.repository import DuplicateEmail, User
+from scope_guard.services.auth.use_cases import AuthError
 
 
-class HistoricalUsers:
-    def __init__(self, session: AsyncSession):
-        self.session = session
+class HistoricalOwners:
+    """In-memory sessions for fixtures that must stay on a historical revision."""
 
-    async def by_email(self, email: str) -> User | None:
-        row = await self.session.scalar(select(UserRow).where(UserRow.email == email))
-        return User(row.id, row.email, row.password_hash) if row else None
+    def __init__(self):
+        self.sessions: dict[str, str] = {}
 
-    async def by_id(self, identifier: UUID) -> User | None:
-        row = await self.session.get(UserRow, identifier)
-        return User(row.id, row.email, row.password_hash) if row else None
+    async def seed(self, database, email: str) -> UUID:
+        """Insert one owner row of the frozen revision; it still requires credentials."""
+        async with database.new_uow() as work:
+            owner = await work.session.scalar(
+                text(
+                    "INSERT INTO users(email,password_hash) VALUES(:email,'synthetic') RETURNING id"
+                ),
+                {"email": email},
+            )
+            await work.commit()
+        return owner
 
-    async def insert(self, email: str, password_hash: str) -> User:
-        row = UserRow(email=email, password_hash=password_hash)
-        self.session.add(row)
-        try:
-            await self.session.flush()
-        except IntegrityError as error:
-            diagnostic = getattr(error.orig, "diag", None)
-            if getattr(diagnostic, "constraint_name", None) == "users_email_unique":
-                raise DuplicateEmail() from None
-            raise
-        from scope_guard.database.repositories.activity import profiles_supported
-        from scope_guard.database.repositories.profiles import Profiles
+    def issue(self, owner) -> str:
+        """Return the cookie value that stands for this owner inside these fixtures only."""
+        token = secrets.token_urlsafe(32)
+        self.sessions[token] = str(owner)
+        return token
 
-        if await profiles_supported(self.session):
-            await Profiles(self.session).create(row.id)
-        return User(row.id, row.email, row.password_hash)
+    def cookie(self, owner) -> str:
+        return "scg_session=" + self.issue(owner)
 
+    def install(self, app):
+        """Resolve the API owner dependency from these sessions; never from a token."""
 
-class HistoricalAuthUnitOfWork(AuthUnitOfWork):
-    async def __aenter__(self):
-        await super().__aenter__()
-        self.users = HistoricalUsers(self.work.session)
-        return self
+        async def current_owner(request: Request):
+            owner = self.sessions.get(request.cookies.get("scg_session", ""))
+            if owner is None:
+                raise AuthError("errors.authRequired", 401)
+            return {"id": owner}
+
+        app.dependency_overrides[dependencies.current_owner] = current_owner
+        return app

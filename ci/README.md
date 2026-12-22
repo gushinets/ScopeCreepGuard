@@ -19,21 +19,19 @@ settings, and uses UUID `scg-startup-test-*` projects. It never overrides migrat
 targets in release startup. Explicit historical targets are used only to prepare
 previous-release fixtures. It verifies component closures, full readiness,
 onboarding, locking/termination/failure gates, volume preservation and update
-sequencing, plus Mailpit SMTP contents and persistence after restart.
-Mailpit is verified by an isolated standard-library SMTP client, without public
-application endpoints or external delivery. Disposable named volumes are retained;
-removal requires explicit authorization. Container/network cleanup is restricted to the generated test project and labelled
+sequencing, plus the Portal delegation journey, parent revocation and dependency failure.
+The Portal journey is answered by a controlled HTTP stand inside the backend
+container's network namespace, without a deployed Portal or external delivery.
+Disposable named volumes are retained; removal requires explicit authorization. Container/network cleanup is restricted to the generated test project and labelled
 storage fixture. No paid provider jobs are submitted.
 
 Backend checks run the full pytest suite with `--require-integration`, followed
-by static analysis, contract and PDF checks on every covered branch. The
-containers job runs the full-stack `smoke-compose.sh`, then the additional
-`smoke-password-recovery.sh`; recovery does not replace the full-stack smoke.
-The recovery smoke reuses freshly built CI image tags and builds its private S3
-fixture. It combines the frontend/email-worker/Mailpit component entrypoints with
-owned PostgreSQL and private synthetic storage, without starting llm-worker.
-It checks RU/EN request → Mailpit → non-consuming GET → reset → ordinary login
-and notification. This additional bounded run does not claim application-wide
+by static analysis, contract and PDF checks on every covered branch.
+The containers job runs the full-stack `smoke-compose.sh` against freshly built
+CI image tags and its private S3 fixture. That smoke covers the Portal delegation
+journey (start, authorize, callback, protected requests), browser-bound attempt
+refusal, replay, parent revocation and a dependency failure that fails closed,
+without a deployed Portal. This bounded run does not claim application-wide
 readiness on its own.
 
 Backend integration tests create their own PostgreSQL containers/databases.
@@ -66,7 +64,7 @@ Minimum Compose 2.24.0 requires `--env-file ../.env` for startup from deploy;
 current Compose discovers root `.env` through the bootstrap. The matrix verifies
 the known 2.24 discovery limitation and the explicit fallback, not a silent skip.
 Root bare startup, explicit root/deploy entries, all components, Dokploy, project
-identity, volume mappings, migration gates and Mailpit boundaries are checked.
+identity, volume mappings, migration gates and Portal service-key boundaries are checked.
 The existing minimum-version job still verifies the official binary checksum.
 `ci/tests/` exercises branch histories and configuration-fixture isolation.
 

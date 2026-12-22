@@ -18,12 +18,14 @@ from scope_guard.domain.analysis.domain import DraftProofBinding, DraftProofClai
 from scope_guard.domain.analysis.normalization import parse_snapshot
 from scope_guard.integrations.auth.draft_proofs import DraftProofs
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("historical_auth")]
+pytestmark = pytest.mark.integration
 FIXTURE = json.loads((Path(__file__).parents[1] / "fixtures/contracts.json").read_text())
 SECRET = "synthetic-pdf-secret-at-least-32-characters"
 
 
-def test_pdf_download_is_owned_historical_and_read_only(disposable_url, monkeypatch):
+def test_pdf_download_is_owned_historical_and_read_only(
+    disposable_url, monkeypatch, historical_auth
+):
     prepare_alembic(disposable_url)
 
     async def run():
@@ -38,13 +40,12 @@ def test_pdf_download_is_owned_historical_and_read_only(disposable_url, monkeypa
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
+            historical_auth.install(app)
             cookies, users = [], []
             for address in ("owner@pdf.test", "foreign@pdf.test"):
-                response = await client.post(
-                    "/api/auth/register", json={"email": address, "password": "12345678"}
-                )
-                cookies.append(response.headers["set-cookie"].split(";")[0])
-                users.append(response.json()["user"]["id"])
+                seeded = await historical_auth.seed(app.state.database, address)
+                cookies.append(historical_auth.cookie(seeded))
+                users.append(str(seeded))
 
             async def call(method, path, body=None, owner=0):
                 return await client.request(

@@ -481,8 +481,9 @@ def test_legacy_multiple_drafts_preserve_ids_and_missing_provenance(disposable_u
     engine.dispose()
 
 
-@pytest.mark.usefixtures("historical_auth")
-def test_saved_fixture_http_workflow_and_restart_safe_export(disposable_url, monkeypatch):
+def test_saved_fixture_http_workflow_and_restart_safe_export(
+    disposable_url, monkeypatch, historical_auth
+):
     import asyncio
     import json
     from pathlib import Path
@@ -532,11 +533,9 @@ def test_saved_fixture_http_workflow_and_restart_safe_export(disposable_url, mon
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
-            identity = await client.post(
-                "/api/auth/register", json={"email": "http@example.test", "password": "12345678"}
-            )
-            assert identity.status_code == 201
-            owner = UUID(identity.json()["user"]["id"])
+            historical_auth.install(app)
+            owner = await historical_auth.seed(app.state.database, "http@example.test")
+            client.cookies.set("scg_session", historical_auth.issue(owner))
             project_response = await client.post(
                 "/api/v2/projects", json={**fixture["projectInput"], "operationId": str(uuid4())}
             )
@@ -697,9 +696,11 @@ def test_saved_fixture_http_workflow_and_restart_safe_export(disposable_url, mon
             ] == "expired"
             foreign = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test")
             async with foreign:
-                await foreign.post(
-                    "/api/auth/register",
-                    json={"email": "foreign@example.test", "password": "12345678"},
+                foreign.cookies.set(
+                    "scg_session",
+                    historical_auth.issue(
+                        await historical_auth.seed(app.state.database, "foreign@example.test")
+                    ),
                 )
                 assert (
                     await foreign.get(f"/api/v2/exports/{export['id']}/download")

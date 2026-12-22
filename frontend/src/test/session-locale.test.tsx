@@ -10,14 +10,14 @@ import { useLocale } from 'use-intl'
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); document.cookie = 'locale=; Max-Age=0; Path=/' })
 function Identity() { const { user, error } = useSession(); return <p>{user?.id ?? error ?? 'anonymous'}</p> }
 it('expires authenticated memory after a protected API returns 401', async () => {
-  vi.stubGlobal('fetch', vi.fn(async input => String(input) === '/api/auth/me' ? Response.json({ user: { id: 'owner', email: 'x@example.test' } }) : Response.json({ error: 'errors.authRequired' }, { status: 401 })))
+  vi.stubGlobal('fetch', vi.fn(async input => String(input) === '/api/auth/me' ? Response.json({ user: { id: 'owner' } }) : Response.json({ error: 'errors.authRequired' }, { status: 401 })))
   render(<SessionProvider><Identity /></SessionProvider>)
   await screen.findByText('owner')
   await expect(apiJson('/api/v2/projects')).rejects.toMatchObject({ status: 401 })
   await waitFor(() => expect(screen.queryByText('owner')).toBeNull())
 })
 it('preserves an authenticated identity through a temporary service outage', async () => {
-  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ user: { id: 'owner', email: 'x@example.test' } })).mockResolvedValue(Response.json({ error: 'errors.requestFailed' }, { status: 503 }))
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ user: { id: 'owner' } })).mockResolvedValue(Response.json({ error: 'errors.requestFailed' }, { status: 503 }))
   vi.stubGlobal('fetch', fetcher)
   render(<SessionProvider><Identity /></SessionProvider>)
   await screen.findByText('owner')

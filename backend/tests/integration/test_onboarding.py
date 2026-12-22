@@ -3,11 +3,11 @@
 import asyncio
 
 import pytest
+from integration.support import portal_owner
 from sqlalchemy import create_engine, text
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.profiles import ProfilesUnitOfWork
-from scope_guard.database.repositories.users import Users
 from scope_guard.database.session import Database, normalize_url
 from scope_guard.services.profiles.service import ProfileService
 
@@ -42,24 +42,24 @@ def test_persistence_isolation_and_terminal_concurrency(disposable_url):
         service = ProfileService(lambda: ProfilesUnitOfWork(database.new_uow()))
         try:
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("new@example.test", "synthetic")
-                other = await Users(work.session).insert("other@example.test", "synthetic")
+                owner = await portal_owner(work.session)
+                other = await portal_owner(work.session)
                 await work.commit()
-            assert await service.onboarding(owner.id) == {"status": "not_started", "step": 0}
+            assert await service.onboarding(owner) == {"status": "not_started", "step": 0}
             for event in ("form_opened", "project_saved", "check_submitted", "result_viewed"):
-                await service.onboarding(owner.id, event)
+                await service.onboarding(owner, event)
             await asyncio.gather(
-                service.onboarding(owner.id, "form_opened"),
-                service.onboarding(owner.id, "project_saved"),
-                service.onboarding(owner.id, "skip"),
+                service.onboarding(owner, "form_opened"),
+                service.onboarding(owner, "project_saved"),
+                service.onboarding(owner, "skip"),
             )
-            assert await service.onboarding(owner.id) == {"status": "completed", "step": 4}
-            assert await service.onboarding(other.id) == {"status": "not_started", "step": 0}
+            assert await service.onboarding(owner) == {"status": "completed", "step": 4}
+            assert await service.onboarding(other) == {"status": "not_started", "step": 0}
             await asyncio.gather(
-                service.onboarding(other.id, "skip"),
-                service.onboarding(other.id, "form_opened"),
+                service.onboarding(other, "skip"),
+                service.onboarding(other, "form_opened"),
             )
-            assert (await service.onboarding(other.id))["status"] == "skipped"
+            assert (await service.onboarding(other))["status"] == "skipped"
         finally:
             await database.close()
 

@@ -16,7 +16,7 @@ from scope_guard.domain.analysis.domain import DraftProofBinding, DraftProofClai
 from scope_guard.domain.analysis.normalization import parse_snapshot
 from scope_guard.integrations.auth.draft_proofs import DraftProofs
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("historical_auth")]
+pytestmark = pytest.mark.integration
 FIXTURE = json.loads((Path(__file__).parents[1] / "fixtures/contracts.json").read_text())
 CARD = {
     "name": "Website",
@@ -30,7 +30,9 @@ CARD = {
 SECRET = "synthetic-draft-secret-at-least-32-characters"
 
 
-def test_draft_owner_concurrency_retry_updates_and_legacy(disposable_url, monkeypatch):
+def test_draft_owner_concurrency_retry_updates_and_legacy(
+    disposable_url, monkeypatch, historical_auth
+):
     prepare_alembic(disposable_url)
 
     async def run():
@@ -58,13 +60,12 @@ def test_draft_owner_concurrency_retry_updates_and_legacy(disposable_url, monkey
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
+            historical_auth.install(app)
             cookies, users = [], []
             for email in ("owner@example.test", "other@example.test"):
-                response = await client.post(
-                    "/api/auth/register", json={"email": email, "password": "12345678"}
-                )
-                users.append(response.json()["user"]["id"])
-                cookies.append(response.headers["set-cookie"].split(";")[0])
+                seeded = await historical_auth.seed(app.state.database, email)
+                users.append(str(seeded))
+                cookies.append(historical_auth.cookie(seeded))
 
             async def call(method, path, body=None, owner=0):
                 return await client.request(
@@ -221,7 +222,9 @@ def test_draft_owner_concurrency_retry_updates_and_legacy(disposable_url, monkey
 
 
 @pytest.mark.parametrize("table", ["drafts", "projects", "commit"])
-def test_draft_transaction_rolls_back_injected_database_failure(disposable_url, table):
+def test_draft_transaction_rolls_back_injected_database_failure(
+    disposable_url, table, historical_auth
+):
     prepare_alembic(disposable_url)
 
     async def run():
@@ -237,12 +240,10 @@ def test_draft_transaction_rolls_back_injected_database_failure(disposable_url, 
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
-            user = (
-                await client.post(
-                    "/api/auth/register",
-                    json={"email": "owner@example.test", "password": "12345678"},
-                )
-            ).json()["user"]
+            historical_auth.install(app)
+            seeded = await historical_auth.seed(app.state.database, "owner@example.test")
+            client.cookies.set("scg_session", historical_auth.issue(seeded))
+            user = {"id": str(seeded)}
             project = (await client.post("/api/projects", json=CARD)).json()["project"]
             proof = DraftProofs(SECRET, lambda: 1791622800).issue(
                 DraftProofClaims(

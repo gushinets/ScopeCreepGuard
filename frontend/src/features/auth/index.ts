@@ -1,4 +1,7 @@
 export { SessionProvider, SessionContext, useSession } from './session'
 export type { AuthUser } from './session'
-export { AuthForm } from './auth-form'
+export { captureCallback } from './portal'
+export { PortalSignIn } from './portal-sign-in'
+export { PortalCallbackPage } from './portal-callback'
 export { ProductSession } from './product-session'
+export { AuthShell } from './auth-shell'

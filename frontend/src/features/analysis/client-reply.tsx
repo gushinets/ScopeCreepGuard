@@ -1,3 +1,4 @@
+import { apiFetch } from '@/shared/api/client'
 import { useEffect, useRef, useState } from 'react'
 import { CheckCheck, Copy, LoaderCircle, RotateCcw } from 'lucide-react'
 import { useTranslations } from 'use-intl'
@@ -71,12 +72,11 @@ export function ClientReply({
 
     try {
       if (onRegenerate) { await onRegenerate(); return }
-      const response = await fetch('/api/replies/regenerate', {
+      const response = await apiFetch('/api/replies/regenerate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectId, request, tone, previousReply, ...(result.clientLanguage ? { documentLanguage: result.clientLanguage } : {}) }),
       })
-      if (!response.ok) throw new Error(`Reply regeneration failed: ${response.status}`)
 
       const body: unknown = await response.json()
       if (

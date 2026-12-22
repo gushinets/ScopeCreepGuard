@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from scope_guard.core.config import Settings
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("historical_auth")]
+pytestmark = pytest.mark.integration
 SECRET = "slice-f-secret-at-least-32-characters"
 CARD = {
     "name": "Website",
@@ -22,7 +22,7 @@ CARD = {
 }
 
 
-def test_history_evaluation_export_and_owner_isolation(disposable_url):
+def test_history_evaluation_export_and_owner_isolation(disposable_url, historical_auth):
     prepare_alembic(disposable_url)
 
     async def run():
@@ -49,14 +49,13 @@ def test_history_evaluation_export_and_owner_isolation(disposable_url):
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
+            historical_auth.install(app)
             cookies = []
             users = []
             for email in ("owner@example.test", "other@example.test"):
-                response = await client.post(
-                    "/api/auth/register", json={"email": email, "password": "12345678"}
-                )
-                cookies.append(response.headers["set-cookie"].split(";")[0])
-                users.append(response.json()["user"]["id"])
+                seeded = await historical_auth.seed(app.state.database, email)
+                cookies.append(historical_auth.cookie(seeded))
+                users.append(str(seeded))
 
             async def call(method, path, body=None, owner=0, raw=None):
                 return await client.request(
@@ -261,7 +260,7 @@ def test_history_evaluation_export_and_owner_isolation(disposable_url):
 
 
 def test_manual_history_rolls_back_insert_and_last_checked_when_commit_fails(
-    disposable_url, monkeypatch
+    disposable_url, monkeypatch, historical_auth
 ):
     prepare_alembic(disposable_url)
 
@@ -277,11 +276,10 @@ def test_manual_history_rolls_back_insert_and_last_checked_when_commit_fails(
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
-            registered = await client.post(
-                "/api/auth/register",
-                json={"email": "rollback@example.test", "password": "12345678"},
+            historical_auth.install(app)
+            cookie = historical_auth.cookie(
+                await historical_auth.seed(app.state.database, "rollback@example.test")
             )
-            cookie = registered.headers["set-cookie"].split(";")[0]
             project = await client.post("/api/projects", json=CARD, headers={"cookie": cookie})
             project_id = project.json()["project"]["id"]
 

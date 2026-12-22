@@ -1,0 +1,107 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router'
+import { LocalizationProvider } from '@/shared/i18n/provider'
+import en from '@/shared/i18n/messages/en.json'
+import { PortalSignIn } from './portal-sign-in'
+import { SessionProvider } from './session'
+
+const opaque = (seed: string) => seed.repeat(43).slice(0, 43)
+const AUTHORIZE = `https://portal.test/ru/backend/authorize?consumer_id=scope-creep-guard&state=${opaque('s')}&code_challenge=${opaque('c')}&code_challenge_method=S256`
+
+type Handler = (path: string, init?: RequestInit) => Response | Promise<Response>
+const guest: Handler = path => path === '/api/auth/me'
+  ? Response.json({ error: 'errors.authRequired' }, { status: 401 })
+  : Response.json({ error: 'errors.requestFailed' }, { status: 500 })
+
+function serve(handler: Handler) {
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => handler(String(input), init))
+  vi.stubGlobal('fetch', fetcher)
+  return fetcher
+}
+
+function renderSignIn(entry = '/login') {
+  const leave = vi.fn()
+  render(<LocalizationProvider><SessionProvider><MemoryRouter initialEntries={[entry]}><PortalSignIn leave={leave} /></MemoryRouter></SessionProvider></LocalizationProvider>)
+  return leave
+}
+
+const started = (fetcher: ReturnType<typeof serve>) => fetcher.mock.calls.filter(([input]) => String(input) === '/api/auth/start')
+
+beforeEach(() => { document.cookie = 'locale=en; Path=/' })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); document.cookie = 'locale=; Max-Age=0; Path=/' })
+
+it('asks its own API for the Portal page and leaves the application for it', async () => {
+  const fetcher = serve(path => path === '/api/auth/start' ? Response.json({ authorizeUrl: AUTHORIZE }) : guest(path))
+  const leave = renderSignIn('/login?returnTo=/history')
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
+  expect(leave.mock.calls[0][0]).toContain('/ru/backend/authorize?')
+  expect(started(fetcher)).toHaveLength(1)
+  const [, init] = started(fetcher)[0]
+  expect(init?.method).toBe('POST')
+  expect(init?.credentials).toBe('same-origin')
+  expect(JSON.parse(String(init?.body))).toEqual({ returnTo: '/history' })
+  expect(fetcher.mock.calls.every(([input]) => String(input).startsWith('/api/'))).toBe(true)
+})
+
+it('waits for the start answer without sending a second request', async () => {
+  let release!: (response: Response) => void
+  const fetcher = serve(path => path === '/api/auth/start' ? new Promise<Response>(resolve => { release = resolve }) : guest(path))
+  const leave = renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  expect((await screen.findByRole('status')).textContent).toBe(en.auth.portalWaiting)
+  const waiting = screen.getByRole('button', { name: en.auth.portalAction }) as HTMLButtonElement
+  expect(waiting.disabled).toBe(true)
+  fireEvent.click(waiting)
+  expect(started(fetcher)).toHaveLength(1)
+  release(Response.json({ authorizeUrl: AUTHORIZE }))
+  await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
+})
+
+it('keeps the visitor here, explains a Portal outage and returns focus to the action', async () => {
+  let attempt = 0
+  const fetcher = serve(path => path === '/api/auth/start'
+    ? (++attempt === 1
+      ? Response.json({ error: 'errors.portalUnavailable' }, { status: 503, headers: { 'Retry-After': '30' } })
+      : Response.json({ authorizeUrl: AUTHORIZE }))
+    : guest(path))
+  const leave = renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.portalUnavailable)
+  const retry = screen.getByRole('button', { name: en.auth.portalRetry })
+  await waitFor(() => expect(document.activeElement).toBe(retry))
+  expect(leave).not.toHaveBeenCalled()
+  fireEvent.click(retry)
+  await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
+  expect(started(fetcher)).toHaveLength(2)
+})
+
+it.each([
+  ['an insecure page', `http://portal.test/ru/backend/authorize?consumer_id=scope-creep-guard&state=${opaque('s')}&code_challenge=${opaque('c')}&code_challenge_method=S256`],
+  ['another path', `https://portal.test/authorize?consumer_id=scope-creep-guard&state=${opaque('s')}&code_challenge=${opaque('c')}&code_challenge_method=S256`],
+])('refuses to leave for %s', async (_label, authorizeUrl) => {
+  serve(path => path === '/api/auth/start' ? Response.json({ authorizeUrl }) : guest(path))
+  const leave = renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.requestFailed)
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: en.auth.portalRetry })))
+  expect(leave).not.toHaveBeenCalled()
+})
+
+it('reports a transport failure without leaving', async () => {
+  serve(path => path === '/api/auth/start' ? Promise.reject(new TypeError('offline')) : guest(path))
+  const leave = renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.requestFailed)
+  expect(leave).not.toHaveBeenCalled()
+})
+
+it.each(['https://evil.test/steal', '//evil.test/steal', '/projects?token=secret'])('sends only an application destination as returnTo: %s', async value => {
+  const fetcher = serve(path => path === '/api/auth/start' ? Response.json({ authorizeUrl: AUTHORIZE }) : guest(path))
+  const leave = renderSignIn(`/login?returnTo=${encodeURIComponent(value)}`)
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
+  expect(JSON.parse(String(started(fetcher)[0][1]?.body))).toEqual({ returnTo: '/' })
+})

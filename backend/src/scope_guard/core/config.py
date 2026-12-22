@@ -1,9 +1,12 @@
+import re
 from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from scope_guard.domain.auth.portal import AUTHORIZE_SUFFIX, CALLBACK_PATH, portal_url
 
 
 class Settings(BaseSettings):
@@ -23,8 +26,6 @@ class Settings(BaseSettings):
     @field_validator("trusted_proxy_hosts")
     @classmethod
     def validate_proxy_hosts(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        import re
-
         if len(values) > 8 or any(
             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}", value) for value in values
         ):
@@ -85,36 +86,51 @@ class Settings(BaseSettings):
         default=None, validation_alias=AliasChoices("SCOPE_GUARD_DATABASE_URL", "DATABASE_URL")
     )
 
-    public_app_url: str | None = None
+    portal_api_url: str | None = None
+    portal_authorize_url: str | None = None
+    portal_callback_url: str | None = None
+    portal_consumer_id: str | None = None
+    portal_tenant_id: str | None = None
+    portal_region: str | None = None
+    portal_service_key: SecretStr | None = None
+    portal_exchange_timeout: float = Field(default=5, gt=0, le=30, allow_inf_nan=False)
+    portal_introspect_timeout: float = Field(default=2, gt=0, le=30, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def validate_public_app_url(self):
-        if self.public_app_url is None:
+    def validate_portal(self):
+        configured = (
+            self.portal_api_url,
+            self.portal_authorize_url,
+            self.portal_callback_url,
+            self.portal_consumer_id,
+            self.portal_tenant_id,
+            self.portal_region,
+            self.portal_service_key,
+        )
+        if all(value is None for value in configured):
             return self
-        url = urlsplit(self.public_app_url)
-        _ = url.port  # Reject malformed and out-of-range ports at configuration time.
-        local = url.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (
-            url.scheme not in {"http", "https"}
-            or not url.hostname
-            or url.username is not None
-            or url.password is not None
-            or url.path not in {"", "/"}
-            or url.query
-            or url.fragment
-            or any(ord(c) < 33 for c in self.public_app_url)
-            or (url.scheme == "http" and (self.production or not local))
-        ):
-            raise ValueError("invalid_public_app_url")
-        self.public_app_url = self.public_app_url.rstrip("/")
+        if any(value is None for value in configured):
+            raise ValueError("incomplete_portal_configuration")
+        self.portal_api_url = portal_url(
+            self.portal_api_url, origin_only=True, production=self.production
+        ).rstrip("/")
+        self.portal_authorize_url = portal_url(
+            self.portal_authorize_url, origin_only=False, production=self.production
+        )
+        if not urlsplit(self.portal_authorize_url).path.endswith(AUTHORIZE_SUFFIX):
+            raise ValueError("invalid_portal_authorize_url")
+        # The Portal redirects only to this fixed callback, so it must be the
+        # product's own page on an origin that already admits browser requests.
+        if self.portal_callback_url not in {
+            origin + CALLBACK_PATH for origin in self.allowed_origins
+        }:
+            raise ValueError("invalid_portal_callback_url")
+        portal_url(self.portal_callback_url, origin_only=False, production=self.production)
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", self.portal_consumer_id):
+            raise ValueError("invalid_portal_consumer_id")
+        for value in (self.portal_tenant_id, self.portal_region):
+            if not re.fullmatch(r"[^\s\x00-\x1f\x7f]{1,64}", value):
+                raise ValueError("invalid_portal_scope")
+        if not self.portal_service_key.get_secret_value():
+            raise ValueError("invalid_portal_service_key")
         return self
-
-    smtp_host: str = "mailpit"
-    smtp_port: int = Field(default=1025, ge=1, le=65535)
-    smtp_sender_address: str = "no-reply-scopecreepguard@mail.com"
-    smtp_sender_name: str | None = "ScopeCreepGuard"
-    smtp_transport: Literal["none", "starttls", "tls"] = "none"
-    smtp_username: str | None = None
-    smtp_password: SecretStr | None = None
-    smtp_timeout: float = Field(default=10, gt=0, le=120, allow_inf_nan=False)
-    smtp_deadline: float = Field(default=30, gt=0, le=300, allow_inf_nan=False)

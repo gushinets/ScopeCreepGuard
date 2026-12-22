@@ -260,6 +260,9 @@ def _verify_llm_schema_v5(connection: Connection) -> None:
         raise SchemaCompatibilityError(differences)
 
 
+PORTAL_REVISION = "0012_portal_sessions"
+PORTAL_TABLES = ("portal_login_attempts", "portal_sessions", "portal_policy_revisions")
+
 PROFILE_TABLES = TABLES + (
     "draft_revisions",
     "analysis_runs",
@@ -278,7 +281,12 @@ PROFILE_TABLES = TABLES + (
 
 
 def inspect_profile_schema(
-    connection: Connection, *, auth_tokens=False, email_confirmation=False, password_recovery=False
+    connection: Connection,
+    *,
+    auth_tokens=False,
+    email_confirmation=False,
+    password_recovery=False,
+    portal_sessions=False,
 ) -> dict:
     """Whole managed catalog, including all behavior and immutable guard definitions."""
     actual = inspect_schema(
@@ -286,7 +294,8 @@ def inspect_profile_schema(
         PROFILE_TABLES
         + (("auth_tokens",) if auth_tokens else ())
         + (("email_confirmation_attempts",) if email_confirmation else ())
-        + (("email_jobs", "recovery_limits") if password_recovery else ()),
+        + (("email_jobs", "recovery_limits") if password_recovery else ())
+        + (PORTAL_TABLES if portal_sessions else ()),
     )
     actual["functions"] = [
         dict(row)
@@ -307,12 +316,15 @@ def verify_profile_schema(
     auth_tokens=False,
     email_confirmation=False,
     password_recovery=False,
+    portal_sessions=False,
 ) -> None:
     verify_managed_schema(connection)
     expected = json.loads(
         Path(__file__)
         .with_name(
-            "0011_password_recovery_schema.json"
+            f"{PORTAL_REVISION}_schema.json"
+            if portal_sessions
+            else "0011_password_recovery_schema.json"
             if password_recovery
             else "0010_email_confirmation_schema.json"
             if email_confirmation
@@ -337,6 +349,7 @@ def verify_profile_schema(
             auth_tokens=auth_tokens,
             email_confirmation=email_confirmation,
             password_recovery=password_recovery,
+            portal_sessions=portal_sessions,
         ),
         expected,
     )
@@ -354,6 +367,7 @@ def verify_profile_schema(
             - ({"auth_tokens"} if auth_tokens else set())
             - ({"email_confirmation_attempts"} if email_confirmation else set())
             - ({"email_jobs", "recovery_limits"} if password_recovery else set())
+            - (set(PORTAL_TABLES) if portal_sessions else set())
             - {"alembic_version"}
         )
     )
@@ -366,7 +380,9 @@ def verify_llm_schema(connection: Connection) -> None:
     revisions = (
         connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
     )
-    if revisions == ["0011_password_recovery"]:
+    if revisions == [PORTAL_REVISION]:
+        verify_portal_sessions_schema(connection)
+    elif revisions == ["0011_password_recovery"]:
         verify_password_recovery_schema(connection)
     elif revisions == ["0010_email_confirmation"]:
         verify_email_confirmation_schema(connection)
@@ -384,7 +400,9 @@ def verify_llm_schema(connection: Connection) -> None:
 
 def verify_nonblocking_schema(connection):
     revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    if revision == "0011_password_recovery":
+    if revision == PORTAL_REVISION:
+        verify_portal_sessions_schema(connection)
+    elif revision == "0011_password_recovery":
         verify_password_recovery_schema(connection)
     elif revision == "0010_email_confirmation":
         verify_email_confirmation_schema(connection)
@@ -443,3 +461,13 @@ def verify_password_recovery_schema(connection):
 
 
 REVISION_VALIDATORS["0011_password_recovery"] = verify_password_recovery_schema
+
+
+def verify_portal_sessions_schema(connection: Connection) -> None:
+    revisions = connection.exec_driver_sql("SELECT version_num FROM public.alembic_version")
+    if revisions.scalars().all() != [PORTAL_REVISION]:
+        raise SchemaCompatibilityError([SchemaDifference("expected_" + PORTAL_REVISION)])
+    verify_profile_schema(connection, portal_sessions=True)
+
+
+REVISION_VALIDATORS[PORTAL_REVISION] = verify_portal_sessions_schema

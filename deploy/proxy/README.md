@@ -11,7 +11,7 @@ the existing project name and environment. The local canonical entry point is
 `deploy/compose.yaml` (pass the root `.env` explicitly). PostgreSQL health gates
 the one-shot `migrate` service; guarded locked Alembic must complete successfully
 before API or workers start. API/workers never migrate at startup; backend
-readiness gates frontend. Keep local Mailpit outside public proxy routes.
+readiness gates frontend. Keep Portal authorize and API origins outside this application's proxy routes.
 Production uses one API worker/replica for the existing in-process generation
 limiter. Publish matching image pairs; rollback images without downgrading schema
 or enabling retired Drizzle migration tooling.
@@ -36,8 +36,8 @@ Nginx always overwrites `X-Scope-Guard-Client-IP` with `$remote_addr`; callers'
 versions are discarded. The backend accepts exactly one syntactically valid IPv4
 or IPv6 value only from a trusted immediate peer. Missing, duplicate, scoped or
 malformed values fall back to the peer, as do all untrusted direct requests.
-`X-Forwarded-For` is never interpreted by the backend. Confirmation and recovery
-share this resolver; separate global limits still apply.
+`X-Forwarded-For` is never interpreted by the backend. Product rate limits share
+this resolver; separate global limits still apply.
 
 For an edge proxy in front of Nginx, set `SCOPE_GUARD_EDGE_PROXY_CIDRS` to a
 space-separated list of the actual trusted edge network CIDRs. Empty (default)

@@ -1,6 +1,7 @@
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createSessionToken } from '@/test/session-fixture'
+import { SignJWT } from 'jose'
+import { getAuthSecret } from '@/test/session-reference'
 import { analysisFixture } from '@/features/drafts/model/fixtures'
 import { verifyDraftProof } from '@/test/draft-proof-reference'
 import { issueDraftProof } from '@/test/draft-proof-fixture'
@@ -25,15 +26,17 @@ it('authenticates complete analysis and project claims', async () => {
   expect(verified.analysisSnapshot).toEqual(analysisFixture)
   expect(verified.projectSnapshot).toEqual(claims.projectSnapshot)
 })
-it('rejects a changed signed payload and session tokens', async () => {
+it('rejects a changed signed payload and a token signed with AUTH_SECRET', async () => {
   const proof = await issueDraftProof(claims)
   const [header, raw, signature] = proof.split('.')
   const payload = JSON.parse(Buffer.from(raw, 'base64url').toString())
   payload.analysisSnapshot.verdict = 'in_scope'
   const forged = [header, Buffer.from(JSON.stringify(payload)).toString('base64url'), signature].join('.')
   await expect(verifyDraftProof(forged, claims)).rejects.toThrow()
-  const session = await createSessionToken({ id: claims.userId, email: 'owner@example.test' })
-  await expect(verifyDraftProof(session, claims)).rejects.toThrow()
+  const sessionLike = await new SignJWT({ sub: claims.userId, email: 'owner@example.test' })
+    .setProtectedHeader({ alg: 'HS256' })
+    .sign(getAuthSecret())
+  await expect(verifyDraftProof(sessionLike, claims)).rejects.toThrow()
 })
 it.each([
   { userId: 'another-user' }, { projectId: 'another-project' },

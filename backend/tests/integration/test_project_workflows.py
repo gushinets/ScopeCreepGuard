@@ -14,7 +14,7 @@ from scope_guard.core.config import Settings
 from scope_guard.database.repositories.projects import ProjectUnitOfWork
 from scope_guard.services.projects.use_cases import ProjectService
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("historical_auth")]
+pytestmark = pytest.mark.integration
 CARD = {
     "name": " Website ",
     "clientName": " Owner ",
@@ -28,7 +28,7 @@ CARD = {
 }
 
 
-def test_project_ownership_history_snapshots_and_cascades(disposable_url):
+def test_project_ownership_history_snapshots_and_cascades(disposable_url, historical_auth):
     prepare_alembic(disposable_url)
 
     async def run():
@@ -43,14 +43,11 @@ def test_project_ownership_history_snapshots_and_cascades(disposable_url):
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
+            historical_auth.install(app)
             owners = []
             for email in ("owner@example.test", "other@example.test"):
-                response = await client.post(
-                    "/api/auth/register", json={"email": email, "password": "12345678"}
-                )
-                owners.append(
-                    (response.json()["user"]["id"], response.headers["set-cookie"].split(";")[0])
-                )
+                seeded = await historical_auth.seed(app.state.database, email)
+                owners.append((str(seeded), historical_auth.cookie(seeded)))
             owner, cookie = owners[0]
             foreign, foreign_cookie = owners[1]
 
