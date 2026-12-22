@@ -44,9 +44,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     void navigate(workspacePath(view, current.search, current.hash, projectId), { state: current.state })
     internal.current = false
   }
-  async function beforeTransition() {
-    if (formGuard.current && !formGuard.current()) throw new Error('Navigation cancelled')
+  async function beforeLeave() {
+    if (formGuard.current && !formGuard.current()) return false
     await editor.beforeNavigate()
+    return true
+  }
+  async function beforeTransition() {
+    if (!await beforeLeave()) throw new Error('Navigation cancelled')
   }
   const projects = useProjectActions(editor, resources, commands, beforeTransition, show)
   const history = useHistoryCommands(editor, commands, entry => {
@@ -160,7 +164,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const analysisValue: AnalysisValue = { ...analysis, status: analysis.phase ?? (result ? 'result' : 'idle'), result,
     analysisProject: selectedProject && snapshot?.analysisRun ? { ...selectedProject, ...snapshot.analysisRun.projectSnapshot, id: selectedProject.id, history: selectedProject.history } : selectedProject,
     analyzedRequest: snapshot?.analysisRun?.requestText ?? null, termsChanged: !!snapshot?.analysisIsStale && !!result, currentHistoryEntryId: editor.historyId }
-  return <NavigationContext.Provider value={{ view: pageView(location.pathname), setView: view => { const current = locationRef.current; void navigate(workspacePath(view, current.search, current.hash, snapshot?.projectId), { state: current.state }) }, beforeLeave: beforeTransition, registerForm: guard => { formGuard.current = guard } }}>
+  return <NavigationContext.Provider value={{ view: pageView(location.pathname), setView: view => { const current = locationRef.current; void navigate(workspacePath(view, current.search, current.hash, snapshot?.projectId), { state: current.state }) }, beforeLeave, registerForm: guard => { formGuard.current = guard } }}>
     <ProjectsContext.Provider value={{ projects: resources.projects, selectedProject, selectedProjectId: snapshot?.projectId ?? null, isLoadingProjects: loading, projectError, ...projects }}>
       <DraftsContext.Provider value={draftsValue}><AnalysisContext.Provider value={analysisValue}>
         <AgreementContext.Provider value={agreements}><HistoryContext.Provider value={history}>{children}</HistoryContext.Provider></AgreementContext.Provider>

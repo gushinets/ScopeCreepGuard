@@ -21,6 +21,7 @@ from portal_double import (
 from portal_stand import START, portal_app
 
 from scope_guard.database.repositories.portal_sessions import ATTEMPT_TTL, PortalSessions, digest
+from scope_guard.database.repositories.profiles import Profiles
 from scope_guard.database.schema_verification import SchemaCompatibilityError
 from scope_guard.integrations.anytoolai.portal import pkce_challenge
 
@@ -319,6 +320,36 @@ def test_callback_opens_a_server_session_after_exchange_and_introspection(dispos
                 assert refused.headers["cache-control"] == "no-store"
                 assert "set-cookie" not in refused.headers
             assert stand.double.count(INTROSPECT_PATH) == 3
+
+    asyncio.run(exercise())
+
+
+def test_failed_activity_write_preserves_previous_session(disposable_url, monkeypatch):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            alice = stand.double.account()
+            assert (await stand.login(client, alice)).status_code == 200
+            previous = await stand.login(client, stand.double.account())
+            assert previous.status_code == 200
+            observe = Profiles.observe
+
+            async def fail_after_observation(self, owner):
+                await observe(self, owner)
+                raise RuntimeError("synthetic activity write failure")
+
+            monkeypatch.setattr(Profiles, "observe", fail_after_observation)
+            failed = await stand.login(client, alice)
+            assert stand.double.paths()[-2:] == [EXCHANGE_PATH, INTROSPECT_PATH]
+            assert failed.status_code == 500
+            assert failed.json() == {"error": "errors.requestFailed"}
+            assert "set-cookie" not in failed.headers
+            assert await stand.scalar(PENDING) == 0
+            assert await stand.scalar(SESSIONS) == 1
+            me = await client.get("/api/auth/me")
+            assert me.status_code == 200
+            assert me.json()["user"] == previous.json()["user"]
 
     asyncio.run(exercise())
 

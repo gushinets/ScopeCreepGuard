@@ -110,6 +110,9 @@ class AuthService:
                 self.consumer_id, owner, grant.owner.consumer_policy_revision, now
             ):
                 raise AuthError("errors.portalUnavailable", 503)
+            if not created:
+                # New profiles already record this browser through the profile.created event.
+                await unit.profiles.observe(owner)
             if grant.owner.valid_until <= self.clock():
                 await unit.commit()
                 raise AuthError("errors.portalLoginInvalid", 401)

@@ -4,13 +4,14 @@ import { useTranslations } from 'use-intl'
 import { LogOut, ScanLine, FolderOpen, History, FilePenLine, Menu, X, ChevronRight } from 'lucide-react'
 import { AuthShell, useSession, ProductSession } from '@/features/auth'
 import { useProjects } from '@/features/projects'
-import { SaveFeedback, useDrafts } from '@/features/drafts'
+import { SaveFeedback } from '@/features/drafts'
 import { LanguageSwitcher } from '@/shared/i18n/language-switcher'
 import { useWorkspaceNavigation } from '@/shared/ui/navigation'
 import { Brand } from '@/shared/ui/brand'
 import { Button } from '@/shared/ui/button'
 import { publicDestination } from '@/shared/config/navigation'
 import { ERROR_CODES } from '@/shared/api/errors'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import { WorkspaceProvider } from './workspace'
 import { OnboardingProvider, SkipOnboarding, OnboardingGuide } from '@/features/onboarding'
 
@@ -61,17 +62,26 @@ function WorkspaceLayout() {
   const { logout, error: sessionError } = useSession()
   const { view, setView, beforeLeave } = useWorkspaceNavigation()
   const { isLoadingProjects, projectError, selectedProject } = useProjects()
-  const { saveDraft, currentDraftId } = useDrafts()
   const navigate = useNavigate()
   const t = useTranslations()
   const [menuOpen, setMenuOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
-  const [logoutError, setLogoutError] = useState(false)
   const active = view === 'new_project' || view === 'edit_project' ? 'projects' : view
   async function leave() {
-    setLoggingOut(true); setLogoutError(false)
-    try { await beforeLeave(); if (currentDraftId) await saveDraft(); await logout(); void navigate('/login', { replace: true }) }
-    catch { setLogoutError(true); setLoggingOut(false) }
+    const session = sessionEpoch.signal()
+    setLoggingOut(true)
+    let proceed
+    try {
+      proceed = await beforeLeave()
+    } catch {
+      proceed = !session.aborted && window.confirm(t('nav.confirmLogoutWithoutSaving'))
+    }
+    if (!proceed || session.aborted) {
+      setLoggingOut(false)
+      return
+    }
+    await logout()
+    void navigate('/login', { replace: true })
   }
   const icons = { check: ScanLine, projects: FolderOpen, history: History, drafts: FilePenLine }
   return <div className="workspace-shell"><ProductSession />
@@ -99,7 +109,6 @@ function WorkspaceLayout() {
     <div className="workspace-content">
       <main className="workspace-main">
         {sessionError && <div><SessionRetry /></div>}
-        {logoutError && <p role="alert">{t('errors.requestFailed')}</p>}
         {isLoadingProjects ? <div className="panel"><p role="status">{t('workspace.loadingTitle')}</p></div> : projectError ? <p role="alert">{t(projectError)}</p> : <><SaveFeedback /><Outlet /></>}
       </main>
       <footer className="workspace-footer"><p>{t('workspace.footer')}</p></footer>

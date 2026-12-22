@@ -19,6 +19,7 @@
     "history": "History",
     "logout": "Logout",
     "loggingOut": "Logging out...",
+    "confirmLogoutWithoutSaving": "We couldn’t save your draft. Unsaved changes may be lost. Sign out anyway?",
     "drafts": "My drafts"
   },
   "auth": {
