@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslations } from 'use-intl'
 import { apiJson } from '@/shared/api/client'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 
 type State = { status: 'not_started' | 'in_progress' | 'completed' | 'skipped'; step: number }
 type Event = 'form_opened' | 'project_saved' | 'check_submitted' | 'result_viewed' | 'skip'
@@ -8,6 +9,7 @@ const Context = createContext<{ state: State | null; resultStep: number | null; 
 const terminal = (state: State | null) => state?.status === 'completed' || state?.status === 'skipped'
 
 export function OnboardingProvider({ children }: { children: ReactNode }) {
+  const [session] = useState(sessionEpoch.signal)
   const [state, setState] = useState<State | null>(null)
   const [resultStep, setResultStep] = useState<number | null>(null)
   const latest = useRef<State | null>(null)
@@ -16,40 +18,39 @@ export function OnboardingProvider({ children }: { children: ReactNode }) {
   const queue = useRef(Promise.resolve())
   const alive = useRef(true)
   const accept = useCallback((next: State) => {
-    if (!alive.current || terminal(latest.current) && !terminal(next) || latest.current && !terminal(next) && next.step < latest.current.step) return
+    if (!alive.current || session.aborted || terminal(latest.current) && !terminal(next) || latest.current && !terminal(next) && next.step < latest.current.step) return
     latest.current = next
     setState(next)
-  }, [])
+  }, [session])
   useEffect(() => {
     alive.current = true
-    const refresh = () => { void apiJson<State>('/api/v2/profile/onboarding').then(accept).catch(() => {}) }
+    const refresh = () => {
+      if (!session.aborted) void apiJson<State>('/api/v2/profile/onboarding').then(accept).catch(() => {})
+    }
     refresh()
     window.addEventListener('focus', refresh)
     return () => { alive.current = false; window.removeEventListener('focus', refresh) }
-  }, [accept])
-  const send = useCallback((event: Event) => {
+  }, [accept, session])
+  const send = useCallback((event?: Event) => {
     const task = queue.current.then(async () => {
-      if (terminal(latest.current) || dismissed.current && event !== 'skip') return
+      if (!alive.current || session.aborted) return
+      if (terminal(latest.current) || dismissed.current && event && event !== 'skip') return
+      if (event) pending.current.push(event)
       try {
-        pending.current.push(event)
-        let next: State | null = null
-        while (pending.current.length) {
-          next = await apiJson<State>('/api/v2/profile/onboarding', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: pending.current[0] }) })
+        while (pending.current.length && alive.current && !session.aborted) {
+          const next = await apiJson<State>('/api/v2/profile/onboarding', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: pending.current[0] }) })
           pending.current.shift()
           accept(next)
           if (terminal(next)) { pending.current = []; break }
         }
-        if (!next) return
-        accept(next)
       } catch { /* Guidance never blocks project or draft operations. */ }
     })
     queue.current = task
     return task
-  }, [accept])
+  }, [accept, session])
   useEffect(() => {
     const retry = () => {
-      const event = pending.current.pop()
-      if (event) void send(event)
+      if (pending.current.length) void send()
     }
     window.addEventListener('online', retry)
     window.addEventListener('focus', retry)

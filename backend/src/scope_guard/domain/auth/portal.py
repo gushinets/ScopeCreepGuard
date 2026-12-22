@@ -9,7 +9,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
 CALLBACK_PATH = "/portal-session/callback"
@@ -109,4 +109,7 @@ def local_destination(value: object) -> str:
         return "/"
     if re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\\#]", value):
         return "/"
+    for key, _ in parse_qsl(value.partition("?")[2], keep_blank_values=True):
+        if key.lower() in {"token", "userid", "password"}:
+            return "/"
     return value

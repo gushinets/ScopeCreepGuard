@@ -131,10 +131,18 @@ it('reports a transport failure without leaving', async () => {
   expect(leave).not.toHaveBeenCalled()
 })
 
-it.each(['https://evil.test/steal', '//evil.test/steal', '/projects?token=secret'])('sends only an application destination as returnTo: %s', async value => {
+it.each([
+  ['https://evil.test/steal', '/'],
+  ['//evil.test/steal', '/'],
+  ['/projects?token=secret', '/'],
+  ['/drafts?%74oken=secret', '/'],
+  ['/drafts?draftPage=2\t', '/'],
+  ['/drafts?draftPage=2#list', '/drafts?draftPage=2'],
+  ['/drafts?filter=a%23b#list', '/drafts?filter=a%23b'],
+])('sends only an application path and query as returnTo: %s', async (value, expected) => {
   const fetcher = serve(path => path === '/api/auth/start' ? Response.json({ authorizeUrl: AUTHORIZE }) : guest(path))
   const leave = renderSignIn(`/login?returnTo=${encodeURIComponent(value)}`)
   fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
   await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
-  expect(JSON.parse(String(started(fetcher)[0][1]?.body))).toEqual({ returnTo: '/' })
+  expect(JSON.parse(String(started(fetcher)[0][1]?.body))).toEqual({ returnTo: expected })
 })

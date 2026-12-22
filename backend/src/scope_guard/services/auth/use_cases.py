@@ -189,16 +189,21 @@ class AuthService:
             raise AuthError("errors.authRequired", 401)
         return {"id": str(current["user_id"])}
 
-    async def logout(self, token: str | None, browser_hash: str | None) -> None:
+    async def logout(
+        self, token: str | None, browser_hash: str | None, retry_hash: str | None = None
+    ) -> None:
         """End the server session and this browser's attempt without calling the Portal."""
         if self.work is None:
             return
         async with self.work() as unit:
             if browser_hash:
                 await unit.sessions.cancel_attempts(browser_hash, self.clock())
-                await unit.sessions.close_browser(browser_hash)
+                if not retry_hash or token:
+                    await unit.sessions.close_browser(browser_hash)
             if isinstance(token, str) and SESSION_TOKEN.fullmatch(token):
                 await unit.sessions.close_session(digest(token))
+            if retry_hash:
+                await unit.sessions.close_session(retry_hash)
             await unit.commit()
 
     async def _close(self, work: Callable[[], PortalWork], session_hash: str) -> None:

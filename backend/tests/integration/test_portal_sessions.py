@@ -128,6 +128,8 @@ def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(dispos
                 ("/back\\slash", "/"),
                 ("/line\nbreak", "/"),
                 ("/hash#fragment", "/"),
+                ("/drafts?%74oken=secret", "/"),
+                ("/drafts?draftPage=2&token=secret", "/"),
                 ("/" + "x" * 512, "/"),
                 (42, "/"),
                 (None, "/"),
@@ -137,7 +139,7 @@ def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(dispos
                     f"SELECT return_to FROM portal_login_attempts WHERE {PENDING_WHERE}"
                 )
                 assert attempt["return_to"] == expected, value
-            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 10
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 12
 
             account = stand.double.account()
             started = await stand.start(client, {"returnTo": "https://evil.test/steal"})
@@ -145,6 +147,9 @@ def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(dispos
             callback = await client.post("/api/auth/callback", json={"code": code, "state": state})
             assert callback.status_code == 200
             assert callback.json()["returnTo"] == "/"
+
+            resumed = await stand.login(client, account, "/drafts?draftPage=2")
+            assert resumed.json()["returnTo"] == "/drafts?draftPage=2"
 
             for body in (
                 {"callbackUrl": "https://evil.test/portal-session/callback"},
@@ -1005,6 +1010,64 @@ def test_logout_ends_the_session_and_late_answers_cannot_restore_access(
             assert "Max-Age=0" in failed.headers["set-cookie"]
             assert "scg_session" not in client.cookies
             stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_logout_retry_after_browser_restart_revokes_the_original_session(
+    disposable_url, monkeypatch
+):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, base_url="https://test", production=True) as (
+            stand,
+            client,
+        ):
+            account = stand.double.account()
+            assert (await stand.login(client, account)).status_code == 200
+            token = client.cookies["scg_session"]
+            original_browser = stand.browser_hash(client)
+            client.cookies.jar.clear_session_cookies()
+            assert (await client.get("/api/auth/me")).status_code == 200
+            assert stand.browser_hash(client) != original_browser
+
+            async def fail_delete(self, session_hash):
+                raise RuntimeError("synthetic rollback")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PortalSessions, "close_session", fail_delete)
+                failed = await client.post("/api/auth/logout")
+                assert failed.status_code == 503
+                assert "scg_session" not in client.cookies
+                assert token not in failed.headers["set-cookie"]
+                cookie = next(c for c in client.cookies.jar if c.name == "scg_logout_retry")
+                assert cookie.path == "/api/auth/logout" and cookie.secure
+                assert cookie.has_nonstandard_attr("HttpOnly")
+                assert "SameSite=strict" in failed.headers["set-cookie"]
+                assert "Max-Age=600" in failed.headers["set-cookie"]
+                assert await stand.scalar(SESSIONS) == 1
+                assert (await client.get("/api/auth/me")).status_code == 401
+                assert (await client.post("/api/auth/logout")).status_code == 503
+
+            calls = len(stand.double.calls)
+            retry = client.cookies["scg_logout_retry"]
+            async with stand.browser(scg_session=retry) as invalid:
+                assert (await invalid.get("/api/auth/me")).status_code == 401
+            forged = retry[:-1] + ("0" if retry[-1] != "0" else "1")
+            async with stand.browser(scg_logout_retry=forged) as invalid:
+                await invalid.post("/api/auth/logout")
+            with monkeypatch.context() as patch:
+                patch.setattr(stand.app.state, "clock", lambda: stand.clock() + 601)
+                async with stand.browser(scg_logout_retry=retry) as expired:
+                    await expired.post("/api/auth/logout")
+            assert await stand.scalar(SESSIONS) == 1
+            assert (await client.post("/api/auth/logout")).status_code == 200
+            assert "scg_logout_retry" not in client.cookies
+            assert await stand.scalar(SESSIONS) == 0
+            async with stand.browser(scg_session=token) as stale:
+                assert (await stale.get("/api/auth/me")).status_code == 401
+            assert len(stand.double.calls) == calls
 
     asyncio.run(exercise())
 

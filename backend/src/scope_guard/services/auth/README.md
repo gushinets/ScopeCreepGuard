@@ -24,8 +24,10 @@ id and a clock; no transport or persistence type crosses this boundary.
   protected request introspects again. An expired delegation or revoked parent
   closes the session. A dependency failure keeps the session and denies access
   with a retry hint. An invalid code is a login refusal only during exchange.
-- `logout(token, browser_hash)` ends the server session and this browser's
-  pending attempt without calling the Portal.
+- `logout(token, browser_hash, retry_hash)` ends the server session and this
+  browser's pending attempt without calling the Portal. The optional hash
+  comes from a signed, ten-minute logout cookie and can only revoke the
+  original session after a failed deletion.
 
 ## Failures
 

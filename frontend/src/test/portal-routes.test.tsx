@@ -30,6 +30,13 @@ it.each(['/forgot-password', '/reset-password', '/verify-email', '/confirm-email
   expect(document.body.textContent).not.toContain('secret-token')
 })
 
+it('keeps the protected route and query without copying fragments to the login URL', async () => {
+  const router = renderAt('/drafts?draftPage=2#list')
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(router.state.location.pathname).toBe('/login')
+  expect(new URLSearchParams(router.state.location.search).get('returnTo')).toBe('/drafts?draftPage=2')
+})
+
 it('offers the single Portal action on /register without a local form', async () => {
   renderAt('/register')
   await screen.findByRole('button', { name: en.auth.portalAction })

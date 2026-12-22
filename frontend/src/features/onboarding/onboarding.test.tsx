@@ -2,11 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { IntlProvider } from 'use-intl'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import en from '@/shared/i18n/messages/en.json'
 import { OnboardingProvider, OnboardingGuide, OnboardingSlot, SkipOnboarding, useOnboarding } from './index'
 import { useEffect } from 'react'
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => { cleanup(); sessionEpoch.advance(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 function Actions() {
   const { send } = useOnboarding()
@@ -112,6 +113,45 @@ it('uses one shared card across action steps, with progress inside that card', a
   await screen.findByText('Step 3 of 6')
   expect(screen.getAllByRole('dialog')).toHaveLength(1)
   expect(screen.queryByRole('button', { name: 'Next' })).toBeNull()
+})
+
+it('drops both the interrupted event and queued skip when the session changes', async () => {
+  const posts: [string | null, string][] = []
+  sessionEpoch.advance('A')
+  vi.stubGlobal('fetch', vi.fn(async (_path, init?: RequestInit) => {
+    if (init?.method !== 'POST') return Response.json({ status: 'not_started', step: 0 })
+    posts.push([new Headers(init.headers).get('X-SCG-Owner'), JSON.parse(String(init.body)).event])
+    if (posts.length === 1) return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(new DOMException('Session changed', 'AbortError')))
+    })
+    return Response.json({ status: 'in_progress', step: 1 })
+  }))
+  const first = mount()
+  await screen.findByText('Skip onboarding')
+  fireEvent.click(screen.getByText('Open form'))
+  await waitFor(() => expect(posts).toEqual([['A', 'form_opened']]))
+  fireEvent.click(screen.getByText('Skip onboarding'))
+  await act(async () => { sessionEpoch.advance('B') })
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  expect(posts).toEqual([['A', 'form_opened']])
+  first.unmount()
+  mount()
+  fireEvent.click(await screen.findByText('Skip onboarding'))
+  await waitFor(() => expect(posts).toEqual([['A', 'form_opened'], ['B', 'skip']]))
+})
+
+it('retries a failed skip on reconnect for the same owner', async () => {
+  let posts = 0
+  vi.stubGlobal('fetch', vi.fn(async (_path, init?: RequestInit) => {
+    if (init?.method !== 'POST') return Response.json({ status: 'not_started', step: 0 })
+    if (++posts === 1) throw new Error('offline')
+    return Response.json({ status: 'skipped', step: 0 })
+  }))
+  mount()
+  fireEvent.click(await screen.findByText('Skip onboarding'))
+  await waitFor(() => expect(posts).toBe(1))
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  expect(posts).toBe(2)
 })
 
 it('does not advance after a failed state save and retries on reconnect', async () => {
