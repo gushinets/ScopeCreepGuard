@@ -133,4 +133,6 @@ class Settings(BaseSettings):
                 raise ValueError("invalid_portal_scope")
         if not self.portal_service_key.get_secret_value():
             raise ValueError("invalid_portal_service_key")
+        if not self.auth_secret:
+            raise ValueError("AUTH_SECRET must be set when Portal is configured")
         return self

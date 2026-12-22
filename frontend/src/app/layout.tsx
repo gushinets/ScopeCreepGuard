@@ -20,7 +20,7 @@ export function ProtectedWorkspace() {
   const location = useLocation()
   const t = useTranslations()
   if (loading) return <main className="p-10" role="status">{t('workspace.loadingTitle')}</main>
-  if (error && !user) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry /></AuthShell>
+  if (error && !user) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
   if (!user) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname + location.search + location.hash)}`} replace />
   return <OnboardingProvider key={user.id}><WorkspaceProvider key={user.id}><WorkspaceLayout /></WorkspaceProvider></OnboardingProvider>
 }
@@ -30,31 +30,34 @@ export function PublicAuthLayout() {
   const t = useTranslations()
   const location = useLocation()
   if (loading) return <AuthShell title={t('auth.portalTitle')}><p role="status">{t('auth.sessionChecking')}</p></AuthShell>
-  if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry /></AuthShell>
+  if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
   // A retry after a failed callback must reach a new sign-in, not the previous workspace.
   if (user && !location.state?.fromPortalCallback) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
   return <Outlet />
 }
 
-function SessionRetry() {
+function SessionRetry({ allowSignOut = false }: { allowSignOut?: boolean }) {
   const { error, refresh, logout } = useSession()
   const t = useTranslations()
-  const signingOut = error === ERROR_CODES.logoutFailed
-  const [retrying, setRetrying] = useState(false)
-  async function retry() {
-    setRetrying(true)
+  const retryLogout = error === ERROR_CODES.logoutFailed
+  const [pending, setPending] = useState<'refresh' | 'logout' | null>(null)
+  async function run(action: 'refresh' | 'logout') {
+    setPending(action)
     try {
-      if (signingOut) await logout()
+      if (action === 'logout') await logout()
       else await refresh()
     } finally {
-      setRetrying(false)
+      setPending(null)
     }
   }
   return <>
-    {retrying ? <p role="status">{t(signingOut ? 'nav.loggingOut' : 'auth.sessionChecking')}</p> : error && <p role="alert">{t(error)}</p>}
-    <Button type="button" disabled={retrying} focusableWhenDisabled onClick={() => { void retry() }}>
+    {pending ? <p role="status">{t(pending === 'logout' ? 'nav.loggingOut' : 'auth.sessionChecking')}</p> : error && <p role="alert">{t(error)}</p>}
+    <Button type="button" disabled={pending !== null} focusableWhenDisabled onClick={() => { void run(retryLogout ? 'logout' : 'refresh') }}>
       {t('drafts.retry')}
     </Button>
+    {allowSignOut && !retryLogout && <Button type="button" variant="outline" disabled={pending !== null} focusableWhenDisabled onClick={() => { void run('logout') }}>
+      {t('nav.logout')}
+    </Button>}
   </>
 }
 

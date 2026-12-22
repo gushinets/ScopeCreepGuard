@@ -92,6 +92,7 @@ def test_unconfigured_portal_fails_closed_without_a_session_cookie(secret):
 
 
 PORTAL = {
+    "auth_secret": SecretStr("synthetic-browser-signing-secret"),
     "allowed_origins": ("https://app.test", "https://alias.test"),
     "portal_api_url": "https://portal.test",
     "portal_authorize_url": "https://portal.test/ru/backend/authorize",
@@ -121,7 +122,7 @@ def test_start_moves_a_foreign_entry_origin_before_touching_the_service():
         assert moved.json() == {"startUrl": f"https://app.test/login?returnTo={expected}"}
         assert moved.headers["cache-control"] == "no-store"
         assert moved.headers["referrer-policy"] == "no-referrer"
-        assert "set-cookie" not in moved.headers
+        assert set(moved.cookies) == {"scg_browser"}
 
 
 def test_invalid_unicode_destination_falls_back_before_encoding_the_entry_url():

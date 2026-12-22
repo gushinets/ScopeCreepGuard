@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { routes } from '@/app/router'
@@ -74,5 +74,38 @@ it('never offers guest actions while the session cannot be loaded', async () => 
   expect(document.activeElement).toBe(retry)
   release()
   await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(router.state.location.pathname).toBe('/login')
+})
+
+it('signs out an existing session after reloading during a Portal outage', async () => {
+  let outage = true
+  let signedIn = true
+  let sessionChecks = 0
+  const router = renderAt('/', path => {
+    if (path === '/api/auth/logout') {
+      expect(outage).toBe(true)
+      signedIn = false
+      return Response.json({ ok: true })
+    }
+    if (path === '/api/auth/me') {
+      sessionChecks++
+      if (signedIn) return outage
+        ? Response.json({ error: 'errors.portalUnavailable' }, { status: 503 })
+        : Response.json({ user: { id: 'previous-owner' } })
+    }
+    return guest(path)
+  })
+
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.authServiceUnavailable)
+  expect(screen.getByRole('button', { name: en.drafts.retry })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: en.nav.logout }))
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(signedIn).toBe(false)
+  expect(router.state.location.pathname).toBe('/login')
+
+  outage = false
+  await act(async () => { fireEvent(window, new Event('focus')) })
+  expect(sessionChecks).toBe(2)
+  expect(screen.getByRole('button', { name: en.auth.portalAction })).toBeTruthy()
   expect(router.state.location.pathname).toBe('/login')
 })
