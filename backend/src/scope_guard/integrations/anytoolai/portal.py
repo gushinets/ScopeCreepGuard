@@ -76,6 +76,22 @@ def _retry_after(response: httpx.Response) -> int | None:
     return int(raw) if RETRY_AFTER.fullmatch(raw) else None
 
 
+async def _read_payload(response: httpx.Response) -> dict:
+    content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if response.status_code not in {200, 401} or content_type != "application/json":
+        raise PortalUnavailable(_retry_after(response))
+    # Count decoded bytes, including when Content-Length describes compressed data.
+    content = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+            raise PortalUnavailable(_retry_after(response))
+        content.extend(chunk)
+    try:
+        return wire.parse_object(bytes(content))
+    except (ValueError, RecursionError):
+        raise PortalUnavailable(_retry_after(response)) from None
+
+
 class PortalClient:
     """Exchange a one-time code once and introspect a delegation on every call."""
 
@@ -165,29 +181,22 @@ class PortalClient:
             request = self._client.build_request("POST", path, json=body, timeout=timeout)
             request.headers.pop("cookie", None)
             async with asyncio.timeout(timeout):
-                response = await self._client.send(request)
+                response = await self._client.send(request, stream=True)
+                try:
+                    payload = await _read_payload(response)
+                finally:
+                    await response.aclose()
         except (httpx.HTTPError, OSError):
             raise PortalUnavailable() from None
-        if response.status_code in {200, 401}:
-            content_type = response.headers.get("content-type", "")
-            if (
-                content_type.partition(";")[0].strip().lower() != "application/json"
-                or len(response.content) > MAX_RESPONSE_BYTES
-            ):
-                raise PortalUnavailable(_retry_after(response))
-            try:
-                payload = wire.parse_object(response.content)
-            except (ValueError, RecursionError):
-                raise PortalUnavailable(_retry_after(response)) from None
-            if response.status_code == 200:
-                return payload
-            # Only a complete identity refusal can end a recoverable session.
-            if payload == {"detail": {"code": "backend_parent_authority_invalid"}}:
-                raise PortalSessionRevoked()
-            if payload == {"detail": {"code": "backend_delegation_expired"}}:
-                raise PortalSessionExpired()
-            if path == EXCHANGE_PATH and payload == {
-                "detail": {"code": "backend_session_code_invalid"}
-            }:
-                raise PortalCodeInvalid()
+        if response.status_code == 200:
+            return payload
+        # Only a complete identity refusal can end a recoverable session.
+        if payload == {"detail": {"code": "backend_parent_authority_invalid"}}:
+            raise PortalSessionRevoked()
+        if payload == {"detail": {"code": "backend_delegation_expired"}}:
+            raise PortalSessionExpired()
+        if path == EXCHANGE_PATH and payload == {
+            "detail": {"code": "backend_session_code_invalid"}
+        }:
+            raise PortalCodeInvalid()
         raise PortalUnavailable(_retry_after(response))

@@ -14,6 +14,8 @@ from uuid import UUID
 
 CALLBACK_PATH = "/portal-session/callback"
 AUTHORIZE_SUFFIX = "/backend/authorize"
+# Portal V2 caps a delegation at 30 minutes, also when the parent lives longer.
+MAX_DELEGATION_SECONDS = 30 * 60
 SESSION_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 

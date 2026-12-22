@@ -5,6 +5,7 @@ which Portal credential to introspect, never that access is still allowed.
 """
 
 import secrets
+from asyncio import CancelledError
 from collections.abc import Callable
 from datetime import datetime
 
@@ -132,12 +133,13 @@ class AuthService:
                         now=now,
                     )
                     if grant.owner.valid_until <= self.clock():
-                        raise PortalSessionExpired()
-            except PortalSessionExpired:
-                # The savepoint rolled back the login writes; keep an existing owner's floor locked.
+                        raise AuthError("errors.portalLoginInvalid", 401)
+            except (Exception, CancelledError):
+                # The savepoint isolates all login writes. For an existing owner the
+                # verified floor must survive any failed login before we release its lock.
                 if not created:
                     await unit.commit()
-                raise AuthError("errors.portalLoginInvalid", 401) from None
+                raise
             await unit.commit()
         return {"id": str(owner)}, token, grant.owner.valid_until, return_to
 
@@ -189,22 +191,23 @@ class AuthService:
             raise AuthError("errors.authRequired", 401)
         return {"id": str(current["user_id"])}
 
-    async def logout(
-        self, token: str | None, browser_hash: str | None, retry_hash: str | None = None
-    ) -> None:
+    async def logout(self, token: str | None, browser_hash: str | None) -> None:
         """End the server session and this browser's attempt without calling the Portal."""
         if self.work is None:
             return
         async with self.work() as unit:
             if browser_hash:
                 await unit.sessions.cancel_attempts(browser_hash, self.clock())
-                if not retry_hash or token:
-                    await unit.sessions.close_browser(browser_hash)
+                await unit.sessions.close_browser(browser_hash)
             if isinstance(token, str) and SESSION_TOKEN.fullmatch(token):
                 await unit.sessions.close_session(digest(token))
-            if retry_hash:
-                await unit.sessions.close_session(retry_hash)
             await unit.commit()
+
+    async def retry_logout(self, session_hash: str) -> None:
+        """A previous logout may only revoke its own session, even after a new login."""
+        if self.work is None:
+            raise AuthError("errors.requestFailed", 503)
+        await self._close(self.work, session_hash)
 
     async def _close(self, work: Callable[[], PortalWork], session_hash: str) -> None:
         async with work() as unit:

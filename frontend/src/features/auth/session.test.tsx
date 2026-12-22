@@ -83,6 +83,49 @@ it('does not let a stale session answer replace a newer owner', async () => {
   expect(screen.getByTestId('owner').textContent).toBe('owner-b')
 })
 
+it('does not recheck an owner mismatch while signing out', async () => {
+  const logout = pending()
+  const me = vi.fn(async () => Response.json({ user: { id: 'A' } }))
+  vi.stubGlobal('fetch', (path: string) => {
+    if (path === '/api/auth/me') return me()
+    if (path === '/api/auth/logout') return logout.promise
+    return Promise.resolve(refused())
+  })
+  renderSession()
+  await screen.findByText('A')
+  fireEvent.click(screen.getByRole('button', { name: 'sign out' }))
+  await expect(apiJson('/api/v2/profile/onboarding')).rejects.toMatchObject({ status: 401 })
+  fireEvent(window, new Event('focus'))
+  await act(async () => logout.resolve(Response.json({ ok: true })))
+  expect(me).toHaveBeenCalledOnce()
+  expect(screen.getByTestId('owner').textContent).toBe('anonymous')
+})
+
+it.each(['network', 'server'])('pins logout to the original session across a %s failure', async failure => {
+  const headers = { 'X-SCG-Logout-Target': 'original' }
+  const attempts: (string | null)[] = []
+  let owner = 'A'
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/auth/me') return Response.json({ user: { id: owner } }, { headers: failure === 'network' ? headers : {} })
+    attempts.push(new Headers(init?.headers).get('X-SCG-Logout-Target'))
+    if (attempts.length === 1 && failure === 'server') return Response.json({ error: 'errors.requestFailed' }, { status: 503, headers })
+    if (attempts.length < 3) throw new TypeError('network')
+    return Response.json({ ok: true })
+  }))
+  renderSession()
+  await screen.findByText('A')
+  const logout = screen.getByRole('button', { name: 'sign out' })
+  fireEvent.click(logout)
+  await screen.findByText('errors.logoutFailed')
+  owner = 'B'
+  fireEvent(window, new Event('focus'))
+  await act(async () => { fireEvent.click(logout) })
+  expect(screen.getByTestId('owner').textContent).toBe('errors.logoutFailed')
+  fireEvent.click(logout)
+  await screen.findByText('B')
+  expect(attempts).toEqual([failure === 'network' ? 'original' : null, 'original', 'original'])
+})
+
 it.each(['before', 'after'])('does not reopen an unavailable session on focus %s sign-out starts', async timing => {
   const recovery = pending()
   const logout = pending()

@@ -7,13 +7,13 @@ import { SessionProvider } from '@/features/auth'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import en from '@/shared/i18n/messages/en.json'
 
-type Handler = (path: string) => Response | Promise<Response>
+type Handler = (path: string, init?: RequestInit) => Response | Promise<Response>
 const guest: Handler = path => path === '/api/auth/me'
   ? Response.json({ error: 'errors.authRequired' }, { status: 401 })
   : Response.json({ error: 'errors.requestFailed' }, { status: 500 })
 
 function renderAt(entry: string, handler: Handler = guest) {
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => handler(String(input))))
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => handler(String(input), init)))
   const router = createMemoryRouter(routes, { initialEntries: [entry] })
   render(<LocalizationProvider><SessionProvider><RouterProvider router={router} /></SessionProvider></LocalizationProvider>)
   return router
@@ -35,6 +35,54 @@ it('keeps the protected route and query without copying fragments to the login U
   await screen.findByRole('button', { name: en.auth.portalAction })
   expect(router.state.location.pathname).toBe('/login')
   expect(new URLSearchParams(router.state.location.search).get('returnTo')).toBe('/drafts?draftPage=2')
+})
+
+it.each(['onboarding first', 'me first', 'expired'])('rechecks the shared session on focus (%s)', async order => {
+  const identity = (id: string) => Response.json({ user: { id } })
+  const refused = () => Response.json({ error: 'errors.authRequired' }, { status: 401 })
+  let releaseMe!: () => void, releaseOnboarding!: () => void
+  const me = new Promise<Response>(resolve => { releaseMe = () => resolve(identity('B')) })
+  const onboarding = new Promise<Response>(resolve => { releaseOnboarding = () => resolve(refused()) })
+  const projects: string[] = []
+  let checks = 0, switched = false, stale = false
+  const router = renderAt('/projects', (path, init) => {
+    const owner = new Headers(init?.headers).get('X-SCG-Owner')
+    if (path === '/api/auth/me') {
+      if (!switched) return identity('A')
+      if (++checks === 1) return me
+      return order === 'expired' ? refused() : identity('B')
+    }
+    if (path === '/api/v2/profile/onboarding') {
+      if (switched && owner === 'A') { stale = true; return onboarding }
+      return Response.json({ status: 'completed', step: 4 })
+    }
+    if (path === '/api/v2/projects') {
+      projects.push(owner ?? '')
+      return Response.json({ projects: [] })
+    }
+    return new Response(null, { status: 204 })
+  })
+  await screen.findByRole('button', { name: en.nav.logout })
+  switched = true
+  fireEvent(window, new Event('focus'))
+  await waitFor(() => { expect(checks).toBe(1); expect(stale).toBe(true) })
+  if (order === 'me first') {
+    await act(async () => releaseMe())
+    await waitFor(() => expect(projects).toContain('B'))
+    await act(async () => releaseOnboarding())
+    expect(checks).toBe(1)
+  } else {
+    await act(async () => releaseOnboarding())
+    await act(async () => releaseMe())
+    await waitFor(() => expect(checks).toBe(2))
+  }
+  if (order === 'expired') {
+    await screen.findByRole('button', { name: en.auth.portalAction })
+    expect(projects).toEqual(['A'])
+  } else {
+    await waitFor(() => expect(projects).toEqual(['A', 'B']))
+    expect(router.state.location.pathname).toBe('/projects')
+  }
 })
 
 it('offers the single Portal action on /register without a local form', async () => {
