@@ -5,7 +5,7 @@ from typing import Any, Self
 from uuid import UUID
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 from scope_guard.database.repositories.profiles import Profiles
 from scope_guard.database.unit_of_work import SqlAlchemyUnitOfWork
@@ -283,6 +283,9 @@ class PortalUnitOfWork:
         self.profiles = Profiles(self.work.session)
         self.sessions = PortalSessions(self.work.session)
         return self
+
+    def savepoint(self) -> AsyncSessionTransaction:
+        return self.work.session.begin_nested()
 
     async def commit(self) -> None:
         await self.work.commit()

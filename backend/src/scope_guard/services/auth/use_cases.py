@@ -104,35 +104,40 @@ class AuthService:
                     await unit.commit()
                 raise AuthError("errors.portalLoginInvalid", 401)
             owner, created = await unit.owners.resolve(*identity)
-            if created:
-                await unit.profiles.create(owner)
             if not await unit.sessions.record_policy(
                 self.consumer_id, owner, grant.owner.consumer_policy_revision, now
             ):
                 raise AuthError("errors.portalUnavailable", 503)
-            if not created:
-                # New profiles already record this browser through the profile.created event.
-                await unit.profiles.observe(owner)
-            if grant.owner.valid_until <= self.clock():
-                await unit.commit()
-                raise AuthError("errors.portalLoginInvalid", 401)
             token = secrets.token_urlsafe(32)
-            if isinstance(previous_token, str) and SESSION_TOKEN.fullmatch(previous_token):
-                # Switching accounts in one browser never leaves the old session usable.
-                await unit.sessions.close_session(digest(previous_token))
-            await unit.sessions.close_browser(browser_hash)
-            await unit.sessions.open_session(
-                browser_hash=browser_hash,
-                session_hash=digest(token),
-                credential=grant.credential,
-                user_id=owner,
-                consumer_id=self.consumer_id,
-                tenant_id=grant.owner.tenant_id,
-                region=grant.owner.region,
-                portal_user_id=grant.owner.user_id,
-                expires_at=grant.owner.valid_until,
-                now=now,
-            )
+            try:
+                async with unit.savepoint():
+                    if created:
+                        await unit.profiles.create(owner)
+                    else:
+                        await unit.profiles.observe(owner)
+                    if isinstance(previous_token, str) and SESSION_TOKEN.fullmatch(previous_token):
+                        # Switching accounts in one browser never leaves the old session usable.
+                        await unit.sessions.close_session(digest(previous_token))
+                    await unit.sessions.close_browser(browser_hash)
+                    await unit.sessions.open_session(
+                        browser_hash=browser_hash,
+                        session_hash=digest(token),
+                        credential=grant.credential,
+                        user_id=owner,
+                        consumer_id=self.consumer_id,
+                        tenant_id=grant.owner.tenant_id,
+                        region=grant.owner.region,
+                        portal_user_id=grant.owner.user_id,
+                        expires_at=grant.owner.valid_until,
+                        now=now,
+                    )
+                    if grant.owner.valid_until <= self.clock():
+                        raise PortalSessionExpired()
+            except PortalSessionExpired:
+                # The savepoint rolled back the login writes; keep an existing owner's floor locked.
+                if not created:
+                    await unit.commit()
+                raise AuthError("errors.portalLoginInvalid", 401) from None
             await unit.commit()
         return {"id": str(owner)}, token, grant.owner.valid_until, return_to
 

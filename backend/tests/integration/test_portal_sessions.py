@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from datetime import timedelta
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
@@ -350,6 +351,76 @@ def test_failed_activity_write_preserves_previous_session(disposable_url, monkey
             me = await client.get("/api/auth/me")
             assert me.status_code == 200
             assert me.json()["user"] == previous.json()["user"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("returning", [False, True])
+def test_expiry_during_profile_write_preserves_only_existing_policy(
+    disposable_url, monkeypatch, returning
+):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            previous_account = stand.double.account()
+            entered = await stand.login(client, previous_account)
+            assert entered.status_code == 200
+            previous_owner = UUID(entered.json()["user"]["id"])
+            account = previous_account if returning else stand.double.account()
+            stand.double.set_revision(account, 12)
+            tables = (
+                "users",
+                "profiles",
+                "profile_preferences",
+                "profile_revisions",
+                "activity_events",
+            )
+            before = {
+                table: await stand.scalar(f"SELECT count(*) FROM {table}") for table in tables
+            }
+            activity = await stand.one("SELECT * FROM product_sessions")
+            assert activity is not None
+
+            method = "observe" if returning else "create"
+            write = getattr(Profiles, method)
+
+            async def write_then_expire(self, owner):
+                result = await write(self, owner)
+                stand.clock.advance(0.15)
+                return result
+
+            async def shorten_grant(path):
+                if path == INTROSPECT_PATH:
+                    token = stand.double.calls[-1].body["access_token"]
+                    stand.double.tokens[token].expires_at = START + timedelta(milliseconds=100)
+                    stand.double.on_request = None
+
+            monkeypatch.setattr(Profiles, method, write_then_expire)
+            stand.double.on_request = shorten_grant
+            started = await stand.start(client)
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+            body = {"code": code, "state": state}
+            late = await client.post("/api/auth/callback", json=body)
+            assert late.status_code == 401
+            assert late.json() == {"error": "errors.portalLoginInvalid"}
+            assert "set-cookie" not in late.headers
+            assert await stand.scalar(PENDING) == 0
+            assert stand.double.paths()[-2:] == [EXCHANGE_PATH, INTROSPECT_PATH]
+            calls = len(stand.double.calls)
+            assert (await client.post("/api/auth/callback", json=body)).status_code == 401
+            assert len(stand.double.calls) == calls
+            assert await stand.scalar(SESSIONS) == 1
+            assert await stand.scalar("SELECT count(*) FROM portal_policy_revisions") == 1
+            assert await stand.scalar(FLOOR_OF, {"owner": previous_owner}) == (
+                12 if returning else 1
+            )
+            for table, count in before.items():
+                assert await stand.scalar(f"SELECT count(*) FROM {table}") == count, table
+            assert await stand.one("SELECT * FROM product_sessions") == activity
+            me = await client.get("/api/auth/me")
+            assert me.status_code == 200
+            assert me.json()["user"] == entered.json()["user"]
 
     asyncio.run(exercise())
 

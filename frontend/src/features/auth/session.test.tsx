@@ -83,6 +83,23 @@ it('does not let a stale session answer replace a newer owner', async () => {
   expect(screen.getByTestId('owner').textContent).toBe('owner-b')
 })
 
+it.each(['before', 'after'])('does not reopen an unavailable session on focus %s sign-out starts', async timing => {
+  const recovery = pending()
+  const logout = pending()
+  const me = vi.fn().mockResolvedValueOnce(Response.json({}, { status: 503 })).mockReturnValue(recovery.promise)
+  vi.stubGlobal('fetch', (path: string) => path === '/api/auth/me' ? me() : logout.promise)
+  renderSession()
+  await screen.findByText('errors.authServiceUnavailable')
+  if (timing === 'before') fireEvent(window, new Event('focus'))
+  fireEvent.click(screen.getByRole('button', { name: 'sign out' }))
+  if (timing === 'after') fireEvent(window, new Event('focus'))
+  await act(async () => { recovery.resolve(Response.json({ user: { id: 'owner-a' } })) })
+  expect(screen.queryByText('owner-a')).toBeNull()
+  expect(me).toHaveBeenCalledTimes(timing === 'before' ? 2 : 1)
+  await act(async () => { logout.resolve(Response.json({ ok: true })) })
+  expect(screen.getByTestId('owner').textContent).toBe('anonymous')
+})
+
 it('ignores a late refusal after focus discovers another owner', async () => {
   const request = pending()
   let owner = 'owner-a'

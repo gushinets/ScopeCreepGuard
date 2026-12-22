@@ -85,22 +85,37 @@ PORTAL = {
 def portal_settings(**overrides):
     from scope_guard.core.config import Settings
 
-    return Settings(_env_file=None, **{**PORTAL, **overrides})
+    return Settings(_env_file=None, **{"auth_secret": "synthetic", **PORTAL, **overrides})
 
 
 def test_portal_is_optional_without_configuration(monkeypatch):
     from scope_guard.core.config import Settings
 
+    monkeypatch.delenv("SCOPE_GUARD_AUTH_SECRET", raising=False)
+    monkeypatch.delenv("AUTH_SECRET", raising=False)
     for name in PORTAL:
         if name != "allowed_origins":
             monkeypatch.delenv(f"SCOPE_GUARD_{name.upper()}", raising=False)
     settings = Settings(_env_file=None)
+    assert settings.auth_secret is None
     assert settings.portal_api_url is None
     assert settings.portal_authorize_url is None
     assert settings.portal_callback_url is None
     assert settings.portal_consumer_id is None
     assert settings.portal_service_key is None
     assert (settings.portal_exchange_timeout, settings.portal_introspect_timeout) == (5.0, 2.0)
+
+
+@pytest.mark.parametrize("secret", [None, ""])
+def test_portal_requires_browser_signing_secret(monkeypatch, secret):
+    from scope_guard.core.config import Settings
+
+    monkeypatch.delenv("SCOPE_GUARD_AUTH_SECRET", raising=False)
+    monkeypatch.delenv("AUTH_SECRET", raising=False)
+    if secret is not None:
+        monkeypatch.setenv("AUTH_SECRET", secret)
+    with pytest.raises(ValidationError, match="AUTH_SECRET must be set when Portal is configured"):
+        Settings(_env_file=None, **PORTAL)
 
 
 def test_complete_portal_configuration_is_accepted_without_exposing_the_key():

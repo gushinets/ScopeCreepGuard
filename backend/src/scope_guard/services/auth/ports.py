@@ -1,5 +1,6 @@
 """Ports for Portal-delegated sessions; no transport or persistence types leak in."""
 
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, Protocol, Self
 from uuid import UUID
@@ -97,5 +98,7 @@ class PortalWork(Protocol):
     async def __aenter__(self) -> Self: ...
 
     async def __aexit__(self, exc_type, exc, traceback) -> None: ...
+
+    def savepoint(self) -> AbstractAsyncContextManager[object]: ...
 
     async def commit(self) -> None: ...

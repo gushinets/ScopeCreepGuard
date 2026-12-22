@@ -14,6 +14,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<ErrorCode | ''>('')
   const pending = useRef<Promise<AuthUser | null> | null>(null)
+  const signingOut = useRef(false)
   const adopt = useCallback((identity: AuthUser | null) => {
     sessionEpoch.advance(identity?.id)
     pending.current = null
@@ -22,18 +23,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setLoading(false)
   }, [])
   const refresh = useCallback(() => {
+    if (signingOut.current) return Promise.resolve(null)
     if (pending.current) return pending.current
     const run = sessionEpoch.current()
+    const stale = () => signingOut.current || run !== sessionEpoch.current()
     const task = withBrowserIdentity(async () => {
       const result = await apiJson<{ user: AuthUser }>('/api/auth/me', { cache: 'no-store' })
       return result.user
     }).then(identity => {
-      if (run !== sessionEpoch.current()) return null
+      if (stale()) return null
       if (identity.id !== sessionEpoch.owner()) adopt(identity)
       else { setUser(identity); setError(''); setLoading(false) }
       return identity
     }).catch((failure: unknown) => {
-      if (run !== sessionEpoch.current()) return null
+      if (stale()) return null
       if (failure instanceof ApiClientError && failure.status === 401) adopt(null)
       else { setError(ERROR_CODES.authServiceUnavailable); setLoading(false) }
       return null
@@ -65,12 +68,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [adopt, refresh, logoutFailed])
   async function logout() {
+    signingOut.current = true
     try {
       await apiJson('/api/auth/logout', { method: 'POST' })
     } catch {
       adopt(null)
       setError(ERROR_CODES.logoutFailed)
       return
+    } finally {
+      signingOut.current = false
     }
     adopt(null)
   }
