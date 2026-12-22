@@ -281,9 +281,7 @@ class PortalDouble:
             return _refusal(422, "backend_session_request_invalid")
         token = body["access_token"]
         delegation = self.tokens.get(token) if isinstance(token, str) else None
-        if delegation is None:
-            return _refusal(401, "backend_session_code_invalid")
-        if delegation.account.revoked:
+        if delegation is None or delegation.account.revoked:
             return _refusal(401, "backend_parent_authority_invalid")
         if self.now() >= delegation.expires_at:
             return _refusal(401, "backend_delegation_expired")

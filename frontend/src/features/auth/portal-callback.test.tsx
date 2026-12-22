@@ -2,14 +2,17 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router'
+import { PublicAuthLayout } from '@/app/layout'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import en from '@/shared/i18n/messages/en.json'
 import { CALLBACK_PATH, captureCallback, clearCallback, currentCallback, type PortalCallback } from './portal'
 import { PortalCallbackPage } from './portal-callback'
+import { PortalSignIn } from './portal-sign-in'
 import { SessionProvider, useSession } from './session'
 
 const opaque = (seed: string) => seed.repeat(43).slice(0, 43)
 const pair = (seed: string): PortalCallback => ({ code: opaque(`c${seed}`), state: opaque(`s${seed}`) })
+const AUTHORIZE = `https://portal.test/ru/backend/authorize?consumer_id=scope-creep-guard&state=${opaque('s')}&code_challenge=${opaque('c')}&code_challenge_method=S256`
 
 type Handler = (path: string, init?: RequestInit) => Response | Promise<Response>
 const anonymous: Handler = path => path === '/api/auth/me'
@@ -48,7 +51,28 @@ function renderCallback() {
   )
 }
 
+/** The real guard and sign-in page behind the callback's retry action. */
+function renderRoutes(leave: (url: string) => void, entry = CALLBACK_PATH) {
+  return render(
+    <LocalizationProvider>
+      <SessionProvider>
+        <Owner />
+        <MemoryRouter initialEntries={[entry]}>
+          <Routes>
+            <Route path={CALLBACK_PATH} element={<PortalCallbackPage />} />
+            <Route element={<PublicAuthLayout />}>
+              <Route path="/login" element={<PortalSignIn leave={leave} />} />
+            </Route>
+            <Route path="/" element={<p>workspace home</p>} />
+          </Routes>
+        </MemoryRouter>
+      </SessionProvider>
+    </LocalizationProvider>,
+  )
+}
+
 const exchanged = (fetcher: ReturnType<typeof serve>) => fetcher.mock.calls.filter(([input]) => String(input) === '/api/auth/callback')
+const started = (fetcher: ReturnType<typeof serve>) => fetcher.mock.calls.filter(([input]) => String(input) === '/api/auth/start')
 
 beforeEach(() => { document.cookie = 'locale=en; Path=/' })
 afterEach(() => {
@@ -115,6 +139,31 @@ it('keeps a signed-in owner and offers a new sign-in when the Portal is unavaila
   expect(screen.queryByText('workspace home')).toBeNull()
   expect(exchanged(fetcher)).toHaveLength(1)
   expect(screen.getByRole('button', { name: en.auth.portalRetry })).toBeTruthy()
+})
+
+it('starts a fresh sign-in when a signed-in owner retries a failed callback', async () => {
+  seed(pair('retry'))
+  const fetcher = serve(path => path === '/api/auth/callback'
+    ? Response.json({ error: 'errors.portalLoginInvalid' }, { status: 401 })
+    : path === '/api/auth/start' ? Response.json({ authorizeUrl: AUTHORIZE }) : Response.json({ user: { id: 'owner-a' } }))
+  const leave = vi.fn()
+  renderRoutes(leave)
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.portalLoginInvalid)
+  fireEvent.click(screen.getByRole('button', { name: en.auth.portalRetry }))
+  const action = await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(screen.queryByText('workspace home')).toBeNull()
+  fireEvent.click(action)
+  await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
+  expect(leave.mock.calls[0][0]).toContain('/ru/backend/authorize?')
+  expect(started(fetcher)).toHaveLength(1)
+  // The spent pair is never replayed: only the new attempt reaches the Portal.
+  expect(exchanged(fetcher)).toHaveLength(1)
+})
+
+it('returns a signed-in owner to the workspace from the sign-in page', async () => {
+  serve(() => Response.json({ user: { id: 'owner-a' } }))
+  renderRoutes(vi.fn(), '/login')
+  await screen.findByText('workspace home')
 })
 
 it.each(['https://evil.test/steal', '//evil.test/steal', '/history?token=secret'])('resumes only an application destination: %s', async destination => {

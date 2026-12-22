@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import StrictStr
+from pydantic import RootModel, StrictStr
 
 from scope_guard_api.errors import ErrorCode
 from scope_guard_api.schemas.analysis import AnalysisSnapshot
@@ -24,8 +24,17 @@ class OkResponse(WireModel):
     ok: Literal[True]
 
 
-class AuthStartResponse(WireModel):
+class AuthAuthorizeResponse(WireModel, extra="forbid"):
     authorize_url: StrictStr
+
+
+class AuthEntryResponse(WireModel, extra="forbid"):
+    start_url: StrictStr
+
+
+class AuthStartResponse(RootModel[AuthAuthorizeResponse | AuthEntryResponse]):
+    def to_wire(self) -> dict:
+        return self.root.to_wire()
 
 
 class AuthCallbackResponse(WireModel):

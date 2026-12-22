@@ -150,7 +150,7 @@ class AuthService:
             raise AuthError("errors.authRequired", 401)
         try:
             verified = await portal.introspect(session["credential"])
-        except (PortalCodeInvalid, PortalSessionExpired, PortalSessionRevoked):
+        except (PortalSessionExpired, PortalSessionRevoked):
             # A confirmed refusal ends the session; only a dependency failure keeps it.
             await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401) from None

@@ -3,10 +3,11 @@ import { useLocation, useSearchParams } from 'react-router'
 import { useTranslations } from 'use-intl'
 import { apiJson, ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
+import type { components } from '@/shared/api/generated'
 import { publicDestination } from '@/shared/config/navigation'
 import { Button } from '@/shared/ui/button'
 import { AuthShell } from './auth-shell'
-import { authorizePage } from './portal'
+import { authorizePage, entryPage } from './portal'
 
 type Status = 'idle' | 'waiting' | 'failed'
 
@@ -33,12 +34,14 @@ export function PortalSignIn({ leave = leaveForPortal }: { leave?: (url: string)
     setStatus('waiting')
     setError('')
     try {
-      const { authorizeUrl } = await apiJson<{ authorizeUrl: string }>('/api/auth/start', {
+      const answer = await apiJson<components['schemas']['AuthStartResponse']>('/api/auth/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ returnTo }),
       })
-      const target = authorizePage(authorizeUrl)
+      // The API moves a foreign entry host to the callback origin before it creates an attempt.
+      if (Object.keys(answer).length !== 1) throw new ApiClientError(ERROR_CODES.requestFailed, 0)
+      const target = 'startUrl' in answer ? entryPage(answer.startUrl) : authorizePage(answer.authorizeUrl)
       if (!target) throw new ApiClientError(ERROR_CODES.requestFailed, 0)
       leave(target)
     } catch (failure) {

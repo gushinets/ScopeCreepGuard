@@ -213,6 +213,7 @@ def test_exchange_distinguishes_identity_refusals_from_service_refusals(status, 
     [
         ("backend_delegation_expired", PortalSessionExpired),
         ("backend_parent_authority_invalid", PortalSessionRevoked),
+        ("backend_session_code_invalid", PortalUnavailable),
         ("service_unauthorized", PortalUnavailable),
     ],
 )

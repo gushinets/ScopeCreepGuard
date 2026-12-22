@@ -604,9 +604,13 @@ CI использует синтетический ключ без отправ�
 
 Маршруты API:
 
-- `POST /api/auth/start` — создаёт короткоживущую попытку, привязанную к браузеру,
-  и возвращает адрес авторизации ровно с `consumer_id`, `state`, `code_challenge`
-  и `code_challenge_method=S256`. Адрес callback от клиента не принимается.
+- `POST /api/auth/start` на origin фиксированного callback создаёт короткоживущую
+  попытку, привязанную к браузеру, и возвращает `authorizeUrl` с четырьмя параметрами
+  `consumer_id`, `state`, `code_challenge` и `code_challenge_method=S256`.
+  При входе с другого разрешённого origin API возвращает только `startUrl` для
+  перехода на `/login` на origin callback с проверенным локальным `returnTo`.
+  Пользователь продолжает вход там, и только тогда создаётся попытка.
+  Адрес callback от клиента не принимается.
 - `POST /api/auth/callback` — принимает только `code` и `state` своей страницы,
   погашает попытку до обращения к Portal, выполняет обмен и интроспекцию и
   выдаёт непрозрачную HttpOnly cookie `scg_session` (SameSite=Lax, Secure в

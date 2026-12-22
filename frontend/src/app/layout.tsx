@@ -30,7 +30,8 @@ export function PublicAuthLayout() {
   const location = useLocation()
   if (loading) return <AuthShell title={t('auth.portalTitle')}><p role="status">{t('auth.sessionChecking')}</p></AuthShell>
   if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry /></AuthShell>
-  if (user) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
+  // A retry after a failed callback must reach a new sign-in, not the previous workspace.
+  if (user && !location.state?.fromPortalCallback) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
   return <Outlet />
 }
 

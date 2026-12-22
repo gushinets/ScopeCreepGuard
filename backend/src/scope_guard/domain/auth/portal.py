@@ -107,8 +107,6 @@ def local_destination(value: object) -> str:
         return "/"
     if value != "/" and (not value.startswith("/") or value.startswith("//")):
         return "/"
-    if any(
-        ord(character) < 32 or ord(character) == 127 or character in "\\#" for character in value
-    ):
+    if re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\\#]", value):
         return "/"
     return value

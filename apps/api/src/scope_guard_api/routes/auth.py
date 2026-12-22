@@ -3,9 +3,11 @@
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Annotated
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
+from scope_guard.domain.auth.portal import CALLBACK_PATH, local_destination
 from scope_guard.services.activity.context import browser_key
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
 from scope_guard.services.auth.use_cases import AuthService
@@ -34,6 +36,7 @@ router = APIRouter(
 
 AuthDependency = Annotated[AuthService, Depends(auth_service)]
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+ENTRY_PATH = "/login"
 CODE_SCHEMA = {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "writeOnly": True}
 START_REQUEST = {
     "requestBody": {
@@ -98,6 +101,13 @@ async def start(request: Request, service: AuthDependency):
         values = await body(request, {"returnTo"})
     except ApiError as error:
         return refuse(error)
+    callback = request.app.state.settings.portal_callback_url
+    origin = request.headers.get("origin")
+    if callback and origin and origin != callback.removesuffix(CALLBACK_PATH):
+        # Only the callback host's cookie can redeem the state, so its page starts the attempt.
+        entry = callback.removesuffix(CALLBACK_PATH) + ENTRY_PATH
+        destination = quote(local_destination(values.get("returnTo")), safe="")
+        return JSONResponse({"startUrl": f"{entry}?returnTo={destination}"}, headers=NO_STORE)
     url = await service.start(browser_key.get(), values.get("returnTo"))
     return JSONResponse({"authorizeUrl": url}, headers=NO_STORE)
 
