@@ -7,10 +7,10 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from integration.support import portal_owner
 from sqlalchemy import create_engine, text
 
 from scope_guard.database.migrations import migrate
-from scope_guard.database.repositories.users import Users
 from scope_guard.database.repositories.workflow import WorkflowSQLRepository, WorkflowUnitOfWork
 from scope_guard.database.session import Database, normalize_url
 from scope_guard.domain.analysis.normalization import parse_materials, parse_snapshot
@@ -72,25 +72,25 @@ def test_generation_terminal_outcome_matches_committed_receipt(
         service = WorkflowService(lambda: WorkflowUnitOfWork(database.new_uow()), generator)
         try:
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("cancel@example.test", "synthetic")
+                owner = await portal_owner(work.session)
                 await work.commit()
             project = await service.create_project(
-                owner.id, {**FIXTURE["projectInput"], "operationId": str(uuid4())}
+                owner, {**FIXTURE["projectInput"], "operationId": str(uuid4())}
             )
-            draft = await service.project_draft(owner.id, UUID(project["id"]))
+            draft = await service.project_draft(owner, UUID(project["id"]))
             identifier = UUID(draft["id"])
 
             def command(state):
                 return {"expectedRevision": state["revision"], "operationId": str(uuid4())}
 
             draft = await service.save(
-                owner.id,
+                owner,
                 identifier,
                 {**command(draft), "changes": {"requestText": "Add a page"}},
             )
-            draft = (
-                await service.analyze(owner.id, identifier, {**command(draft), "locale": "en"})
-            )["draft"]
+            draft = (await service.analyze(owner, identifier, {**command(draft), "locale": "en"}))[
+                "draft"
+            ]
             body = {**command(draft), "language": "ru"}
             operation = UUID(body["operationId"])
             original_reconcile = database._reconcile_metrics
@@ -133,9 +133,7 @@ def test_generation_terminal_outcome_matches_committed_receipt(
                     ).all()
                     return revision, receipts, events
 
-            generation_task = asyncio.create_task(
-                service.generate(owner.id, identifier, kind, body)
-            )
+            generation_task = asyncio.create_task(service.generate(owner, identifier, kind, body))
             if interruption == "precommit":
                 with pytest.raises(RuntimeError, match="forced_precommit_failure"):
                     await generation_task
@@ -157,7 +155,7 @@ def test_generation_terminal_outcome_matches_committed_receipt(
                 assert events.count(completed) == 1
                 assert prefix + ".failed" not in events
                 assert receipts == 1 and revision == int(draft["revision"]) + 1
-                retried = await service.generate(owner.id, identifier, kind, body)
+                retried = await service.generate(owner, identifier, kind, body)
                 assert retried["revision"] == str(revision)
                 assert await persisted() == (revision, receipts, events)
             else:

@@ -3,7 +3,7 @@
 This boundary is reserved for browser journeys spanning application components.
 No new browser framework or fabricated passing smoke test is added by ANY-638.
 
-Verify on a disposable database: register/login; protected pages; create/edit a
+Verify on a disposable database: Portal sign-in; protected pages; create/edit a
 project; analyze and regenerate replies; switch interface and client languages
 independently; save/reopen/edit drafts after reload; keep historical terms after
 project edits; export Change Order PDF; label/export evaluations; delete a
@@ -26,7 +26,7 @@ ignored `output/playwright/any556/` directory.
 
 ```text
 npx --yes --package @playwright/cli playwright-cli -s=any556 open http://YOUR-DISPOSABLE-APP
-# Register a synthetic account, create the two named projects, and prepare fixtures.
+# Sign in through the Portal with a synthetic account, create the two named projects, and prepare fixtures.
 npx --yes --package @playwright/cli playwright-cli -s=any556 run-code --filename tests/e2e/any556-browser.js
 npx --yes --package @playwright/cli playwright-cli -s=any556 run-code --filename tests/e2e/any556-save-failure.js
 ```

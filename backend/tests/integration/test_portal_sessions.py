@@ -1,0 +1,945 @@
+"""Portal-delegated entry, callback, per-request verification and logout over HTTP."""
+
+import asyncio
+import re
+from urllib.parse import parse_qsl, urlsplit
+from uuid import UUID
+
+import httpx
+import pytest
+from integration.support import prepare_alembic
+from portal_double import (
+    CODE_TTL,
+    CONSUMER_ID,
+    DELEGATION_TTL,
+    EXCHANGE_PATH,
+    INTROSPECT_PATH,
+    REGION,
+    SERVICE_KEY,
+    TENANT_ID,
+)
+from portal_stand import START, portal_app
+
+from scope_guard.database.repositories.portal_sessions import ATTEMPT_TTL, PortalSessions, digest
+from scope_guard.database.schema_verification import SchemaCompatibilityError
+from scope_guard.integrations.anytoolai.portal import pkce_challenge
+
+pytestmark = pytest.mark.integration
+
+OPAQUE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
+PENDING_WHERE = "consumed_at IS NULL AND cancelled_at IS NULL"
+PENDING = f"SELECT count(*) FROM portal_login_attempts WHERE {PENDING_WHERE}"
+SESSIONS = "SELECT count(*) FROM portal_sessions"
+SESSIONS_OF = "SELECT count(*) FROM portal_sessions WHERE user_id = :owner"
+FLOOR_OF = "SELECT max_revision FROM portal_policy_revisions WHERE user_id = :owner"
+OPEN_TRANSACTIONS = (
+    "SELECT count(*) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND state = 'idle in transaction'"
+)
+CARD = {
+    "name": "Website",
+    "clientName": "Owner",
+    "scope": "Five pages",
+    "industry": "Development",
+    "startDate": "2026-10-10",
+    "pricingModel": "hourly",
+    "currency": "EUR",
+    "hourlyRate": "100.20",
+    "endDate": "2099-01-01",
+}
+
+
+def authorize_params(response: httpx.Response) -> dict[str, str]:
+    url = urlsplit(response.json()["authorizeUrl"])
+    assert (url.scheme, url.netloc, url.path) == ("https", "portal.test", "/ru/backend/authorize")
+    pairs = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
+    assert len(pairs) == 4, pairs
+    params = dict(pairs)
+    assert set(params) == {"consumer_id", "state", "code_challenge", "code_challenge_method"}
+    assert params["consumer_id"] == CONSUMER_ID
+    assert params["code_challenge_method"] == "S256"
+    assert OPAQUE.fullmatch(params["state"])
+    assert OPAQUE.fullmatch(params["code_challenge"])
+    return params
+
+
+@pytest.mark.parametrize("llm_workflow", [False, True])
+def test_configured_portal_refuses_the_previous_schema_at_startup(disposable_url, llm_workflow):
+    prepare_alembic(disposable_url, target="0011_password_recovery")
+
+    async def exercise():
+        with pytest.raises(SchemaCompatibilityError):
+            async with portal_app(disposable_url, workflow_v2=True, llm_workflow=llm_workflow):
+                pytest.fail("Started the Portal API without the Portal tables")
+
+    asyncio.run(exercise())
+
+
+def test_start_binds_one_browser_attempt_and_returns_the_authorize_page(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            response = await stand.start(client)
+            assert set(response.json()) == {"authorizeUrl"}
+            assert response.headers["cache-control"] == "no-store"
+            assert response.headers["referrer-policy"] == "no-referrer"
+            assert response.headers["set-cookie"] == (
+                f"scg_browser={client.cookies['scg_browser']}; HttpOnly; Path=/; SameSite=lax"
+            )
+            params = authorize_params(response)
+            assert stand.double.calls == []
+            attempt = await stand.one("SELECT * FROM portal_login_attempts")
+            assert attempt["browser_key_hash"] == stand.browser_hash(client)
+            assert attempt["state_hash"] == digest(params["state"])
+            assert attempt["code_challenge"] == params["code_challenge"]
+            assert VERIFIER.fullmatch(attempt["code_verifier"])
+            assert pkce_challenge(attempt["code_verifier"]) == params["code_challenge"]
+            assert attempt["return_to"] == "/"
+            assert attempt["created_at"] == START
+            assert attempt["expires_at"] == START + ATTEMPT_TTL
+            assert attempt["consumed_at"] is None and attempt["cancelled_at"] is None
+            assert (
+                await stand.scalar(
+                    "SELECT count(*) FROM portal_login_attempts WHERE state_hash = :raw",
+                    {"raw": params["state"]},
+                )
+                == 0
+            )
+            assert attempt["code_verifier"] not in response.text
+            assert SERVICE_KEY not in response.text
+
+    asyncio.run(exercise())
+
+
+def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            for value, expected in (
+                ("/projects/1", "/projects/1"),
+                ("/", "/"),
+                ("https://evil.test/steal", "/"),
+                ("//evil.test/steal", "/"),
+                ("/back\\slash", "/"),
+                ("/line\nbreak", "/"),
+                ("/hash#fragment", "/"),
+                ("/" + "x" * 512, "/"),
+                (42, "/"),
+                (None, "/"),
+            ):
+                await stand.start(client, {"returnTo": value})
+                attempt = await stand.one(
+                    f"SELECT return_to FROM portal_login_attempts WHERE {PENDING_WHERE}"
+                )
+                assert attempt["return_to"] == expected, value
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 10
+
+            account = stand.double.account()
+            started = await stand.start(client, {"returnTo": "https://evil.test/steal"})
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+            callback = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert callback.status_code == 200
+            assert callback.json()["returnTo"] == "/"
+
+            for body in (
+                {"callbackUrl": "https://evil.test/portal-session/callback"},
+                {"returnTo": "/", "redirectUri": "https://evil.test"},
+                {"returnTo": "/", "state": "s" * 43},
+                {"consumerId": "other-consumer"},
+            ):
+                response = await client.post("/api/auth/start", json=body)
+                assert response.status_code == 400, body
+                assert response.json() == {"error": "errors.requestBodyInvalid"}
+                assert response.headers["cache-control"] == "no-store"
+            for raw in ("[]", '"text"', "null", "{", "1"):
+                response = await client.post(
+                    "/api/auth/start", content=raw, headers={"content-type": "application/json"}
+                )
+                assert response.status_code == 400, raw
+            foreign = await client.post(
+                "/api/auth/start", json={}, headers={"origin": "https://evil.test"}
+            )
+            assert foreign.status_code == 403
+            assert foreign.json() == {"error": "errors.requestFailed"}
+            assert await stand.scalar(PENDING) == 0
+
+    asyncio.run(exercise())
+
+
+def test_callback_opens_a_server_session_after_exchange_and_introspection(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            started = await stand.start(client, {"returnTo": "/projects/1"})
+            params = authorize_params(started)
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+            response = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert response.status_code == 200, response.text
+            assert set(response.json()) == {"user", "returnTo"}
+            assert set(response.json()["user"]) == {"id"}
+            assert response.json()["returnTo"] == "/projects/1"
+            assert response.headers["cache-control"] == "no-store"
+            owner = UUID(response.json()["user"]["id"])
+            token = client.cookies["scg_session"]
+            assert OPAQUE.fullmatch(token)
+            cookie = response.headers["set-cookie"]
+            assert f"scg_session={token}" in cookie
+            for part in ("Path=/", "HttpOnly", "SameSite=lax", "Max-Age=1800", "Expires="):
+                assert part in cookie
+            assert "Secure" not in cookie
+            assert SERVICE_KEY not in response.text
+            assert all(issued not in response.text for issued in stand.double.tokens)
+
+            assert stand.double.paths() == [EXCHANGE_PATH, INTROSPECT_PATH]
+            stand.double.assert_server_side()
+            exchange, introspection = stand.double.calls
+            attempt = await stand.one("SELECT * FROM portal_login_attempts")
+            assert set(exchange.body) == {"code", "code_verifier"}
+            assert exchange.body == {"code": code, "code_verifier": attempt["code_verifier"]}
+            assert introspection.body == {"access_token": next(iter(stand.double.tokens))}
+
+            session = await stand.one("SELECT * FROM portal_sessions")
+            assert session["session_hash"] == digest(token)
+            assert session["portal_token"] == next(iter(stand.double.tokens))
+            assert session["user_id"] == owner
+            assert session["portal_user_id"] == account.user_id
+            assert (session["consumer_id"], session["tenant_id"], session["region"]) == (
+                CONSUMER_ID,
+                TENANT_ID,
+                REGION,
+            )
+            assert session["created_at"] == START
+            assert session["expires_at"] == START + DELEGATION_TTL
+            assert (
+                await stand.scalar(
+                    "SELECT count(*) FROM portal_sessions WHERE session_hash = :raw", {"raw": token}
+                )
+                == 0
+            )
+            user = await stand.one("SELECT * FROM users")
+            assert user["id"] == owner
+            assert (user["portal_tenant_id"], user["portal_region"]) == (TENANT_ID, REGION)
+            assert user["portal_user_id"] == account.user_id
+            assert user["email"] is None and user["password_hash"] is None
+            assert await stand.scalar("SELECT count(*) FROM profiles") == 1
+            assert await stand.scalar("SELECT count(*) FROM profile_preferences") == 1
+            assert await stand.scalar("SELECT count(*) FROM profile_revisions") == 1
+            assert (
+                await stand.scalar(
+                    "SELECT max_revision FROM portal_policy_revisions "
+                    "WHERE consumer_id = :consumer AND user_id = :owner",
+                    {"consumer": CONSUMER_ID, "owner": owner},
+                )
+                == 1
+            )
+            assert attempt["consumed_at"] == START and attempt["cancelled_at"] is None
+            assert await stand.scalar(PENDING) == 0
+            assert params["state"] not in str(attempt)
+
+            me = await client.get("/api/auth/me")
+            assert me.status_code == 200
+            assert me.json() == {"user": {"id": str(owner)}}
+            assert me.headers["cache-control"] == "no-store"
+            projects = await client.get("/api/projects")
+            assert projects.status_code == 200
+            assert projects.json() == {"projects": []}
+            assert stand.double.paths() == [
+                EXCHANGE_PATH,
+                INTROSPECT_PATH,
+                INTROSPECT_PATH,
+                INTROSPECT_PATH,
+            ]
+            stand.double.assert_server_side()
+
+            async with stand.browser(
+                scg_session="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvbGQifQ.synthetic-signature"
+            ) as legacy:
+                refused = await legacy.get("/api/auth/me")
+                assert refused.status_code == 401
+                assert refused.json() == {"error": "errors.authRequired"}
+                assert refused.headers["cache-control"] == "no-store"
+                assert "set-cookie" not in refused.headers
+            assert stand.double.count(INTROSPECT_PATH) == 3
+
+    asyncio.run(exercise())
+
+
+def test_callback_refuses_wrong_state_replay_foreign_browser_and_races(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            started = await stand.start(client)
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+
+            for body in (
+                {},
+                {"code": code},
+                {"state": state},
+                {"code": 1, "state": state},
+                {"code": code, "state": state, "extra": 1},
+            ):
+                response = await client.post("/api/auth/callback", json=body)
+                assert response.status_code == 400, body
+                assert response.json() == {"error": "errors.requestBodyInvalid"}
+                assert response.headers["cache-control"] == "no-store"
+            for value in ("x" * 42, "x" * 44, "not base64url!"):
+                response = await client.post(
+                    "/api/auth/callback", json={"code": value, "state": "s" * 43}
+                )
+                assert response.status_code == 401, value
+                assert response.json() == {"error": "errors.portalLoginInvalid"}
+            assert stand.double.calls == []
+            assert await stand.scalar(PENDING) == 1
+
+            wrong = await client.post("/api/auth/callback", json={"code": code, "state": "s" * 43})
+            assert wrong.status_code == 401
+            assert wrong.json() == {"error": "errors.portalLoginInvalid"}
+            assert wrong.headers["cache-control"] == "no-store"
+            assert "set-cookie" not in wrong.headers
+            assert stand.double.calls == []
+            assert await stand.scalar(PENDING) == 1
+
+            async with stand.browser() as stranger:
+                stolen = await stranger.post(
+                    "/api/auth/callback", json={"code": code, "state": state}
+                )
+                assert stolen.status_code == 401
+                assert stand.double.calls == []
+                assert await stand.scalar(PENDING) == 1
+
+            first = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert first.status_code == 200
+            assert stand.double.paths() == [EXCHANGE_PATH, INTROSPECT_PATH]
+            replay = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert replay.status_code == 401
+            assert stand.double.paths() == [EXCHANGE_PATH, INTROSPECT_PATH]
+            assert await stand.scalar(SESSIONS) == 1
+
+            first_tab = await stand.start(client)
+            code_a, state_a = stand.double.authorize(first_tab.json()["authorizeUrl"], account)
+            second_tab = await stand.start(client)
+            code_b, state_b = stand.double.authorize(second_tab.json()["authorizeUrl"], account)
+            assert (
+                await stand.scalar(
+                    "SELECT count(*) FROM portal_login_attempts WHERE cancelled_at IS NOT NULL"
+                )
+                == 1
+            )
+            stale = await client.post("/api/auth/callback", json={"code": code_a, "state": state_a})
+            assert stale.status_code == 401
+            assert stand.double.count(EXCHANGE_PATH) == 1
+            fresh = await client.post("/api/auth/callback", json={"code": code_b, "state": state_b})
+            assert fresh.status_code == 200
+            assert stand.double.count(EXCHANGE_PATH) == 2
+            assert await stand.scalar(SESSIONS) == 1
+
+            racing = await stand.start(client)
+            code_r, state_r = stand.double.authorize(racing.json()["authorizeUrl"], account)
+            outcomes = await asyncio.gather(
+                client.post("/api/auth/callback", json={"code": code_r, "state": state_r}),
+                client.post("/api/auth/callback", json={"code": code_r, "state": state_r}),
+            )
+            assert sorted(response.status_code for response in outcomes) == [200, 401]
+            assert stand.double.count(EXCHANGE_PATH) == 3
+            assert await stand.scalar(SESSIONS) == 1
+
+            expired_start = await stand.start(client)
+            code_x, state_x = stand.double.authorize(expired_start.json()["authorizeUrl"], account)
+            stand.clock.advance(ATTEMPT_TTL.total_seconds() + 1)
+            expired = await client.post(
+                "/api/auth/callback", json={"code": code_x, "state": state_x}
+            )
+            assert expired.status_code == 401
+            assert stand.double.count(EXCHANGE_PATH) == 3
+
+            late_start = await stand.start(client)
+            code_l, state_l = stand.double.authorize(late_start.json()["authorizeUrl"], account)
+            stand.clock.advance(CODE_TTL.total_seconds() + 1)
+            late = await client.post("/api/auth/callback", json={"code": code_l, "state": state_l})
+            assert late.status_code == 401
+            assert late.json() == {"error": "errors.portalLoginInvalid"}
+            assert stand.double.count(EXCHANGE_PATH) == 4
+            assert (
+                await stand.scalar(
+                    "SELECT count(*) FROM portal_login_attempts "
+                    "WHERE consumed_at IS NOT NULL AND state_hash = :state",
+                    {"state": digest(state_l)},
+                )
+                == 1
+            )
+            stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_attempt_is_spent_and_committed_before_the_portal_call(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            started = await stand.start(client)
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+
+            async def snapshot():
+                return {
+                    "pending": await stand.scalar(PENDING),
+                    "consumed": await stand.scalar(
+                        "SELECT count(*) FROM portal_login_attempts WHERE consumed_at IS NOT NULL"
+                    ),
+                    "users": await stand.scalar("SELECT count(*) FROM users"),
+                    "sessions": await stand.scalar(SESSIONS),
+                    "open": await stand.scalar(OPEN_TRANSACTIONS),
+                }
+
+            observed = {}
+
+            async def before(path):
+                observed[path] = await snapshot()
+
+            async def after(path):
+                observed[path + " after"] = await snapshot()
+
+            stand.double.on_request, stand.double.on_answer = before, after
+            response = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert response.status_code == 200, response.text
+            spent = {"pending": 0, "consumed": 1, "users": 0, "sessions": 0, "open": 0}
+            assert observed[EXCHANGE_PATH] == spent
+            assert observed[INTROSPECT_PATH] == spent
+            assert observed[INTROSPECT_PATH + " after"]["users"] == 0
+            assert observed[INTROSPECT_PATH + " after"]["sessions"] == 0
+            assert await stand.scalar("SELECT count(*) FROM users") == 1
+            assert await stand.scalar(SESSIONS) == 1
+
+    asyncio.run(exercise())
+
+
+def test_callback_fails_closed_on_every_portal_refusal(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            other = stand.double.account()
+
+            async def attempt():
+                started = await stand.start(client)
+                return stand.double.authorize(started.json()["authorizeUrl"], account)
+
+            async def callback(code, state):
+                return await client.post("/api/auth/callback", json={"code": code, "state": state})
+
+            def exchange_payload(**overrides):
+                return {
+                    "schema_version": 2,
+                    "access_token": "synthetic-token-" + "t" * 43,
+                    "token_type": "Bearer",
+                    "consumer_id": CONSUMER_ID,
+                    "consumer_policy_revision": account.revision,
+                    "tenant_id": TENANT_ID,
+                    "region": REGION,
+                    "user_id": str(account.user_id),
+                    "expires_at": (START + DELEGATION_TTL).isoformat(),
+                    **overrides,
+                }
+
+            def introspection_payload(**overrides):
+                return {
+                    "schema_version": 2,
+                    "consumer_id": CONSUMER_ID,
+                    "consumer_policy_revision": account.revision,
+                    "tenant_id": TENANT_ID,
+                    "region": REGION,
+                    "user_id": str(account.user_id),
+                    "valid_until": (START + DELEGATION_TTL).isoformat(),
+                    **overrides,
+                }
+
+            refusals = (
+                (
+                    {"status": 401, "code": "backend_session_code_invalid"},
+                    401,
+                    "errors.portalLoginInvalid",
+                    None,
+                ),
+                (
+                    {"status": 401, "code": "backend_delegation_expired"},
+                    401,
+                    "errors.portalLoginInvalid",
+                    None,
+                ),
+                (
+                    {"status": 401, "code": "backend_parent_authority_invalid"},
+                    401,
+                    "errors.portalLoginInvalid",
+                    None,
+                ),
+                (
+                    {"status": 401, "code": "service_unauthorized"},
+                    503,
+                    "errors.portalUnavailable",
+                    None,
+                ),
+                (
+                    {"status": 403, "code": "browser_access_forbidden"},
+                    503,
+                    "errors.portalUnavailable",
+                    None,
+                ),
+                (
+                    {"status": 422, "code": "backend_session_request_invalid"},
+                    503,
+                    "errors.portalUnavailable",
+                    None,
+                ),
+                (
+                    {"status": 429, "code": "backend_session_rate_limited", "retry_after": 7},
+                    503,
+                    "errors.portalUnavailable",
+                    "7",
+                ),
+                (
+                    {"status": 503, "code": "backend_session_unavailable"},
+                    503,
+                    "errors.portalUnavailable",
+                    None,
+                ),
+            )
+            for fault, status, error, retry_after in refusals:
+                stand.double.fail_next(EXCHANGE_PATH, **fault)
+                code, state = await attempt()
+                response = await callback(code, state)
+                assert response.status_code == status, response.text
+                assert response.json() == {"error": error}
+                assert response.headers["cache-control"] == "no-store"
+                assert response.headers.get("retry-after") == retry_after
+                assert "set-cookie" not in response.headers
+                assert SERVICE_KEY not in response.text
+                assert await stand.scalar(SESSIONS) == 0
+                assert await stand.scalar("SELECT count(*) FROM users") == 0
+                assert await stand.scalar(PENDING) == 0
+
+            for payload in (
+                exchange_payload(extra="unexpected"),
+                exchange_payload(schema_version=1),
+                exchange_payload(token_type="MAC"),
+                exchange_payload(expires_at="2026-12-21 12:30:00"),
+                exchange_payload(user_id="not-a-uuid"),
+            ):
+                stand.double.fail_next(EXCHANGE_PATH, payload=payload)
+                code, state = await attempt()
+                response = await callback(code, state)
+                assert response.status_code == 503, payload
+                assert response.json() == {"error": "errors.portalUnavailable"}
+                assert await stand.scalar("SELECT count(*) FROM users") == 0
+                assert await stand.scalar(SESSIONS) == 0
+
+            stand.double.set_revision(account, 5)
+            for payload in (
+                introspection_payload(user_id=str(other.user_id)),
+                introspection_payload(consumer_policy_revision=2),
+            ):
+                stand.double.fail_next(INTROSPECT_PATH, payload=payload)
+                code, state = await attempt()
+                response = await callback(code, state)
+                assert response.status_code == 503, payload
+                assert response.json() == {"error": "errors.portalUnavailable"}
+                assert await stand.scalar("SELECT count(*) FROM users") == 0
+                assert await stand.scalar(SESSIONS) == 0
+
+            exchanges = stand.double.count(EXCHANGE_PATH)
+            tokens = len(stand.double.tokens)
+            stand.double.fail_next(
+                EXCHANGE_PATH, error=httpx.ReadTimeout("lost response"), after_effects=True
+            )
+            code, state = await attempt()
+            lost = await callback(code, state)
+            assert lost.status_code == 503
+            assert lost.json() == {"error": "errors.portalUnavailable"}
+            assert stand.double.count(EXCHANGE_PATH) == exchanges + 1
+            assert len(stand.double.tokens) == tokens + 1
+            retry = await callback(code, state)
+            assert retry.status_code == 401
+            assert stand.double.count(EXCHANGE_PATH) == exchanges + 1
+
+            await stand.execute(
+                "CREATE FUNCTION reject_profile() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE EXCEPTION 'profile_rejected'; END $$"
+            )
+            await stand.execute(
+                "CREATE TRIGGER reject_profile BEFORE INSERT ON profiles FOR EACH ROW "
+                "EXECUTE FUNCTION reject_profile()"
+            )
+            code, state = await attempt()
+            rejected = await callback(code, state)
+            assert rejected.status_code == 500
+            assert rejected.json() == {"error": "errors.requestFailed"}
+            assert "set-cookie" not in rejected.headers
+            assert await stand.scalar("SELECT count(*) FROM users") == 0
+            assert await stand.scalar("SELECT count(*) FROM profiles") == 0
+            assert await stand.scalar(SESSIONS) == 0
+            await stand.execute("DROP TRIGGER reject_profile ON profiles")
+
+            recovered = await stand.login(client, account)
+            assert recovered.status_code == 200, recovered.text
+            owner = UUID(recovered.json()["user"]["id"])
+            assert await stand.scalar("SELECT count(*) FROM users") == 1
+            assert await stand.scalar(SESSIONS) == 1
+
+            await stand.execute(
+                "UPDATE portal_policy_revisions SET max_revision = 9 WHERE user_id = :owner",
+                {"owner": owner},
+            )
+            rollback = await stand.login(client, account)
+            assert rollback.status_code == 503
+            assert rollback.json() == {"error": "errors.portalUnavailable"}
+            assert await stand.scalar(SESSIONS) == 1
+            assert await stand.scalar(FLOOR_OF, {"owner": owner}) == 9
+            stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_every_protected_request_introspects_and_isolates_owners(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            alice, bob = stand.double.account(), stand.double.account()
+            first = await stand.login(client, alice)
+            assert first.status_code == 200, first.text
+            owner_a = UUID(first.json()["user"]["id"])
+            async with stand.browser() as other:
+                second = await stand.login(other, bob)
+                assert second.status_code == 200, second.text
+                owner_b = UUID(second.json()["user"]["id"])
+                assert owner_b != owner_a
+                stale = await other.post(
+                    "/api/projects", json=CARD, headers={"X-SCG-Owner": str(owner_a)}
+                )
+                assert stale.status_code == 401
+                assert await stand.scalar("SELECT count(*) FROM projects") == 0
+                assert (await other.get("/api/auth/me")).status_code == 200
+
+                # Legacy project writes are closed at head, so the owned row is seeded directly.
+                project = await stand.insert(
+                    "INSERT INTO projects(user_id,name,client,industry,scope,start_date,"
+                    "pricing_model,currency,hourly_rate,created_at,updated_at) VALUES "
+                    "(:owner,'A project','Owner','Development','Five pages','2026-10-10',"
+                    "'hourly','EUR',100.20,now(),now()) RETURNING id",
+                    {"owner": owner_a},
+                )
+                before = stand.double.count(INTROSPECT_PATH)
+                for _ in range(3):
+                    assert (await client.get(f"/api/projects/{project}")).status_code == 200
+                assert stand.double.count(INTROSPECT_PATH) == before + 3
+                listed = (await client.get("/api/projects")).json()["projects"]
+                assert [entry["id"] for entry in listed] == [str(project)]
+
+                assert (await other.get(f"/api/projects/{project}")).status_code == 404
+                assert (await other.get("/api/projects")).json() == {"projects": []}
+                assert await stand.scalar("SELECT count(*) FROM projects") == 1
+
+                again = await stand.login(client, alice)
+                assert again.json()["user"]["id"] == str(owner_a)
+                assert await stand.scalar("SELECT count(*) FROM users") == 2
+                assert await stand.scalar("SELECT count(*) FROM profiles") == 2
+                assert await stand.scalar(SESSIONS) == 2
+
+                foreign = {
+                    "schema_version": 2,
+                    "consumer_id": CONSUMER_ID,
+                    "consumer_policy_revision": 1,
+                    "tenant_id": TENANT_ID,
+                    "region": REGION,
+                    "user_id": str(bob.user_id),
+                    "valid_until": (START + DELEGATION_TTL).isoformat(),
+                }
+                stand.double.fail_next(INTROSPECT_PATH, payload=foreign)
+                refused = await client.get("/api/auth/me")
+                assert refused.status_code == 401
+                assert refused.json() == {"error": "errors.authRequired"}
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_a}) == 0
+                assert await stand.scalar(FLOOR_OF, {"owner": owner_a}) == 1
+
+                assert (await stand.login(client, alice)).status_code == 200
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_a}) == 1
+                stand.double.revoke(alice)
+                revoked = await client.get("/api/auth/me")
+                assert revoked.status_code == 401
+                assert revoked.json() == {"error": "errors.authRequired"}
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_a}) == 0
+                assert (await other.get("/api/auth/me")).status_code == 200
+
+                stand.double.restore(alice)
+                relogin = await stand.login(client, alice)
+                assert relogin.status_code == 200, relogin.text
+                assert relogin.json()["user"]["id"] == str(owner_a)
+                assert await stand.scalar("SELECT count(*) FROM users") == 2
+                stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_owner_verification_refusals_deadlines_and_dependency_failures(disposable_url, monkeypatch):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            alice, bob = stand.double.account(), stand.double.account()
+            assert (await stand.login(client, alice)).status_code == 200
+            async with stand.browser() as other:
+                logged = await stand.login(other, bob)
+                assert logged.status_code == 200, logged.text
+                owner_b = UUID(logged.json()["user"]["id"])
+
+                stand.double.fail_next(
+                    INTROSPECT_PATH,
+                    status=429,
+                    code="backend_session_rate_limited",
+                    retry_after=7,
+                )
+                unavailable = await other.get("/api/auth/me")
+                assert unavailable.status_code == 503
+                assert unavailable.json() == {"error": "errors.portalUnavailable"}
+                assert unavailable.headers["retry-after"] == "7"
+                assert unavailable.headers["cache-control"] == "no-store"
+                assert "set-cookie" not in unavailable.headers
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_b}) == 1
+                assert (await other.get("/api/auth/me")).status_code == 200
+
+                stand.double.fail_next(
+                    INTROSPECT_PATH,
+                    status=401,
+                    payload={"detail": {"code": "backend_parent_authority_invalid"}, "extra": 1},
+                )
+                malformed = await other.get("/api/auth/me")
+                assert malformed.status_code == 503
+                assert malformed.json() == {"error": "errors.portalUnavailable"}
+                assert (await other.get("/api/auth/me")).status_code == 200
+
+                stand.double.fail_next(
+                    INTROSPECT_PATH, status=503, code="backend_session_unavailable"
+                )
+                blocked = await client.post("/api/projects", json=CARD)
+                assert blocked.status_code == 503
+                assert blocked.json() == {"error": "errors.portalUnavailable"}
+                assert await stand.scalar("SELECT count(*) FROM projects") == 0
+                assert (await client.get("/api/projects")).status_code == 200
+
+                await stand.execute(
+                    "UPDATE portal_policy_revisions SET max_revision = 9 WHERE user_id = :owner",
+                    {"owner": owner_b},
+                )
+                rollback = await other.get("/api/auth/me")
+                assert rollback.status_code == 503
+                assert rollback.json() == {"error": "errors.portalUnavailable"}
+                assert await stand.scalar(FLOOR_OF, {"owner": owner_b}) == 9
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_b}) == 1
+
+                async def failing(self, *args, **kwargs):
+                    raise RuntimeError("synthetic policy write failure")
+
+                monkeypatch.setattr(PortalSessions, "record_policy", failing)
+                write_failure = await other.get("/api/auth/me")
+                monkeypatch.undo()
+                assert write_failure.status_code == 500
+                assert write_failure.json() == {"error": "errors.requestFailed"}
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_b}) == 1
+
+                stand.double.set_revision(bob, 12)
+
+                async def deadline_passes(path):
+                    if path == INTROSPECT_PATH:
+                        stand.clock.advance(DELEGATION_TTL.total_seconds() + 1)
+
+                stand.double.on_answer = deadline_passes
+                late = await other.get("/api/auth/me")
+                stand.double.on_answer = None
+                assert late.status_code == 401
+                assert late.json() == {"error": "errors.authRequired"}
+                assert await stand.scalar(FLOOR_OF, {"owner": owner_b}) == 12
+                assert await stand.scalar(SESSIONS_OF, {"owner": owner_b}) == 0
+
+                expired = await client.get("/api/auth/me")
+                assert expired.status_code == 401
+                assert expired.json() == {"error": "errors.authRequired"}
+                assert await stand.scalar(SESSIONS) == 0
+                stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_logout_ends_the_session_and_late_answers_cannot_restore_access(
+    disposable_url, monkeypatch
+):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            alice, bob = stand.double.account(), stand.double.account()
+            assert (await stand.login(client, alice)).status_code == 200
+            calls = len(stand.double.calls)
+            pending = await stand.start(client)
+            code, state = stand.double.authorize(pending.json()["authorizeUrl"], alice)
+
+            out = await client.post("/api/auth/logout")
+            assert out.status_code == 200
+            assert out.json() == {"ok": True}
+            assert out.headers["cache-control"] == "no-store"
+            cookie = out.headers["set-cookie"]
+            assert "scg_session=" in cookie and "Max-Age=0" in cookie
+            assert "scg_session" not in client.cookies
+            assert len(stand.double.calls) == calls
+            assert await stand.scalar(SESSIONS) == 0
+            assert await stand.scalar(PENDING) == 0
+            cancelled = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert cancelled.status_code == 401
+            assert (await client.get("/api/auth/me")).status_code == 401
+            assert len(stand.double.calls) == calls
+
+            assert (await stand.login(client, alice)).status_code == 200
+            reached, released = asyncio.Event(), asyncio.Event()
+
+            async def hold(path):
+                if path == INTROSPECT_PATH:
+                    reached.set()
+                    await released.wait()
+
+            stand.double.on_request = hold
+            late = asyncio.create_task(client.get("/api/auth/me"))
+            await reached.wait()
+            assert await stand.scalar(SESSIONS) == 1
+            assert (await client.post("/api/auth/logout")).status_code == 200
+            assert await stand.scalar(SESSIONS) == 0
+            released.set()
+            stand.double.on_request = None
+            response = await late
+            assert response.status_code == 401
+            assert response.json() == {"error": "errors.authRequired"}
+            assert await stand.scalar(SESSIONS) == 0
+
+            first = await stand.login(client, alice)
+            assert first.status_code == 200
+            first_token = client.cookies["scg_session"]
+            second = await stand.login(client, bob)
+            assert second.status_code == 200
+            assert client.cookies["scg_session"] != first_token
+            assert await stand.scalar(SESSIONS) == 1
+            async with stand.browser(scg_session=first_token) as stale:
+                assert (await stale.get("/api/auth/me")).status_code == 401
+
+            assert (await stand.login(client, alice)).status_code == 200
+
+            async def failing(self, session_hash):
+                raise RuntimeError("synthetic session delete failure")
+
+            monkeypatch.setattr(PortalSessions, "close_session", failing)
+            failed = await client.post("/api/auth/logout")
+            monkeypatch.undo()
+            assert failed.status_code == 503
+            assert failed.json() == {"error": "errors.requestFailed"}
+            assert "Max-Age=0" in failed.headers["set-cookie"]
+            assert "scg_session" not in client.cookies
+            stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_production_session_cookie_is_secure_and_opaque(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, base_url="https://test", production=True) as (
+            stand,
+            client,
+        ):
+            response = await stand.login(client, stand.double.account())
+            assert response.status_code == 200, response.text
+            cookie = response.headers["set-cookie"]
+            for part in ("Secure", "HttpOnly", "SameSite=lax", "Path=/", "Max-Age=1800"):
+                assert part in cookie
+            assert OPAQUE.fullmatch(client.cookies["scg_session"])
+            assert (await client.get("/api/auth/me")).status_code == 200
+            assert await stand.scalar(SESSIONS) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("interrupt", ["logout", "replace", "expire"])
+def test_callback_rechecks_authority_after_exchange(disposable_url, interrupt):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+
+            async def interrupt_exchange(path):
+                if path != INTROSPECT_PATH:
+                    return
+                stand.double.on_answer = None
+                if interrupt == "logout":
+                    assert (await client.post("/api/auth/logout")).status_code == 200
+                elif interrupt == "replace":
+                    assert (await stand.login(client, stand.double.account())).status_code == 200
+                else:
+                    stand.clock.advance(DELEGATION_TTL.total_seconds() + 1)
+
+            stand.double.on_answer = interrupt_exchange
+            late = await stand.login(client, stand.double.account())
+            assert late.status_code == 401
+            assert "set-cookie" not in late.headers
+            assert await stand.scalar(SESSIONS) == int(interrupt == "replace")
+            assert await stand.scalar("SELECT count(*) FROM users") == int(interrupt == "replace")
+
+    asyncio.run(exercise())
+
+
+def test_late_me_refusal_cannot_delete_new_owner_cookie(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            assert (await stand.login(client, stand.double.account())).status_code == 200
+
+            async def switch(path):
+                assert path == INTROSPECT_PATH
+                stand.double.on_answer = None
+                assert (await stand.login(client, stand.double.account())).status_code == 200
+
+            stand.double.on_answer = switch
+            stale = await client.get("/api/auth/me")
+            assert stale.status_code == 401
+            assert "set-cookie" not in stale.headers
+            assert (await client.get("/api/auth/me")).status_code == 200
+
+    asyncio.run(exercise())
+
+
+def test_expired_repeat_login_preserves_the_higher_policy_revision(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            entered = await stand.login(client, account)
+            owner = UUID(entered.json()["user"]["id"])
+            stand.double.set_revision(account, 12)
+
+            async def delay(path):
+                if path == INTROSPECT_PATH:
+                    stand.clock.advance(DELEGATION_TTL.total_seconds() + 1)
+
+            stand.double.on_answer = delay
+            late = await stand.login(client, account)
+            assert late.status_code == 401
+            assert "set-cookie" not in late.headers
+            assert await stand.scalar(FLOOR_OF, {"owner": owner}) == 12
+
+    asyncio.run(exercise())

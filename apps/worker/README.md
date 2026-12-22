@@ -8,7 +8,7 @@ loop and a recent database-backed readiness heartbeat.
 Use `deploy/compose.llm-worker.yaml` or `deploy/compose.export-worker.yaml` with the same explicit
 project name as `deploy/compose.yaml`. See the root README for direct commands, shared
 configuration and the maintenance update procedure. Full application verification
-requires both workers, API, frontend, PostgreSQL, Mailpit and private test object storage.
+requires both workers, API, frontend, PostgreSQL and private test object storage.
 
 The LLM role (`SCOPE_GUARD_WORKER_ROLE=llm`) uses workflow flags, shared database,
 provider key/model and conservative token-price bounds. Starting it does not submit

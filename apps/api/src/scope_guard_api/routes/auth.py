@@ -1,25 +1,25 @@
-import hashlib
-import hmac
+"""Portal-delegated entry, callback, session read and logout."""
+
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
-from scope_guard.services.auth.ports import SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECONDS
-from scope_guard.services.auth.use_cases import AuthError, AuthService
+from scope_guard.services.activity.context import browser_key
+from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
+from scope_guard.services.auth.use_cases import AuthService
 from starlette.responses import JSONResponse
 
-from scope_guard_api import bootstrap
-from scope_guard_api.client_source import client_source
 from scope_guard_api.contracts import (
+    AuthCallbackResponse,
     AuthResponse,
-    EmailConfirmationResponse,
+    AuthStartResponse,
     ErrorResponse,
     OkResponse,
 )
-from scope_guard_api.dependencies import auth_service
-from scope_guard_api.errors import read_json_object
+from scope_guard_api.dependencies import auth_service, profile_service
+from scope_guard_api.errors import ApiError, ErrorCode, read_json_object
 
 router = APIRouter(
     prefix="/api/auth",
@@ -28,24 +28,37 @@ router = APIRouter(
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
         403: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
     },
 )
 
 AuthDependency = Annotated[AuthService, Depends(auth_service)]
-credentials_request = {
+NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+CODE_SCHEMA = {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "writeOnly": True}
+START_REQUEST = {
+    "requestBody": {
+        "required": False,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"returnTo": {"type": "string", "maxLength": 512}},
+                    "additionalProperties": False,
+                }
+            }
+        },
+    }
+}
+CALLBACK_REQUEST = {
     "requestBody": {
         "required": True,
         "content": {
             "application/json": {
                 "schema": {
                     "type": "object",
-                    "required": ["email", "password"],
-                    "properties": {
-                        "email": {"type": "string"},
-                        "password": {"type": "string"},
-                        "locale": {"type": "string", "enum": ["ru", "en"]},
-                    },
+                    "required": ["code", "state"],
+                    "properties": {"code": CODE_SCHEMA, "state": CODE_SCHEMA},
+                    "additionalProperties": False,
                 }
             }
         },
@@ -54,7 +67,7 @@ credentials_request = {
 
 
 def session_cookie(response: JSONResponse, request: Request, token: str, max_age: int) -> None:
-    # Match Next cookie serialization, including seven-day Expires and logout without Expires.
+    """Match the previous cookie serialization, including logout without Expires."""
     cookie = f"{SESSION_COOKIE_NAME}={token}; Path=/"
     if max_age:
         expires = datetime.fromtimestamp(request.app.state.clock() + max_age, UTC)
@@ -66,170 +79,65 @@ def session_cookie(response: JSONResponse, request: Request, token: str, max_age
     response.headers.append("set-cookie", cookie)
 
 
-@router.post(
-    "/register", status_code=201, response_model=AuthResponse, openapi_extra=credentials_request
-)
-async def register(request: Request, service: AuthDependency):
-    from scope_guard.services.auth.confirmation import ResendLimited
-
-    body = await read_json_object(request)
-    language = locale(body)
-    user, token = await service.register(body)
-    state = {"status": "not_attempted", "retryAfter": 0}
-    if user.get("workspaceAccess") == "email_confirmation_required":
-        try:
-            state = await bootstrap.confirmation_service(request).send(
-                user, language, await source(request)
-            )
-        except ResendLimited as error:
-            state = {"status": "not_attempted", "retryAfter": error.retry_after}
-        except Exception:
-            # Account commit already succeeded. Do not lose the recoverable
-            # identity due to issuance/accounting/provider failure.
-            state = {"status": "unknown", "retryAfter": 60}
-    response = JSONResponse({"user": user, "emailConfirmation": state}, status_code=201)
-    session_cookie(response, request, token, SESSION_MAX_AGE_SECONDS)
-    return response
+async def body(request: Request, allowed: set[str]) -> dict:
+    value = {} if not await request.body() else await read_json_object(request)
+    if set(value) - allowed:
+        # A client may never supply its own callback address or extra parameters.
+        raise ApiError(ErrorCode.request_body_invalid)
+    return value
 
 
-@router.post("/login", response_model=AuthResponse, openapi_extra=credentials_request)
-async def login(request: Request, service: AuthDependency):
-    user, token = await service.login(await read_json_object(request))
-    if (
-        getattr(request.app.state, "database", None) is not None
-        and user.get("workspaceAccess") != "email_confirmation_required"
-    ):
-        from uuid import UUID
+def refuse(error: ApiError) -> JSONResponse:
+    """A malformed entry request is still an auth answer and is never cached."""
+    return JSONResponse({"error": error.code.value}, error.status, headers=NO_STORE)
 
-        from scope_guard_api.dependencies import profile_service
 
+@router.post("/start", response_model=AuthStartResponse, openapi_extra=START_REQUEST)
+async def start(request: Request, service: AuthDependency):
+    try:
+        values = await body(request, {"returnTo"})
+    except ApiError as error:
+        return refuse(error)
+    url = await service.start(browser_key.get(), values.get("returnTo"))
+    return JSONResponse({"authorizeUrl": url}, headers=NO_STORE)
+
+
+@router.post("/callback", response_model=AuthCallbackResponse, openapi_extra=CALLBACK_REQUEST)
+async def callback(request: Request, service: AuthDependency):
+    try:
+        values = await body(request, {"code", "state"})
+    except ApiError as error:
+        return refuse(error)
+    code, state = values.get("code"), values.get("state")
+    if not isinstance(code, str) or not isinstance(state, str):
+        return refuse(ApiError(ErrorCode.request_body_invalid))
+    user, token, expires_at, return_to = await service.callback(
+        browser_key.get(), code, state, request.cookies.get(SESSION_COOKIE_NAME)
+    )
+    if getattr(request.app.state, "database", None) is not None:
+        # Signing in observes this browser's product session, exactly as local login did.
         await profile_service(request).observe(UUID(user["id"]))
-    response = JSONResponse(await identity_response(request, user))
-    session_cookie(response, request, token, SESSION_MAX_AGE_SECONDS)
-    return response
-
-
-@router.post("/logout", response_model=OkResponse)
-async def logout(request: Request):
-    response = JSONResponse({"ok": True})
-    session_cookie(response, request, "", 0)
+    now = datetime.fromtimestamp(request.app.state.clock(), UTC)
+    response = JSONResponse({"user": user, "returnTo": return_to}, headers=NO_STORE)
+    session_cookie(response, request, token, max(1, int((expires_at - now).total_seconds())))
     return response
 
 
 @router.get("/me", response_model=AuthResponse)
 async def me(request: Request, service: AuthDependency):
     token = request.cookies.get(SESSION_COOKIE_NAME)
+    # Even a late refusal of a legacy cookie must not clear a newer login.
+    return JSONResponse({"user": await service.owner(token)}, headers=NO_STORE)
+
+
+@router.post("/logout", response_model=OkResponse)
+async def logout(request: Request, service: AuthDependency):
     try:
-        return JSONResponse(
-            await identity_response(request, await service.me(token)),
-            headers={"Cache-Control": "no-store"},
-        )
-    except AuthError as error:
-        if error.status != 401:
-            raise
-        response = JSONResponse({"error": error.code}, status_code=401)
-        if token:
-            session_cookie(response, request, "", 0)
-        return response
-
-
-def locale(body: dict) -> str:
-    value = body.get("locale", "en")
-    if value not in ("ru", "en"):
-        raise AuthError("errors.localeInvalid", 400)
-    return value
-
-
-async def source(request: Request) -> str:
-    address = await client_source(request)
-    secret = request.app.state.settings.auth_secret
-    key = secret.get_secret_value() if secret else ""
-    return hmac.new(
-        key.encode(), ("email-confirmation-source:" + address).encode(), hashlib.sha256
-    ).hexdigest()
-
-
-async def identity_response(request: Request, user: dict) -> dict:
-    response = {"user": user}
-    if user.get("workspaceAccess") == "email_confirmation_required":
-        response["emailConfirmation"] = await bootstrap.confirmation_service(
-            request
-        ).attempts.status(UUID(user["id"]), await source(request))
+        await service.logout(request.cookies.get(SESSION_COOKIE_NAME), browser_key.get())
+    except Exception:
+        # The browser session always ends; a server-side failure is reported, not hidden.
+        response = JSONResponse({"error": ErrorCode.request_failed.value}, 503, headers=NO_STORE)
+    else:
+        response = JSONResponse({"ok": True}, headers=NO_STORE)
+    session_cookie(response, request, "", 0)
     return response
-
-
-@router.post(
-    "/email/resend",
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {
-                "application/json": {
-                    "schema": {
-                        "type": "object",
-                        "properties": {"locale": {"type": "string", "enum": ["ru", "en"]}},
-                    }
-                }
-            },
-        }
-    },
-    response_model=EmailConfirmationResponse,
-    responses={429: {"model": ErrorResponse}},
-)
-async def resend(request: Request, service: AuthDependency):
-    from scope_guard.services.auth.confirmation import ResendLimited
-
-    user = await service.me(request.cookies.get(SESSION_COOKIE_NAME))
-    language = locale(await read_json_object(request))
-    try:
-        state = await bootstrap.confirmation_service(request).send(
-            user, language, await source(request)
-        )
-    except ResendLimited as error:
-        return JSONResponse(
-            {"error": error.code},
-            status_code=429,
-            headers={"Retry-After": str(error.retry_after), "Cache-Control": "no-store"},
-        )
-    return JSONResponse({"emailConfirmation": state}, headers={"Cache-Control": "no-store"})
-
-
-@router.post(
-    "/email/confirm",
-    response_model=OkResponse,
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {
-                "application/json": {
-                    "schema": {
-                        "type": "object",
-                        "required": ["userId", "token"],
-                        "properties": {
-                            "userId": {"type": "string", "format": "uuid"},
-                            "token": {
-                                "type": "string",
-                                "minLength": 20,
-                                "maxLength": 128,
-                                "writeOnly": True,
-                            },
-                        },
-                    }
-                }
-            },
-        }
-    },
-)
-async def confirm(request: Request):
-    from scope_guard.domain.auth.tokens import InvalidAuthToken
-
-    body = await read_json_object(request)
-    try:
-        user_id = UUID(body.get("userId", ""))
-        raw = body.get("token")
-        if not isinstance(raw, str) or not 20 <= len(raw) <= 128:
-            raise InvalidAuthToken()
-        await bootstrap.confirmation_service(request).tokens.confirm_email(user_id, raw)
-    except (InvalidAuthToken, ValueError, TypeError, AttributeError):
-        raise AuthError("errors.emailConfirmationInvalid", 400) from None
-    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})

@@ -173,6 +173,7 @@ def main():
                         content=b"raw \xf0\x9f\x98\x80",
                         headers={
                             "Cookie": "scg_session=owner; locale=ru",
+                            "X-SCG-Owner": "expected-owner",
                             "Origin": "https://app.test",
                             "Content-Type": "application/json",
                             "X-Request-ID": "correlation",
@@ -195,6 +196,7 @@ def main():
                     assert (
                         headers["Cookie"] == "scg_session=owner; locale=ru"
                         and headers["Origin"] == "https://app.test"
+                        and headers["X-SCG-Owner"] == "expected-owner"
                     )
                     assert (
                         headers["Idempotency-Key"] == "same-key"

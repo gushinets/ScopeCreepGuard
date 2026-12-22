@@ -1,0 +1,140 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { MemoryRouter, Route, Routes } from 'react-router'
+import { LocalizationProvider } from '@/shared/i18n/provider'
+import en from '@/shared/i18n/messages/en.json'
+import { CALLBACK_PATH, captureCallback, clearCallback, currentCallback, type PortalCallback } from './portal'
+import { PortalCallbackPage } from './portal-callback'
+import { SessionProvider, useSession } from './session'
+
+const opaque = (seed: string) => seed.repeat(43).slice(0, 43)
+const pair = (seed: string): PortalCallback => ({ code: opaque(`c${seed}`), state: opaque(`s${seed}`) })
+
+type Handler = (path: string, init?: RequestInit) => Response | Promise<Response>
+const anonymous: Handler = path => path === '/api/auth/me'
+  ? Response.json({ error: 'errors.authRequired' }, { status: 401 })
+  : Response.json({ error: 'errors.requestFailed' }, { status: 500 })
+
+function serve(handler: Handler) {
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => handler(String(input), init))
+  vi.stubGlobal('fetch', fetcher)
+  return fetcher
+}
+
+/** Read and erase the callback fragment exactly as the application entry point does. */
+function seed(value: PortalCallback | null) {
+  window.history.replaceState(null, '', value ? `${CALLBACK_PATH}#code=${value.code}&state=${value.state}` : CALLBACK_PATH)
+  return captureCallback()
+}
+
+function Owner() { const { user } = useSession(); return <p data-testid="owner">{user?.id ?? 'anonymous'}</p> }
+
+function renderCallback() {
+  return render(
+    <LocalizationProvider>
+      <SessionProvider>
+        <Owner />
+        <MemoryRouter initialEntries={[CALLBACK_PATH]}>
+          <Routes>
+            <Route path={CALLBACK_PATH} element={<PortalCallbackPage />} />
+            <Route path="/login" element={<p>sign-in page</p>} />
+            <Route path="/history" element={<p>history page</p>} />
+            <Route path="/" element={<p>workspace home</p>} />
+          </Routes>
+        </MemoryRouter>
+      </SessionProvider>
+    </LocalizationProvider>,
+  )
+}
+
+const exchanged = (fetcher: ReturnType<typeof serve>) => fetcher.mock.calls.filter(([input]) => String(input) === '/api/auth/callback')
+
+beforeEach(() => { document.cookie = 'locale=en; Path=/' })
+afterEach(() => {
+  cleanup(); clearCallback(); vi.unstubAllGlobals()
+  window.history.replaceState(null, '', '/')
+  document.cookie = 'locale=; Max-Age=0; Path=/'
+})
+
+it('exchanges the erased pair once and resumes the saved destination', async () => {
+  const value = pair('journey')
+  expect(seed(value)).toEqual(value)
+  expect(window.location.hash).toBe('')
+  const fetcher = serve(path => path === '/api/auth/callback'
+    ? Response.json({ user: { id: 'owner' }, returnTo: '/history' })
+    : anonymous(path))
+  renderCallback()
+  await screen.findByText('history page')
+  expect(screen.getByTestId('owner').textContent).toBe('owner')
+  expect(exchanged(fetcher)).toHaveLength(1)
+  const [, init] = exchanged(fetcher)[0]
+  expect(init?.method).toBe('POST')
+  expect(init?.credentials).toBe('same-origin')
+  expect(JSON.parse(String(init?.body))).toEqual({ code: value.code, state: value.state })
+  expect(fetcher.mock.calls.every(([input]) => String(input).startsWith('/api/'))).toBe(true)
+  expect(currentCallback()).toBeNull()
+})
+
+it('offers a new sign-in instead of exchanging when the fragment is gone', async () => {
+  expect(seed(null)).toBeNull()
+  const fetcher = serve(anonymous)
+  renderCallback()
+  expect((await screen.findByRole('alert')).textContent).toBe(en.auth.callbackInvalid)
+  expect(exchanged(fetcher)).toHaveLength(0)
+  fireEvent.click(screen.getByRole('button', { name: en.auth.portalRetry }))
+  await screen.findByText('sign-in page')
+  expect(exchanged(fetcher)).toHaveLength(0)
+})
+
+it('never repeats a refused exchange and offers a new sign-in', async () => {
+  seed(pair('refused'))
+  const fetcher = serve(path => path === '/api/auth/callback'
+    ? Response.json({ error: 'errors.portalLoginInvalid' }, { status: 401 })
+    : anonymous(path))
+  const first = renderCallback()
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.portalLoginInvalid)
+  first.unmount()
+  renderCallback()
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.portalLoginInvalid)
+  expect(exchanged(fetcher)).toHaveLength(1)
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: en.auth.portalRetry })))
+  fireEvent.click(screen.getByRole('button', { name: en.auth.portalRetry }))
+  await screen.findByText('sign-in page')
+  expect(exchanged(fetcher)).toHaveLength(1)
+})
+
+it('keeps a signed-in owner and offers a new sign-in when the Portal is unavailable', async () => {
+  seed(pair('outage'))
+  const fetcher = serve(path => path === '/api/auth/callback'
+    ? Response.json({ error: 'errors.portalUnavailable' }, { status: 503, headers: { 'Retry-After': '30' } })
+    : Response.json({ user: { id: 'owner-a' } }))
+  renderCallback()
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.portalUnavailable)
+  expect(screen.getByTestId('owner').textContent).toBe('owner-a')
+  expect(screen.queryByText('workspace home')).toBeNull()
+  expect(exchanged(fetcher)).toHaveLength(1)
+  expect(screen.getByRole('button', { name: en.auth.portalRetry })).toBeTruthy()
+})
+
+it.each(['https://evil.test/steal', '//evil.test/steal', '/history?token=secret'])('resumes only an application destination: %s', async destination => {
+  seed(pair('destination'))
+  serve(path => path === '/api/auth/callback'
+    ? Response.json({ user: { id: 'owner' }, returnTo: destination })
+    : anonymous(path))
+  renderCallback()
+  await screen.findByText('workspace home')
+})
+
+it('ignores an answer that arrives after the visitor left the callback page', async () => {
+  seed(pair('late'))
+  let release!: (response: Response) => void
+  serve(path => path === '/api/auth/callback'
+    ? new Promise<Response>(resolve => { release = resolve })
+    : anonymous(path))
+  const view = renderCallback()
+  await waitFor(() => expect(release).toBeTypeOf('function'))
+  view.unmount()
+  await act(async () => { release(Response.json({ user: { id: 'owner' }, returnTo: '/history' })); await Promise.resolve() })
+  expect(screen.queryByText('history page')).toBeNull()
+})

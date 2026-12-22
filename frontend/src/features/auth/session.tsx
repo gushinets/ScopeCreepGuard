@@ -1,54 +1,78 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { apiJson, ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import { featureContext } from '@/shared/ui/feature-context'
 import { withBrowserIdentity } from '@/shared/storage/browser-bootstrap'
 
-export interface AuthUser { id: string; email: string; workspaceAccess: 'allowed' | 'email_confirmation_required' }
-export interface EmailConfirmation { status: 'accepted' | 'failed' | 'unknown' | 'not_attempted'; retryAfter: number }
-type SessionState = { emailConfirmation?: EmailConfirmation; user: AuthUser | null; loading: boolean; error: ErrorCode | ''; refresh: (fresh?: boolean) => Promise<AuthUser | null>; authenticated: (user: AuthUser, confirmation?: EmailConfirmation) => void; logout: () => Promise<void> }
+export interface AuthUser { id: string }
+type SessionState = { user: AuthUser | null; loading: boolean; error: ErrorCode | ''; refresh: () => Promise<AuthUser | null>; authenticated: (user: AuthUser) => void; logout: () => Promise<void> }
 export const [SessionContext, useSession] = featureContext<SessionState>('Session')
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [emailConfirmation, setEmailConfirmation] = useState<EmailConfirmation>()
   const [user, setUser] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<ErrorCode | ''>('')
   const pending = useRef<Promise<AuthUser | null> | null>(null)
-  const generation = useRef(0)
-  const refresh = useCallback((fresh = false) => {
-    if (fresh) { generation.current++; pending.current = null }
-    if (pending.current) return pending.current
-    const run = generation.current
-    const task = withBrowserIdentity(async () => {
-      try {
-        const { user: identity, emailConfirmation: confirmation } = await apiJson<{ user: AuthUser; emailConfirmation?: EmailConfirmation }>('/api/auth/me', { cache: 'no-store' })
-        if (run === generation.current) { setUser(identity); setEmailConfirmation(confirmation); setError('') }
-        return identity
-      } catch (failure) {
-        if (run !== generation.current) return null
-        if (failure instanceof ApiClientError && failure.status === 401) { setUser(null); setError(''); return null }
-        setError(ERROR_CODES.authServiceUnavailable)
-        throw failure
-      } finally { if (run === generation.current) setLoading(false) }
-    })
-    pending.current = task
-    void task.finally(() => { if (pending.current === task) pending.current = null }).catch(() => {})
-    return task
+  const adopt = useCallback((identity: AuthUser | null) => {
+    sessionEpoch.advance(identity?.id)
+    pending.current = null
+    setUser(identity)
+    setError('')
+    setLoading(false)
   }, [])
-  useEffect(() => { void refresh().catch(() => {}) }, [refresh])
+  const refresh = useCallback(() => {
+    if (pending.current) return pending.current
+    const run = sessionEpoch.current()
+    const task = withBrowserIdentity(async () => {
+      const result = await apiJson<{ user: AuthUser }>('/api/auth/me', { cache: 'no-store' })
+      return result.user
+    }).then(identity => {
+      if (run !== sessionEpoch.current()) return null
+      if (identity.id !== sessionEpoch.owner()) adopt(identity)
+      else { setUser(identity); setError(''); setLoading(false) }
+      return identity
+    }).catch((failure: unknown) => {
+      if (run !== sessionEpoch.current()) return null
+      if (failure instanceof ApiClientError && failure.status === 401) adopt(null)
+      else { setError(ERROR_CODES.authServiceUnavailable); setLoading(false) }
+      return null
+    }).finally(() => { if (pending.current === task) pending.current = null })
+    pending.current = task
+    return task
+  }, [adopt])
+  const logoutFailed = error === ERROR_CODES.logoutFailed
   useEffect(() => {
-    const focus = () => { void refresh().catch(() => {}) }
-    const expired = () => { generation.current++; pending.current = null; setUser(null); setError(''); setLoading(false) }
+    if (logoutFailed) return
+    const focus = () => { void refresh() }
+    const restored = (event: PageTransitionEvent) => {
+      if (!event.persisted) return
+      adopt(null)
+      setLoading(true)
+      void refresh()
+    }
+    const expired = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.epoch === sessionEpoch.current()) adopt(null)
+    }
+    focus()
     window.addEventListener('focus', focus)
-    window.addEventListener('scg:email-verification-required', focus)
+    window.addEventListener('pageshow', restored)
     window.addEventListener('scg:session-expired', expired)
-    return () => { window.removeEventListener('scg:email-verification-required', focus); window.removeEventListener('focus', focus); window.removeEventListener('scg:session-expired', expired) }
-  }, [refresh])
-  const authenticated = (identity: AuthUser, confirmation?: EmailConfirmation) => { setEmailConfirmation(confirmation); generation.current++; pending.current = null; setUser(identity); setError(''); setLoading(false) }
+    return () => {
+      window.removeEventListener('focus', focus)
+      window.removeEventListener('pageshow', restored)
+      window.removeEventListener('scg:session-expired', expired)
+    }
+  }, [adopt, refresh, logoutFailed])
   async function logout() {
-    await apiJson('/api/auth/logout', { method: 'POST' })
-    generation.current++; pending.current = null; setUser(null); setError(''); setLoading(false)
+    try {
+      await apiJson('/api/auth/logout', { method: 'POST' })
+    } catch {
+      adopt(null)
+      setError(ERROR_CODES.logoutFailed)
+      return
+    }
+    adopt(null)
   }
-  return <SessionContext.Provider value={{ user, emailConfirmation, loading, error, refresh, authenticated, logout }}>{children}</SessionContext.Provider>
+  return <SessionContext.Provider value={{ user, loading, error, refresh, authenticated: adopt, logout }}>{children}</SessionContext.Provider>
 }

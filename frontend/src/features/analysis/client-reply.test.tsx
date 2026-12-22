@@ -119,6 +119,7 @@ describe('ClientReply regeneration', () => {
       )
     })
     expect(fetch).toHaveBeenCalledWith('/api/replies/regenerate', {
+      credentials: 'same-origin',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

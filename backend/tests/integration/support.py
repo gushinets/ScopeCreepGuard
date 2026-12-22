@@ -113,6 +113,20 @@ def replay_drizzle(url):
             )
 
 
+async def portal_owner(session, *, tenant_id="anytoolai", region="ru", portal_user_id=None):
+    """Create one Portal-bound owner with its profile, exactly as a first sign-in does."""
+    from scope_guard.database.repositories.portal_sessions import PortalOwners
+    from scope_guard.database.repositories.profiles import Profiles
+
+    owner, created = await PortalOwners(session).resolve(
+        tenant_id, region, portal_user_id or uuid4()
+    )
+    if not created:
+        raise RuntimeError("fixture owner already exists")
+    await Profiles(session).create(owner)
+    return owner
+
+
 def prepare_alembic(url, *, target="0001_existing_drizzle_schema"):
     """Initialize an owned disposable database through the active migration authority."""
     from scope_guard.database.migrations import migrate

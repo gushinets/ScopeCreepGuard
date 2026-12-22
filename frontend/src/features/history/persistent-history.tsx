@@ -1,3 +1,4 @@
+import { apiFetch } from '@/shared/api/client'
 import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'use-intl'
@@ -27,8 +28,7 @@ function ExportItem({ initial }: { initial: DocumentExport }) {
   }
   async function download() {
     try {
-      const response = await fetch(`/api/v2/exports/${item.id}/download`, { cache: 'no-store' })
-      if (!response.ok) throw new Error('download failed')
+      const response = await apiFetch(`/api/v2/exports/${item.id}/download`, { cache: 'no-store' })
       const url = URL.createObjectURL(await response.blob())
       const anchor = document.createElement('a'); anchor.href = url; anchor.download = `change-order-${item.id}.pdf`; anchor.click()
       setTimeout(() => URL.revokeObjectURL(url), 10000)

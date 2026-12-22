@@ -33,4 +33,6 @@ class WorkflowBoundary(BaseHTTPMiddleware):
         response = await call_next(request)
         if path.startswith("/api/v2/"):
             response.headers.update(headers)
+        elif path.startswith("/api/auth/"):
+            response.headers["Cache-Control"] = "no-store"
         return response

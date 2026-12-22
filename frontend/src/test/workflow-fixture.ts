@@ -16,7 +16,7 @@ export function workflowFixture() {
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
     state.calls.push({ path, method, body })
     if (state.failure && path.includes(state.failure)) return Response.json({ error: 'errors.requestFailed' }, { status: 503 })
-    if (path === '/api/auth/me') return state.owner ? Response.json({ user: { id: state.owner, email: 'owner@example.test' } }) : Response.json({ error: 'errors.authRequired' }, { status: 401 })
+    if (path === '/api/auth/me') return state.owner ? Response.json({ user: { id: state.owner } }) : Response.json({ error: 'errors.authRequired' }, { status: 401 })
     if (path === '/api/auth/logout') { state.owner = ''; return Response.json({ ok: true }) }
     if (path === '/api/locale') { document.cookie = `locale=${body.locale}; Path=/`; return Response.json({ ok: true }) }
     if (path === '/api/v2/projects' && method === 'GET') return Response.json({ projects: state.projects })

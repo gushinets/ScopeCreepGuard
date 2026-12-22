@@ -1,1 +1,2 @@
-Future password/session/proof adapters (ANY-640), with cross-runtime compatibility fixtures before cutover.
+Draft-proof signing adapters only. Portal delegation lives in
+`scope_guard/integrations/anytoolai`; local password and session adapters are gone.

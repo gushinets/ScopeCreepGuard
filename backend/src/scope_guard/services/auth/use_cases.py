@@ -1,66 +1,199 @@
-from collections.abc import Callable
-from uuid import UUID
+"""Portal-delegated entry, callback and per-request owner verification.
 
-from scope_guard.domain.auth.repository import AuthWork, DuplicateEmail
-from scope_guard.domain.auth.validation import AuthError, credentials
-from scope_guard.services.auth.ports import PasswordPort, SessionPort
+Every protected request proves its delegation again: a stored session only says
+which Portal credential to introspect, never that access is still allowed.
+"""
+
+import secrets
+from collections.abc import Callable
+from datetime import datetime
+
+from scope_guard.domain.auth.portal import (
+    SESSION_TOKEN,
+    PortalCodeInvalid,
+    PortalSessionExpired,
+    PortalSessionRevoked,
+    PortalUnavailable,
+    digest,
+    local_destination,
+)
+from scope_guard.domain.auth.validation import AuthError
+from scope_guard.services.auth.ports import PortalPort, PortalWork
 
 
 class AuthService:
     def __init__(
         self,
-        work: Callable[[], AuthWork] | None,
-        passwords: PasswordPort,
-        sessions: SessionPort | None,
+        work: Callable[[], PortalWork] | None,
+        portal: PortalPort | None,
+        consumer_id: str,
+        clock: Callable[[], datetime],
     ):
-        self.work, self.passwords, self.sessions = work, passwords, sessions
+        self.work, self.portal, self.consumer_id, self.clock = work, portal, consumer_id, clock
 
-    def configured(self) -> tuple[Callable[[], AuthWork], SessionPort]:
-        if self.work is None or self.sessions is None:
-            raise AuthError("errors.requestFailed", 500)
-        return self.work, self.sessions
+    def configured(self) -> tuple[Callable[[], PortalWork], PortalPort]:
+        if self.work is None or self.portal is None:
+            raise AuthError("errors.requestFailed", 503)
+        return self.work, self.portal
 
-    async def register(self, body: dict) -> tuple[dict[str, str], str]:
-        email, password = credentials(body)
-        factory, sessions = self.configured()
-        async with factory() as work:
-            if await work.users.by_email(email):
-                raise AuthError("errors.duplicateEmail", 409)
-        # Hashing holds no database connection/transaction.
-        hashed = await self.passwords.hash(password)
+    async def start(self, browser_hash: str | None, return_to: object) -> str:
+        """Bind one short-lived attempt to this browser and return the authorize URL."""
+        work, portal = self.configured()
+        if browser_hash is None:
+            raise AuthError("errors.requestFailed", 503)
+        attempt = portal.begin()
+        now = self.clock()
+        async with work() as unit:
+            await unit.sessions.purge(now)
+            await unit.sessions.begin_attempt(
+                browser_hash=browser_hash,
+                state=attempt.state,
+                challenge=attempt.code_challenge,
+                verifier=attempt.code_verifier,
+                return_to=local_destination(return_to),
+                now=now,
+            )
+            await unit.commit()
+        return attempt.authorize_url
+
+    async def callback(
+        self,
+        browser_hash: str | None,
+        code: object,
+        state: object,
+        previous_token: str | None = None,
+    ) -> tuple[dict[str, str], str, datetime, str]:
+        """Redeem one attempt, prove the delegation and open a server session."""
+        work, portal = self.configured()
+        if (
+            browser_hash is None
+            or not isinstance(code, str)
+            or not isinstance(state, str)
+            or not SESSION_TOKEN.fullmatch(code)
+            or not SESSION_TOKEN.fullmatch(state)
+        ):
+            # Only the product's own 43-character state and code can be redeemed.
+            raise AuthError("errors.portalLoginInvalid", 401)
+        now = self.clock()
+        # The attempt is spent before any Portal call: a lost answer never retries.
+        async with work() as unit:
+            attempt = await unit.sessions.consume_attempt(
+                browser_hash=browser_hash, state=state, now=now
+            )
+            await unit.commit()
+        if attempt is None:
+            raise AuthError("errors.portalLoginInvalid", 401)
+        verifier, return_to = attempt
         try:
-            async with factory() as work:
-                record = await work.users.insert(email, hashed)
-                user = record.public()
-                token = sessions.issue({**user, "session_version": record.session_version})
-                await work.commit()
-                return user, token
-        except DuplicateEmail:
-            raise AuthError("errors.duplicateEmail", 409) from None
+            grant = await portal.exchange(code, verifier)
+        except (PortalCodeInvalid, PortalSessionExpired, PortalSessionRevoked):
+            raise AuthError("errors.portalLoginInvalid", 401) from None
+        except PortalUnavailable as error:
+            raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
+        now = self.clock()
+        identity = grant.owner.tenant_id, grant.owner.region, grant.owner.user_id
+        async with work() as unit:
+            current = await unit.sessions.current_attempt(browser_hash, state, now)
+            if not current or grant.owner.valid_until <= self.clock():
+                # Keep verified revisions for existing owners without provisioning a failed login.
+                existing = await unit.owners.find(*identity)
+                if existing is not None:
+                    await unit.sessions.record_policy(
+                        self.consumer_id, existing, grant.owner.consumer_policy_revision, now
+                    )
+                    await unit.commit()
+                raise AuthError("errors.portalLoginInvalid", 401)
+            owner, created = await unit.owners.resolve(*identity)
+            if created:
+                await unit.profiles.create(owner)
+            if not await unit.sessions.record_policy(
+                self.consumer_id, owner, grant.owner.consumer_policy_revision, now
+            ):
+                raise AuthError("errors.portalUnavailable", 503)
+            if grant.owner.valid_until <= self.clock():
+                await unit.commit()
+                raise AuthError("errors.portalLoginInvalid", 401)
+            token = secrets.token_urlsafe(32)
+            if isinstance(previous_token, str) and SESSION_TOKEN.fullmatch(previous_token):
+                # Switching accounts in one browser never leaves the old session usable.
+                await unit.sessions.close_session(digest(previous_token))
+            await unit.sessions.close_browser(browser_hash)
+            await unit.sessions.open_session(
+                browser_hash=browser_hash,
+                session_hash=digest(token),
+                credential=grant.credential,
+                user_id=owner,
+                consumer_id=self.consumer_id,
+                tenant_id=grant.owner.tenant_id,
+                region=grant.owner.region,
+                portal_user_id=grant.owner.user_id,
+                expires_at=grant.owner.valid_until,
+                now=now,
+            )
+            await unit.commit()
+        return {"id": str(owner)}, token, grant.owner.valid_until, return_to
 
-    async def login(self, body: dict) -> tuple[dict[str, str], str]:
-        email, password = credentials(body)
-        factory, sessions = self.configured()
-        async with factory() as work:
-            user = await work.users.by_email(email)
-        if user is None or not await self.passwords.verify(password, user.password_hash):
-            raise AuthError("errors.invalidCredentials", 401)
-        public = user.public()
-        return public, sessions.issue({**public, "session_version": user.session_version})
-
-    async def me(self, token: str | None) -> dict[str, str]:
-        if not token:
+    async def owner(self, token: str | None) -> dict[str, str]:
+        """Introspect the delegation and return the verified owner, or close access."""
+        if not isinstance(token, str) or not SESSION_TOKEN.fullmatch(token):
+            # An absent or foreign cookie is refused before any dependency is consulted.
             raise AuthError("errors.authRequired", 401)
-        factory, sessions = self.configured()
-        claims = sessions.verify(token)
-        if claims is None:
+        work, portal = self.configured()
+        session_hash = digest(token)
+        now = self.clock()
+        async with work() as unit:
+            session = await unit.sessions.find_session(session_hash)
+        if session is None:
+            raise AuthError("errors.authRequired", 401)
+        if session["expires_at"] <= now:
+            await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401)
         try:
-            identifier = UUID(str(claims["id"]))
-        except ValueError:
+            verified = await portal.introspect(session["credential"])
+        except (PortalCodeInvalid, PortalSessionExpired, PortalSessionRevoked):
+            # A confirmed refusal ends the session; only a dependency failure keeps it.
+            await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401) from None
-        async with factory() as work:
-            user = await work.users.by_id(identifier)
-        if user is None or user.session_version != claims.get("session_version", 0):
+        except PortalUnavailable as error:
+            # A recoverable session survives a dependency failure.
+            raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
+        if (
+            verified.tenant_id,
+            verified.region,
+            verified.user_id,
+            session["consumer_id"],
+        ) != (session["tenant_id"], session["region"], session["portal_user_id"], self.consumer_id):
+            await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401)
-        return user.public()
+        async with work() as unit:
+            # The highest verified revision is kept even when the deadline passes.
+            if not await unit.sessions.record_policy(
+                self.consumer_id, session["user_id"], verified.consumer_policy_revision, now
+            ):
+                raise AuthError("errors.portalUnavailable", 503)
+            current = await unit.sessions.find_session(session_hash)
+            await unit.commit()
+        if current is None:
+            raise AuthError("errors.authRequired", 401)
+        if min(current["expires_at"], verified.valid_until) <= self.clock():
+            # The deadline passed while verifying; the revision floor is already stored.
+            await self._close(work, session_hash)
+            raise AuthError("errors.authRequired", 401)
+        return {"id": str(current["user_id"])}
+
+    async def logout(self, token: str | None, browser_hash: str | None) -> None:
+        """End the server session and this browser's attempt without calling the Portal."""
+        if self.work is None:
+            return
+        async with self.work() as unit:
+            if browser_hash:
+                await unit.sessions.cancel_attempts(browser_hash, self.clock())
+                await unit.sessions.close_browser(browser_hash)
+            if isinstance(token, str) and SESSION_TOKEN.fullmatch(token):
+                await unit.sessions.close_session(digest(token))
+            await unit.commit()
+
+    async def _close(self, work: Callable[[], PortalWork], session_hash: str) -> None:
+        async with work() as unit:
+            await unit.sessions.close_session(session_hash)
+            await unit.commit()

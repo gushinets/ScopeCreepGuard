@@ -49,10 +49,10 @@ async def main():
     database = create_database(settings)
     if database is None:
         raise RuntimeError("Worker requires database configuration")
-    from scope_guard.database.schema_verification import verify_nonblocking_schema
+    from scope_guard.database.schema_verification import verify_portal_sessions_schema
 
     async with database.engine.begin() as connection:
-        await connection.run_sync(verify_nonblocking_schema)
+        await connection.run_sync(verify_portal_sessions_schema)
     if settings.worker_role == "llm":
         from scope_guard.database.repositories.llm import LlmSQLStore
         from scope_guard.integrations.llm.gateway import ProviderGateway

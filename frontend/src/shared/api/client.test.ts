@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiFetch, apiJson, ApiClientError } from '@/shared/api/client'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -36,6 +37,21 @@ it('preserves successful JSON and export headers/body', async () => {
 it.each(['<html>gateway error</html>', JSON.stringify({ error: 'private detail' })])('maps malformed/unknown failures safely: %s', async (body) => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status: 502 })))
   await expect(apiJson('/api/projects')).rejects.toMatchObject({ code: 'errors.requestFailed', status: 502 })
+})
+
+it('cancels a protected download even after headers arrive when the owner changes', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('file'))
+  vi.stubGlobal('fetch', fetcher)
+  const controller = new AbortController()
+  try {
+    sessionEpoch.advance('a')
+    await apiFetch('/api/v2/exports/1/download', { signal: controller.signal })
+    const signal = fetcher.mock.calls[0][1].signal
+    expect(signal.aborted).toBe(false)
+    sessionEpoch.advance('b')
+    expect(signal.aborted).toBe(true)
+    expect(controller.signal.aborted).toBe(false)
+  } finally { sessionEpoch.advance() }
 })
 
 it('propagates cancellation instead of retrying and rejects off-origin paths', async () => {

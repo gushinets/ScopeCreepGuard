@@ -20,9 +20,13 @@ class PublicBody(WireModel):
     model_config = PUBLIC_CONFIG
 
 
-class CredentialsBody(PublicBody):
-    email: StrictStr
-    password: StrictStr
+class AuthStartBody(PublicBody):
+    return_to: StrictStr | None = None
+
+
+class AuthCallbackBody(PublicBody):
+    code: StrictStr
+    state: StrictStr
 
 
 class ProjectBody(CreateProjectRequest):
@@ -106,8 +110,8 @@ class LocaleBody(PublicBody):
 
 
 REQUEST_MODELS = {
-    "POST /api/auth/register": CredentialsBody,
-    "POST /api/auth/login": CredentialsBody,
+    "POST /api/auth/start": AuthStartBody,
+    "POST /api/auth/callback": AuthCallbackBody,
     "POST /api/projects": ProjectBody,
     "PATCH /api/projects/{id}": ProjectUpdateBody,
     "POST /api/projects/{id}/history": HistoryBody,

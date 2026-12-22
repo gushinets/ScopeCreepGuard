@@ -1,4 +1,4 @@
-"""Production four-route gateway and Python draft persistence acceptance."""
+"""Production gateway: the retired generation surface stays closed without provider calls."""
 
 from verify_any640_auth_gateway import main
 

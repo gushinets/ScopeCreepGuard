@@ -11,11 +11,6 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
 class ErrorCode(StrEnum):
-    password_recovery_invalid = "errors.passwordRecoveryInvalid"
-    password_recovery_limited = "errors.passwordRecoveryLimited"
-    email_verification_required = "errors.emailVerificationRequired"
-    email_confirmation_invalid = "errors.emailConfirmationInvalid"
-    email_resend_limited = "errors.emailResendLimited"
     provider_budget_unavailable = "errors.providerBudgetUnavailable"
     operation_budget_exceeded = "errors.operationBudgetExceeded"
     operation_deadline_exceeded = "errors.operationDeadlineExceeded"
@@ -31,12 +26,8 @@ class ErrorCode(StrEnum):
     request_body_invalid = "errors.requestBodyInvalid"
     request_failed = "errors.requestFailed"
     auth_required = "errors.authRequired"
-    email_required = "errors.emailRequired"
-    password_required = "errors.passwordRequired"
-    invalid_email = "errors.invalidEmail"
-    password_too_short = "errors.passwordTooShort"
-    duplicate_email = "errors.duplicateEmail"
-    invalid_credentials = "errors.invalidCredentials"
+    portal_login_invalid = "errors.portalLoginInvalid"
+    portal_unavailable = "errors.portalUnavailable"
     project_not_found = "errors.projectNotFound"
     project_name_required = "errors.projectNameRequired"
     scope_required = "errors.scopeRequired"

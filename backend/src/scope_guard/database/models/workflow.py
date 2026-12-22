@@ -1,4 +1,4 @@
-"""Supported Core column mappings for the exact 0009 catalog; never runtime DDL.
+"""Supported Core column mappings for the exact 0012 catalog; never runtime DDL.
 
 The frozen, migration-tested catalog is the column source of truth. Database
 constraints/triggers remain Alembic-owned and verified independently at startup.
@@ -53,13 +53,16 @@ def sql_type(name):
 _manifest = json.loads(
     Path(__file__)
     .parents[1]
-    .joinpath("0011_password_recovery_schema.json")
+    .joinpath("0012_portal_sessions_schema.json")
     .read_text(encoding="utf-8")
 )
+PRIMARY_KEYS = {
+    "profile_preferences": ("profile_id",),
+    "marketing_metrics": ("report_date",),
+    "portal_policy_revisions": ("consumer_id", "user_id"),
+}
 for _name, _table in _manifest["tables"].items():
-    _primary_key = {"profile_preferences": "profile_id", "marketing_metrics": "report_date"}.get(
-        _name, "id"
-    )
+    _primary_key = PRIMARY_KEYS.get(_name, ("id",))
     Table(
         _name,
         WORKFLOW_METADATA,
@@ -68,7 +71,7 @@ for _name, _table in _manifest["tables"].items():
                 c["name"],
                 sql_type(c["type"]),
                 nullable=not c["not_null"],
-                primary_key=c["name"] == _primary_key,
+                primary_key=c["name"] in _primary_key,
                 server_default=text(c["default"]) if c["default"] is not None else None,
             )
             for c in _table["columns"]

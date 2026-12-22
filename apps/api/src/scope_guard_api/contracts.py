@@ -24,18 +24,17 @@ class OkResponse(WireModel):
     ok: Literal[True]
 
 
-class EmailConfirmationState(WireModel):
-    status: Literal["accepted", "failed", "unknown", "not_attempted"]
-    retry_after: int
+class AuthStartResponse(WireModel):
+    authorize_url: StrictStr
 
 
-class EmailConfirmationResponse(WireModel):
-    email_confirmation: EmailConfirmationState
+class AuthCallbackResponse(WireModel):
+    user: UserResponse
+    return_to: StrictStr
 
 
 class AuthResponse(WireModel):
     user: UserResponse
-    email_confirmation: EmailConfirmationState | None = None
 
 
 class ProjectEnvelope(WireModel):
@@ -99,8 +98,8 @@ class EvaluationEnvelope(WireModel):
 
 # Export is a sequence of records, not a JSON envelope; registered for coverage.
 RESPONSE_MODELS = {
-    "POST /api/auth/register": AuthResponse,
-    "POST /api/auth/login": AuthResponse,
+    "POST /api/auth/start": AuthStartResponse,
+    "POST /api/auth/callback": AuthCallbackResponse,
     "GET /api/auth/me": AuthResponse,
     "POST /api/auth/logout": OkResponse,
     "GET /api/projects": ProjectsResponse,

@@ -12,7 +12,7 @@ from sqlalchemy import text
 from scope_guard.core.config import Settings
 from scope_guard.domain.analysis.normalization import parse_analysis, parse_materials
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("historical_auth")]
+pytestmark = pytest.mark.integration
 FIXTURE = json.loads(
     (Path(__file__).parents[3] / "contracts/compatibility/any-640/generation.json").read_text(
         encoding="utf-8"
@@ -29,7 +29,9 @@ CARD = {
 }
 
 
-def test_retired_generation_never_calls_provider_or_mutates_legacy_data(disposable_url):
+def test_retired_generation_never_calls_provider_or_mutates_legacy_data(
+    disposable_url, historical_auth
+):
     prepare_alembic(disposable_url)
 
     async def run():
@@ -84,12 +86,11 @@ def test_retired_generation_never_calls_provider_or_mutates_legacy_data(disposab
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
         ):
+            historical_auth.install(app)
             owners = []
             for email in ("owner@example.test", "other@example.test"):
-                response = await client.post(
-                    "/api/auth/register", json={"email": email, "password": "12345678"}
-                )
-                owners.append(response.headers["set-cookie"].split(";")[0] + "; locale=en")
+                seeded = await historical_auth.seed(app.state.database, email)
+                owners.append(historical_auth.cookie(seeded) + "; locale=en")
 
             async def call(path, body, cookie=owners[0]):
                 return await client.post(path, json=body, headers={"cookie": cookie})

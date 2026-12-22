@@ -43,20 +43,20 @@ application database or volume for verification. For checks without Docker,
 select tests/unit, tests/api and tests/architecture. Preserve packaged fonts,
 process limits, localized output, idempotency and historical snapshot semantics.
 
-Password recovery uses `python -m scope_guard.email_worker` as an email-only
-process sharing the API image. It requires AUTH_SECRET, PUBLIC_APP_URL, SMTP and
-the same PostgreSQL settings as the API. Startup checks revision
-`0011_password_recovery` and its complete catalog; run the existing migration gate
-before starting it. Confirmation delivery stays unchanged.
+Registration and sign-in are delegated to the AnyToolAI Payment Portal. The
+server-side client lives in `scope_guard.integrations.anytoolai`; the domain
+module `scope_guard.domain.auth.portal` stays free of transport and persistence
+types. `AuthService` binds one short-lived attempt to a browser, redeems it once
+and introspects the delegation on every protected request. Startup requires
+revision `0012_portal_sessions` and its complete catalog; run the existing
+migration gate before starting the API.
 
-`RecoveryQueue` owns admission, claims, leases, completion and bounded cleanup.
-`RecoveryWorker` resolves accounts and prepares hashed tokens in short UoWs,
-then contacts SMTP outside a transaction. All account/token writers lock the user
-first; preparation subsequently locks the leased job. `AuthTokenService` owns the
-sole reset commit, including the password-change notification through its token
-repository on the same session. Do not replace that with an after-commit enqueue.
+There is no email process, SMTP adapter or local credential store. Historical
+`users` rows without a Portal identity stay unreachable for sign-in; no backfill
+by email or UUID is performed. `AUTH_SECRET` remains required for browser and
+draft-proof signatures.
 
-Recovery integration tests use owned disposable PostgreSQL. `scripts/verify_password_recovery.py`
-and `scripts/benchmark_password_recovery.py` run the documented component contour
-with synthetic settings; see root README for limits, retries, retention,
-operational failure behavior and evidence expectations.
+Portal integration tests use owned disposable PostgreSQL plus the controlled
+double in `tests/portal_double.py`; `tests/portal_stand_server.py` serves the
+same contract over HTTP for container checks. See the root README for settings,
+errors, session termination and the update order.

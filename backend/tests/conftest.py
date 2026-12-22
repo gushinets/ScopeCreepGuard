@@ -37,9 +37,8 @@ def disposable_url(postgres_server):
 
 
 @pytest.fixture
-def historical_auth(monkeypatch):
-    """Opt-in only: keep pre-0009 workflows on their historical auth repository."""
-    from integration.historical_auth import HistoricalAuthUnitOfWork
-    from scope_guard_api import bootstrap
+def historical_auth():
+    """Opt-in only: keep pre-0012 workflows on their own test-only owner sessions."""
+    from integration.historical_auth import HistoricalOwners
 
-    monkeypatch.setattr(bootstrap, "AuthUnitOfWork", HistoricalAuthUnitOfWork)
+    return HistoricalOwners()

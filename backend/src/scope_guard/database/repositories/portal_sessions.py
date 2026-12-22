@@ -1,0 +1,291 @@
+"""Server-side Portal login attempts, delegated owners, sessions and policy floors."""
+
+from datetime import datetime, timedelta
+from typing import Any, Self
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from scope_guard.database.repositories.profiles import Profiles
+from scope_guard.database.unit_of_work import SqlAlchemyUnitOfWork
+from scope_guard.domain.auth.portal import PortalCredential
+from scope_guard.domain.auth.portal import digest as digest
+
+ATTEMPT_TTL = timedelta(minutes=10)
+ATTEMPT_RETENTION = timedelta(hours=1)
+SESSION_RETENTION = timedelta(days=7)
+PURGE_BATCH = 500
+
+
+class PortalOwnerMissing(Exception):
+    """The verified triple has no owner row and none could be created."""
+
+
+class PortalOwners:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def resolve(self, tenant_id: str, region: str, portal_user_id: UUID) -> tuple[UUID, bool]:
+        """Return the internal owner for a verified triple and whether it was created."""
+        parameters = {"tenant": tenant_id, "region": region, "portal_user": portal_user_id}
+        created = await self.session.scalar(
+            text(
+                "INSERT INTO users(portal_tenant_id,portal_region,portal_user_id) "
+                "VALUES(:tenant,:region,:portal_user) "
+                "ON CONFLICT (portal_tenant_id,portal_region,portal_user_id) DO NOTHING "
+                "RETURNING id"
+            ),
+            parameters,
+        )
+        if created is not None:
+            return created, True
+        existing = await self.find(tenant_id, region, portal_user_id)
+        if existing is None:
+            raise PortalOwnerMissing()
+        return existing, False
+
+    async def find(self, tenant_id: str, region: str, portal_user_id: UUID) -> UUID | None:
+        return await self.session.scalar(
+            text(
+                "SELECT id FROM users WHERE portal_tenant_id=:tenant AND portal_region=:region "
+                "AND portal_user_id=:portal_user"
+            ),
+            {"tenant": tenant_id, "region": region, "portal_user": portal_user_id},
+        )
+
+
+class PortalSessions:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def begin_attempt(
+        self,
+        *,
+        browser_hash: str,
+        state: str,
+        challenge: str,
+        verifier: str,
+        return_to: str,
+        now: datetime,
+    ) -> None:
+        """Replace this browser's pending attempt; the state itself is never stored."""
+        await self.cancel_attempts(browser_hash, now)
+        await self.session.execute(
+            text(
+                "INSERT INTO portal_login_attempts(browser_key_hash,state_hash,code_challenge,"
+                "code_verifier,return_to,created_at,expires_at) "
+                "VALUES(:browser,:state,:challenge,:verifier,:return_to,:now,:expires)"
+            ),
+            {
+                "browser": browser_hash,
+                "state": digest(state),
+                "challenge": challenge,
+                "verifier": verifier,
+                "return_to": return_to,
+                "now": now,
+                "expires": now + ATTEMPT_TTL,
+            },
+        )
+
+    async def _lock_browser(self, browser_hash: str) -> None:
+        # Serialize starts even when there is no previous attempt to lock.
+        await self.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:browser, 0))"),
+            {"browser": browser_hash},
+        )
+
+    async def consume_attempt(
+        self, *, browser_hash: str, state: str, now: datetime
+    ) -> tuple[str, str] | None:
+        """Redeem one attempt atomically for this browser only."""
+        await self._lock_browser(browser_hash)
+        row = (
+            (
+                await self.session.execute(
+                    text(
+                        "UPDATE portal_login_attempts SET consumed_at=:now "
+                        "WHERE state_hash=:state AND browser_key_hash=:browser "
+                        "AND consumed_at IS NULL AND cancelled_at IS NULL AND expires_at>:now "
+                        "RETURNING code_verifier,return_to"
+                    ),
+                    {"now": now, "state": digest(state), "browser": browser_hash},
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return (row["code_verifier"], row["return_to"]) if row else None
+
+    async def cancel_attempts(self, browser_hash: str, now: datetime) -> None:
+        await self._lock_browser(browser_hash)
+        await self.session.execute(
+            text(
+                "DELETE FROM portal_login_attempts WHERE browser_key_hash=:browser "
+                "AND consumed_at IS NOT NULL"
+            ),
+            {"browser": browser_hash},
+        )
+        await self.session.execute(
+            text(
+                "UPDATE portal_login_attempts SET cancelled_at=:now "
+                "WHERE browser_key_hash=:browser AND consumed_at IS NULL AND cancelled_at IS NULL"
+            ),
+            {"now": now, "browser": browser_hash},
+        )
+
+    async def current_attempt(self, browser_hash: str, state: str, now: datetime) -> bool:
+        # Logout or a newer start removes spent attempts, including in-flight exchanges.
+        return (
+            await self.session.scalar(
+                text(
+                    "SELECT true FROM portal_login_attempts WHERE browser_key_hash=:browser "
+                    "AND state_hash=:state AND consumed_at IS NOT NULL AND expires_at>:now "
+                    "FOR UPDATE"
+                ),
+                {"browser": browser_hash, "state": digest(state), "now": now},
+            )
+            is True
+        )
+
+    async def close_browser(self, browser_hash: str) -> None:
+        await self.session.execute(
+            text("DELETE FROM portal_sessions WHERE browser_key_hash=:browser"),
+            {"browser": browser_hash},
+        )
+
+    async def open_session(
+        self,
+        *,
+        session_hash: str,
+        browser_hash: str,
+        credential: PortalCredential,
+        user_id: UUID,
+        consumer_id: str,
+        tenant_id: str,
+        region: str,
+        portal_user_id: UUID,
+        expires_at: datetime,
+        now: datetime,
+    ) -> None:
+        await self.session.execute(
+            text(
+                "INSERT INTO portal_sessions(browser_key_hash,session_hash,portal_token,user_id,"
+                "consumer_id,tenant_id,region,portal_user_id,created_at,expires_at) "
+                "VALUES(:browser,:hash,:token,:owner,:consumer,:tenant,:region,:portal_user,:now,:expires)"
+            ),
+            {
+                "browser": browser_hash,
+                "hash": session_hash,
+                "token": credential.value,
+                "owner": user_id,
+                "consumer": consumer_id,
+                "tenant": tenant_id,
+                "region": region,
+                "portal_user": portal_user_id,
+                "now": now,
+                "expires": expires_at,
+            },
+        )
+
+    async def find_session(self, session_hash: str) -> dict[str, Any] | None:
+        row = (
+            (
+                await self.session.execute(
+                    text(
+                        "SELECT user_id,consumer_id,tenant_id,region,portal_user_id,portal_token,"
+                        "created_at,expires_at FROM portal_sessions WHERE session_hash=:hash"
+                    ),
+                    {"hash": session_hash},
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        session = dict(row)
+        session["credential"] = PortalCredential(session.pop("portal_token"))
+        return session
+
+    async def close_session(self, session_hash: str) -> None:
+        await self.session.execute(
+            text("DELETE FROM portal_sessions WHERE session_hash=:hash"), {"hash": session_hash}
+        )
+
+    async def record_policy(
+        self, consumer_id: str, user_id: UUID, revision: int, now: datetime
+    ) -> bool:
+        """Keep the highest verified revision; refuse a rollback without writing."""
+        parameters = {
+            "consumer": consumer_id,
+            "owner": user_id,
+            "revision": revision,
+            "now": now,
+        }
+        select = text(
+            "SELECT max_revision FROM portal_policy_revisions "
+            "WHERE consumer_id=:consumer AND user_id=:owner FOR UPDATE"
+        )
+        current = (await self.session.execute(select, parameters)).scalar()
+        if current is None:
+            await self.session.execute(
+                text(
+                    "INSERT INTO portal_policy_revisions(consumer_id,user_id,max_revision,"
+                    "updated_at) VALUES(:consumer,:owner,:revision,:now) "
+                    "ON CONFLICT (consumer_id,user_id) DO NOTHING"
+                ),
+                parameters,
+            )
+            current = (await self.session.execute(select, parameters)).scalar()
+        if current is None:
+            raise RuntimeError("portal_policy_revision_missing")
+        if current > revision:
+            return False
+        if current < revision:
+            await self.session.execute(
+                text(
+                    "UPDATE portal_policy_revisions SET max_revision=:revision,updated_at=:now "
+                    "WHERE consumer_id=:consumer AND user_id=:owner"
+                ),
+                parameters,
+            )
+        return True
+
+    async def purge(self, now: datetime) -> None:
+        """Delete records past their retention in bounded batches."""
+        await self.session.execute(
+            text(
+                "DELETE FROM portal_login_attempts WHERE id IN (SELECT id FROM "
+                "portal_login_attempts WHERE expires_at<:before ORDER BY expires_at LIMIT :batch)"
+            ),
+            {"before": now - ATTEMPT_RETENTION, "batch": PURGE_BATCH},
+        )
+        await self.session.execute(
+            text(
+                "DELETE FROM portal_sessions WHERE id IN (SELECT id FROM portal_sessions "
+                "WHERE expires_at<:before ORDER BY expires_at LIMIT :batch)"
+            ),
+            {"before": now - SESSION_RETENTION, "batch": PURGE_BATCH},
+        )
+
+
+class PortalUnitOfWork:
+    def __init__(self, work: SqlAlchemyUnitOfWork):
+        self.work = work
+        self.owners: PortalOwners
+        self.profiles: Profiles
+        self.sessions: PortalSessions
+
+    async def __aenter__(self) -> Self:
+        await self.work.__aenter__()
+        self.owners = PortalOwners(self.work.session)
+        self.profiles = Profiles(self.work.session)
+        self.sessions = PortalSessions(self.work.session)
+        return self
+
+    async def commit(self) -> None:
+        await self.work.commit()
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        await self.work.__aexit__(exc_type, exc, traceback)

@@ -14,7 +14,8 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 const wrapper = ({ children }: { children: ReactNode }) => <IntlProvider locale="en" messages={en}><PersistentStoreProvider>{children}</PersistentStoreProvider></IntlProvider>
 const input = { name: 'Renamed website', clientName: 'Acme', industry: 'Design' as const, scope: 'Five pages', startDate: '2026-10-01', pricingModel: 'hourly' as const, currency: 'EUR' as const, hourlyRate: '120', fixedPrice: '' }
 async function setup() {
-  const hook = renderHook(useStore, { wrapper })
+  // Flush the initial router transition to the active draft before the first command.
+  const hook = await act(async () => renderHook(useStore, { wrapper }))
   await waitFor(() => expect(hook.result.current?.isLoadingProjects).toBe(false))
   return hook
 }

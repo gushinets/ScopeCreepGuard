@@ -86,9 +86,9 @@ Scope Creep Guard помогает фрилансерам и небольшим 
 
 ## Возможности
 
-- **Личные аккаунты и проекты.** Вход по электронной почте и паролю, подписанные
-  сеансовые cookie с флагом HttpOnly, доступ только к своим проектам, черновикам
-  и истории.
+- **Личные аккаунты и проекты.** Вход и регистрация через AnyToolAI Payment Portal,
+  серверные сеансы с непрозрачным идентификатором в cookie с флагом HttpOnly,
+  доступ только к своим проектам, черновикам и истории.
 - **Продолжение работы.** Автосохранение запросов и правок документа, история
   версий, обработка конфликтов и сообщения о восстановлении.
 - **Раздельные языки.** Интерфейс на русском или английском. Язык ответов
@@ -195,6 +195,7 @@ Compose (не Swarm). Файл `deploy/compose.yaml` собирает единс
 | `SCOPE_GUARD_EXPORT_ENDPOINT`, `SCOPE_GUARD_EXPORT_REGION` | Адрес совместимого сервиса и регион |
 | `SCOPE_GUARD_EXPORT_ACCESS_KEY`, `SCOPE_GUARD_EXPORT_SECRET_KEY` | Доступ к бакету либо стандартная identity среды |
 | `SCOPE_GUARD_ALLOWED_ORIGINS` | JSON-массив разрешённых адресов; измените при смене порта интерфейса |
+| `SCOPE_GUARD_PORTAL_*` (семь настроек) | Обязательны для `backend`; передаются через окружение подстановки Compose, а не через общий `.env` — см. раздел «Настройки AnyToolAI Payment Portal» |
 
 Локальные PostgreSQL-реквизиты по умолчанию сохранены: `scopeguard`,
 `scopeguard_dev_password`, база `scope_creep_guard`. При их изменении настройте
@@ -243,7 +244,7 @@ docker compose up -d --build
 ```
 
 Откройте [интерфейс](http://localhost:3000). API доступен на порту 8000.
-Полный стек включает PostgreSQL, мигратор, API, интерфейс, оба обработчика и Mailpit.
+Полный стек включает PostgreSQL, мигратор, API, интерфейс и оба обработчика.
 Объектное хранилище предоставляется отдельно. Запуск сам по себе не отправляет
 платные задачи ИИ.
 
@@ -270,7 +271,7 @@ API требует полный набор настроек. Обработчи�
 
 ```sh
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml ps --all
-docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml logs --follow migrate backend app llm-worker export-worker email-worker
+docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml logs --follow migrate backend app llm-worker export-worker
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml down
 ```
 
@@ -280,7 +281,7 @@ docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml down
 `logs back`, `status`, `down` и `update`; параметр `-Project` задаёт прежнее имя.
 Эта удобная оболочка требует Python 3 и не нужна для прямых команд Compose.
 
-### Mailpit и единая точка запуска (ANY-778)
+### Единая точка запуска и настройки Portal (DEV-1057)
 
 Из корня репозитория — `.env` загружается автоматически:
 
@@ -320,51 +321,64 @@ docker compose --env-file ../.env up -d --build
 из окружения / явного env-файла. Для существующей установки всегда сохраняйте
 её фактическое имя и проверяйте mount PostgreSQL перед запуском. Перемещение
 файлов не переносит данные. Для тестов используйте `-p scg-test-UNIQUE`,
-синтетический env-файл, отдельные образы и порты `0`, включая `MAILPIT_UI_PORT=0`.
+синтетический env-файл, отдельные образы и порты `0`.
 Не удаляйте существующие тома.
 
-Только Mailpit, без настроек приложения:
-
-```powershell
-docker compose -f deploy/compose.mailpit.yaml up -d
-```
-
 Компоненты `deploy/compose.{postgres,backend,frontend,llm-worker,export-worker}.yaml`
-сохраняют ограниченный состав служб. `deploy/compose.mailpit.yaml` запускает
-только Mailpit. `deploy/compose.services.yaml` и `deploy/docker-compose.yml` —
-совместимые ссылки на полный стек; канонический файл — `deploy/compose.yaml`.
-Определения служб находятся в `deploy/compose/`, а существующие `deploy/proxy/`
-и `deploy/silo/` сохранены. Оболочки `scripts/stack.py` / `scripts/dev.ps1`
-используют эти файлы и корневой `.env` по умолчанию; доступен компонент `mailpit`.
+сохраняют ограниченный состав служб. `deploy/compose.services.yaml` и
+`deploy/docker-compose.yml` — совместимые ссылки на полный стек; канонический
+файл — `deploy/compose.yaml`. Определения служб находятся в `deploy/compose/`,
+а существующие `deploy/proxy/` и `deploy/silo/` сохранены. Оболочки
+`scripts/stack.py` / `scripts/dev.ps1` используют эти файлы и корневой `.env`
+по умолчанию. Локальный Mailpit, почтовый обработчик и SMTP удалены: почта
+больше не входит в стек.
 
-Mailpit закреплён на официальном `axllent/mailpit:v1.33.0` с проверенным
-index digest `sha256:9b3a463be15354c0f0eba91697d80e3e0d8a5623ef0e627cacc836bc17fd5231`.
-Локальный UI: http://localhost:8025; `MAILPIT_UI_PORT` меняет только порт на
-`127.0.0.1`. SMTP доступен контейнерам в общей сети как `mailpit:1025`, без
-аутентификации и TLS; SMTP не опубликован на хост. API не зависит от готовности
-Mailpit. Именованный том `<project>_scope_creep_guard_mailpit` хранит SQLite
-`/data/mailpit.db`; лимит — 500 писем и 7 дней. Проверка готовности — `/mailpit readyz`.
-SMTP relay / forwarding не настроены. Не публикуйте UI через внешний прокси.
-Production-файл Dokploy намеренно не включает локальный Mailpit.
+#### Настройки AnyToolAI Payment Portal
 
-`no-reply-scopecreepguard@mail.com` — только отправитель технической локальной
-проверки. Mailpit перехватывает письма, не доставляет их во внешние ящики.
-Отправка писем приложением, подтверждение адреса и восстановление пароля сюда
-не входят. Проверка инфраструктуры: `python scripts/verify_mailpit.py` (нужен Docker;
-отдельный env-файл для Mailpit-only проверки не требуется).
-Результаты сканирования, диагностика и устранение повреждения локального образа
-Mailpit, а также успешные проверки SMTP и полного стека записаны в [отчёте ANY-778](docs/architecture/2026-10-29-any-778-deployment-verification.md).
+Регистрацию и вход выполняет Portal. При развёртывании оператор добавляет
+потребителя в `BACKEND_CONSUMERS` с разрешениями `backend-session:exchange`
+и `backend-session:introspect` и положительной `consumer_policy_revision`.
+В `BACKEND_CALLBACKS` должна быть та же пара `consumer_id` и `callback_url`.
+Сохраните действующие регистрации при замене конфигурации по умолчанию.
+Проверьте `PAID_ACCESS_CLOCK_SKEW_SECONDS` на стороне Portal. Для входа
+допускается пустой `allowed_products`.
+
+| Настройка | Назначение |
+| --- | --- |
+| `SCOPE_GUARD_PORTAL_API_URL` | Origin API Portal для серверного обмена и интроспекции |
+| `SCOPE_GUARD_PORTAL_AUTHORIZE_URL` | Локализованная страница авторизации; путь заканчивается на `/backend/authorize` |
+| `SCOPE_GUARD_PORTAL_CALLBACK_URL` | Фиксированный callback `<разрешённый origin>/portal-session/callback` |
+| `SCOPE_GUARD_PORTAL_CONSUMER_ID` | Идентификатор потребителя, зарегистрированный на Portal |
+| `SCOPE_GUARD_PORTAL_TENANT_ID`, `SCOPE_GUARD_PORTAL_REGION` | Контур подтверждённой тройки личности |
+| `SCOPE_GUARD_PORTAL_SERVICE_KEY` | Секрет сервисного доступа; только для сервиса `backend` |
+
+Таймауты запросов к Portal в секундах задают
+`SCOPE_GUARD_PORTAL_EXCHANGE_TIMEOUT` (по умолчанию 5) и
+`SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT` (по умолчанию 2).
+Допустимы значения больше 0 и до 30 включительно.
+
+Все семь настроек таблицы обязательны для `backend`: неполная конфигурация отклоняется
+при старте. Передавайте их через окружение подстановки Compose (экспорт в
+оболочке или явный `--env-file`), а не через общий `.env`: оба обработчика
+читают его через `env_file`, и частичная конфигурация Portal остановит их, а
+полная передала бы сервисный ключ процессам, которые не должны его получать.
+Вне локального стенда используйте HTTPS; обычный HTTP допускается только для
+loopback-адреса. Проверка конфигурации:
+
+```sh
+uv run --no-sync python backend/scripts/verify_docker_startup.py --config-only
+```
 
 ### Миграции и диагностика
 
 ```text
-PostgreSQL healthy → migrate successful → backend / llm-worker / export-worker / email-worker
+PostgreSQL healthy → migrate successful → backend / llm-worker / export-worker
 backend healthy → app
 ```
 
 Одноразовый `migrate` запускает существующий защищённый Alembic-инструментарий
 из образа API. Цель — единственная head-ревизия миграций в образе выпуска;
-сейчас это `0011_password_recovery`. API и обработчики проверяют совместимость,
+сейчас это `0012_portal_sessions`. API и обработчики проверяют совместимость,
 но не меняют схему. Обработчикам не нужен работающий API.
 
 Транзакционная advisory-блокировка PostgreSQL удерживается тем же соединением
@@ -417,6 +431,12 @@ Compose 2.24 не поддерживает все варианты такого 
 
 Обновление требует окна обслуживания. `depends_on` не останавливает старые
 работающие контейнеры; обычного `up -d` для обновления недостаточно.
+При переходе с версии с локальной почтой до замены исходников остановите
+`email-worker` и, если он установлен, `mailpit` через **прежнюю** конфигурацию
+того же проекта. Проверьте остановку через `docker compose ps` со старыми
+параметрами. Это требуется и перед первым `stack.py update`. Новый Compose
+уже не управляет этими контейнерами, а миграция 0012 удаляет почтовую очередь.
+Сохраните прежние тома и образы для восстановления из резервной копии.
 Подготовьте исходники выбранного выпуска и задайте `SOURCE_REVISION` равным
 `git rev-parse HEAD` (в PowerShell: `$env:SOURCE_REVISION = git rev-parse HEAD`).
 Зафиксируйте также локальные изменения и ID образов. Затем:
@@ -424,11 +444,11 @@ Compose 2.24 не поддерживает все варианты такого 
 ```sh
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml config --quiet
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml build
-docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml stop app backend llm-worker export-worker email-worker
+docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml stop app backend llm-worker export-worker
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml up -d --no-build --wait postgres
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml up --no-deps --no-build --force-recreate --abort-on-container-exit --exit-code-from migrate migrate
 # Выполняйте следующие команды ТОЛЬКО если миграция завершилась с кодом 0:
-docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml up -d --no-deps --no-build --force-recreate --wait backend llm-worker export-worker email-worker
+docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml up -d --no-deps --no-build --force-recreate --wait backend llm-worker export-worker
 docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml up -d --no-deps --no-build --force-recreate --wait app
 ```
 
@@ -437,7 +457,7 @@ docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml up -d -
 все приложения перед исправлением и повтором:
 
 ```sh
-docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml stop app backend llm-worker export-worker email-worker
+docker compose --env-file .env -p scopecreepguard -f deploy/compose.yaml stop app backend llm-worker export-worker
 ```
 
 `up --wait` работает в detached-режиме: ошибка готовности одной службы сама по себе
@@ -467,7 +487,8 @@ PostgreSQL и данные сохраняются. Ошибка подготов
 `deploy/docker-compose.dokploy.yml` и сохраните прежнее имя проекта. Используйте этот файл в режиме Docker Compose с Git-источником,
 сохраняющим файлы общего каталога. Укажите в Dokploy `POSTGRES_DB`, `POSTGRES_USER`,
 `POSTGRES_PASSWORD`, соответствующий `DATABASE_URL`, `AUTH_SECRET`, ключ/модель/
-ценовые границы, закрытый бакет и JSON `SCOPE_GUARD_ALLOWED_ORIGINS` с HTTPS-адресом.
+ценовые границы, закрытый бакет, JSON `SCOPE_GUARD_ALLOWED_ORIGINS` с HTTPS-адресом и семь
+настроек `SCOPE_GUARD_PORTAL_*`; сервисный ключ передаётся только сервису `backend`.
 Настройте домен на службу `app`, порт 3000. Локальные порты не публикуются,
 локальные env-файлы контейнеров исключены, production принудительно включён.
 Служба `app` объявлена прямо в файле запуска: Dokploy проверяет домены до
@@ -491,8 +512,8 @@ API и обработчик экспорта ждут успешного зав�
 
 Для согласованной чистой установки вместо обновления задайте новое уникальное
 `SCOPE_GUARD_POSTGRES_VOLUME` и `SCOPE_GUARD_POSTGRES_VOLUME_EXTERNAL=false`.
-Это создаёт пустую базу, не копируя и не удаляя старый том; пользователи
-регистрируются заново. Платный фоновый LLM-аудит отключён, локальная диагностика
+Это создаёт пустую базу, не копируя и не удаляя старый том; локальные владельцы
+и их данные создаются заново при входе через Portal.
 по-прежнему выполняется после публикации результата.
 
 Перед эксплуатацией оператор проверяет `docker compose version` на хосте
@@ -512,7 +533,8 @@ Git-источники, переменные среды и пользовате�
 0.11.19. PostgreSQL можно запустить компонентной командой выше. Для подключения
 с хоста замените `postgres` на `127.0.0.1` и опубликованный порт. Для native API
 и обработчиков задайте `SCOPE_GUARD_WORKFLOW_V2=true` и
-`SCOPE_GUARD_LLM_WORKFLOW=true` вместе с серверными настройками из таблицы выше. Перед запуском
+`SCOPE_GUARD_LLM_WORKFLOW=true`. Настройки Portal передавайте только процессу API.
+Перед запуском
 API/обработчиков выполните явный миграционный этап; они не мигрируют сами:
 
 ```sh
@@ -572,159 +594,56 @@ CI использует синтетический ключ без отправ�
 В описаниях продукта и интерфейса есть исторические предложения. Текущее поведение
 определяется исходным кодом приложения и результатами проверок соответствующих версий.
 
-## Backend email (ANY-779)
+## Вход через AnyToolAI Payment Portal (DEV-1057)
 
-`EmailService` prepares confirmation and password recovery messages in Russian or
-English, with text/HTML alternatives and a 24-hour validity statement. Callers
-supply the recipient, action URL and explicit `ru` or `en` locale. Unsupported
-locales fail. The service neither creates tokens nor changes accounts.
+Граница интеграции: `scope_guard.integrations.anytoolai` — единственный владелец
+сервисного ключа и протокола V2; `scope_guard.domain.auth.portal` содержит только
+типы и отказы без транспорта и хранения. Продукт получает проверенного владельца
+или типизированный отказ. Сырые ответы Portal и делегированный токен не выходят
+в продуктовый код.
 
-Future auth services can obtain `email_service(request)` through the existing API
-wiring, then await `send_confirmation(recipient, action_url, locale)` or
-`send_password_recovery(...)`. `prepare(kind, recipient, action_url, locale)` and
-`send(message)` allow keeping the same Message-ID for correlation. That identifier
-provides no exactly-once guarantee. Callers must construct trusted-origin action
-URLs and enforce the actual 24-hour token expiry in later auth work.
+Маршруты API:
 
-Settings use the `SCOPE_GUARD_` prefix:
+- `POST /api/auth/start` — создаёт короткоживущую попытку, привязанную к браузеру,
+  и возвращает адрес авторизации ровно с `consumer_id`, `state`, `code_challenge`
+  и `code_challenge_method=S256`. Адрес callback от клиента не принимается.
+- `POST /api/auth/callback` — принимает только `code` и `state` своей страницы,
+  погашает попытку до обращения к Portal, выполняет обмен и интроспекцию и
+  выдаёт непрозрачную HttpOnly cookie `scg_session` (SameSite=Lax, Secure в
+  production). Токен Portal в браузер не передаётся.
+- `GET /api/auth/me` — интроспекция на каждом защищённом запросе.
+- `POST /api/auth/logout` — завершает серверный сеанс и попытку браузера без
+  обращения к Portal.
 
-| Setting suffix | Default | Meaning |
-| --- | --- | --- |
-| SMTP_HOST | mailpit | SMTP server |
-| SMTP_PORT | 1025 | Port, 1–65535 |
-| SMTP_SENDER_ADDRESS | no-reply-scopecreepguard@mail.com | Local test identity |
-| SMTP_SENDER_NAME | ScopeCreepGuard | Optional display name |
-| SMTP_TRANSPORT | none | Explicit `none`, required `starttls`, or implicit `tls` |
-| SMTP_USERNAME / SMTP_PASSWORD | absent | Optional pair, supplied via backend env files |
-| SMTP_TIMEOUT | 10 | Per-operation seconds, >0 and ≤120 |
-| SMTP_DEADLINE | 30 | Overall seconds, >0 and ≤300 |
+Ошибки: `errors.authRequired` (401) — нет пригодного сеанса;
+`errors.portalLoginInvalid` (401) — попытка, код, state или делегация отклонены;
+`errors.portalUnavailable` (503) — сбой зависимости, доступ закрыт, `Retry-After`
+передаётся, если его вернул Portal. Ответы входа и отказы не кэшируются.
 
-Credentials are checked on use, so unused email does not require SMTP credentials
-or connectivity at startup. Certificate verification stays enabled. Mailpit uses
-explicit plaintext SMTP internally and remains local capture only; its UI is at
-[localhost:8025](http://localhost:8025). No SMTP host port, relay or readiness
-dependency is added. Real local secrets must not be committed.
+Завершение сеанса: logout, истечение делегации, отзыв родительской учётной записи
+на Portal и подтверждённый отказ закрывают серверный сеанс; сбой зависимости
+сеанс не закрывает, но и доступа не даёт. Смена аккаунта в одном браузере
+закрывает прежний сеанс. Браузер передаёт в защищённых запросах
+`X-SCG-Owner` с идентификатором открытого профиля. При несовпадении с владельцем
+проверенной сессии API возвращает 401 до выполнения операции. Заголовок сам по
+себе доступа не даёт.
 
-Success means SMTP acceptance, not confirmed inbox delivery or a read receipt.
-`EmailError.category` is `invalid` (configuration/message), `temporary`
-(connection/4xx), `authentication`, `rejected` (permanent SMTP rejection), or
-`ambiguous` (timeout/disconnection, possibly already accepted). There are no
-automatic retries inside the adapter. Password recovery uses the bounded
-PostgreSQL email-worker retry policy described below; confirmation stays on its
-existing delivery path.
-Logs contain only correlation ID, kind, locale, duration and safe outcome category.
-No protocol debugging is enabled. Provider response text is never exposed.
+Проверки:
 
-The adapter uses [aiosmtplib's documented SMTP API](https://aiosmtplib.readthedocs.io/en/stable/reference.html),
-with explicit TLS flags, native awaits and immediate transport close after the
-transaction to avoid an unbounded QUIT exchange.
-
-Verification from repository root (the project name must be unique for every run):
-
-```powershell
-uv run --no-sync python scripts/test_backend.py tests/unit/test_email.py -q
-uv run --package scope-guard ruff check backend/src/scope_guard/services/email backend/src/scope_guard/integrations/email backend/tests/unit/test_email.py backend/tests/integration/email_mailpit_check.py
-uv run --package scope-guard mypy backend/src/scope_guard apps/api/src/scope_guard_api
-$env:MAILPIT_UI_PORT='18079'
-docker compose -p any779-smtp-20261029 -f deploy/compose.mailpit.yaml up -d
-docker build -f apps/api/Dockerfile --target checks --label org.opencontainers.image.revision=9da7aa54d5b4961d664b6c4ef591cee7cbe7f6d9 -t any779-email-checks:20261029 .
-docker run --rm --network any779-smtp-20261029_default --mount "type=bind,source=$((Get-Location).Path)/backend/tests/integration/email_mailpit_check.py,target=/check.py,readonly" any779-email-checks:20261029 python /check.py
-docker image inspect any779-email-checks:20261029 --format '{{.Id}} {{json .Config.Labels}}'
-docker compose -p any779-smtp-20261029 -f deploy/compose.mailpit.yaml stop
+```sh
+(cd backend && uv run --no-sync python ../scripts/test_backend.py tests/unit tests/api tests/architecture -q)
+(cd backend && uv run --no-sync python ../scripts/test_backend.py --require-integration tests/integration/test_portal_sessions.py tests/integration/test_portal_storage.py)
+bash ci/scripts/check-contracts.sh
+uv run --no-sync python backend/scripts/verify_docker_startup.py --config-only
 ```
 
-This bounded check sends four trusted synthetic messages, reads them through the
-Mailpit API and checks both templates/locales. It does not establish full-stack
-E2E readiness. Keep disposable volumes unless removal is explicitly authorized.
+Локальные доказательства используют управляемый двойник Portal
+(`backend/tests/portal_double.py`) и HTTP-стенд для контейнеров
+(`backend/tests/portal_stand_server.py`). Они не заменяют проверку на
+развёрнутом стенде.
 
-### Password recovery (ANY-782)
-
-The RU/EN sign-in screen links to `/forgot-password`. The public
-`POST /api/auth/password/request` accepts `{email, locale}` and returns the same
-neutral `202 {"ok":true}` for existing/unknown addresses and address suppression.
-It commits PostgreSQL accounting and a delivery job before responding; account
-lookup and SMTP happen only in the dedicated email process. A `503` means the
-request could not be durably accepted. Source/global limits return `429` with
-`Retry-After`, independently of account existence.
-
-Email links use trusted `SCOPE_GUARD_PUBLIC_APP_URL` and a fragment token;
-production requires HTTPS. GET/preview does not consume the link. Explicit
-`POST /api/auth/password/reset` accepts `{userId, token, password, locale}`.
-Reset atomically changes the password, consumes/revokes reset tokens, revokes
-sessions and saves a password-change notification job. It does not confirm email
-or sign the user in. Projects, drafts, history and ownership remain unchanged.
-
-The email process shares the API image and database. Its authoritative definition
-is `deploy/compose/email-worker.yaml`, with component entrypoint
-`deploy/compose.email-worker.yaml`; root/deploy startup includes it. API and worker
-require migration `0011_password_recovery` through the existing one-shot gate.
-Neither changes schemas on startup. Include `email-worker` in maintenance stops
-and post-migration restarts; `scripts/stack.py update` does this automatically.
-SMTP uses existing settings; production Compose also forwards optional
-`SCOPE_GUARD_SMTP_USERNAME`/`SCOPE_GUARD_SMTP_PASSWORD` from the selected environment.
-Mailpit readiness is not a dependency.
-The email-worker healthcheck observes its live loop and PostgreSQL heartbeat;
-SMTP availability is excluded. This also supports `up --wait` on Compose 2.24.
-
-Default admission limits: address cooldown 60s and 3/hour, source 10/minute and
-60/hour, global 100/minute and 1000/hour. Reset attempts: source 30/15 minutes,
-global 300/minute. Unknown addresses count too. Compose trusts only the immediate
-peer resolved from the internal `app` service (see [proxy configuration](deploy/proxy/README.md));
-Nginx overwrites the dedicated client-address header. Direct API access ignores
-forwarding headers unless its peer is explicitly configured as trusted. Uvicorn
-proxy rewriting stays disabled. PostgreSQL windows and HMAC keys are bounded to 50,000
-records; no arbitrary new keys are inserted after global rejection.
-
-Backlog caps are 10,000 recovery jobs and a separate 1,000 notification jobs,
-counting only pending/leased jobs, never retained terminal rows. At notification capacity, reset returns
-`503` and rolls back. Claims use `SKIP LOCKED`, a 120s lease and ownership fencing.
-SMTP has a 30s worker deadline and no open transaction. Temporary/ambiguous
-failures have at most five attempts, with 1/5/15/60 minute delays plus 0–10s jitter.
-SMTP acceptance is not inbox delivery. A crash after acceptance can duplicate
-email; retries replace only that job's preceding token. Only the latest attempt's
-link remains valid. No exactly-once delivery is claimed.
-
-Recovery jobs expire 24h after admission; issued tokens have the existing 24h TTL.
-Pre-reset jobs cannot mint post-reset links. An already prepared email can arrive
-late with an invalid token. Cleanup runs in batches of 500: terminal jobs after
-seven days, obsolete limit windows after 24h, expired reset tokens after seven
-days. Historical storage is bounded by retention and independent admission rates:
-at the theoretical global maximum, allow roughly 3.2 million terminal rows for
-seven days, plus active backlog and cleanup lag. The partial active index bounds
-capacity scans to 11,000 unfinished jobs. The terminal timestamp index supports
-oldest-first cleanup of 500 per iteration, exceeding admitted throughput even at
-the 30s SMTP deadline. Monitor worker health, cleanup lag and database disk space.
-Stopped workers create no terminal rows and resume cleanup on restart. No published
-migration is changed or new migration required.
-Worker outage cannot exceed active backlog/key caps, but can cause `429`/`503` once
-capacity is exhausted. Notification delivery failure never reverses a committed
-password change. Monitor safe `email_job_result`/infrastructure events and failed
-jobs; no body, token, password or SMTP credentials are logged.
-
-Focused verification, from repository root with the frozen workspace Python
-dependencies installed. Build the API, frontend and private storage fixture first:
-
-```powershell
-docker build -f apps/api/Dockerfile --build-arg SOURCE_REVISION=$(git rev-parse HEAD) -t scope-guard-api:any782 .
-docker build --build-arg SOURCE_REVISION=$(git rev-parse HEAD) -t scope-guard-frontend:any782 frontend
-docker build -f backend/tests/integration/storage-server.Dockerfile -t scope-guard-s3-test:release20250422 .
-.venv/Scripts/python.exe backend/scripts/verify_password_recovery.py start
-.venv/Scripts/python.exe backend/scripts/verify_password_recovery.py check
-.venv/Scripts/python.exe backend/scripts/benchmark_password_recovery.py
-.venv/Scripts/python.exe backend/scripts/verify_password_recovery.py stop
-```
-
-This harness owns a unique Compose project, synthetic environment and private
-test storage. It combines the frontend, email-worker and Mailpit component
-entrypoints; it never starts `llm-worker`, makes LLM calls or removes volumes.
-State/evidence live under ignored `output/any782`. Keep the ownership record for
-later cleanup; `start` refuses to overwrite it. Timing calibration expires only
-this contour's synthetic limit windows between batches, outside measured HTTP
-requests. It is not a production administration tool. The result proves the
-password-recovery journey, not application-wide readiness or external delivery.
-
-Security rationale follows [OWASP Forgot Password guidance](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html)
-and the email-code lifetime and notification guidance in
-[NIST account recovery](https://pages.nist.gov/800-63-4/sp800-63b/events/#account-recovery).
-The queue is this application's architectural choice. Full NIST conformance is
-not claimed; email-only recovery cannot protect a compromised mailbox.
+Обновление установки: сначала резервная копия базы и фиксация образов. Ревизия
+`0012_portal_sessions` — forward-only; откат выполняется восстановлением
+проверенной копии и предыдущих образов. Существующие базы и тома не
+сбрасываются. Остановите старые процессы до миграции, затем проверьте head и
+готовность API.

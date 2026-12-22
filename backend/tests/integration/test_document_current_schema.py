@@ -6,13 +6,13 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from integration.support import prepare_alembic
-from pydantic import SecretStr
+from portal_double import PortalDouble
+from portal_stand import Clock, install_double, portal_settings, sign_in
 from pypdf import PdfReader
 from scope_guard_api.main import create_app
 from service_fixtures import editor
 from sqlalchemy import event, insert, select, text
 
-from scope_guard.core.config import Settings
 from scope_guard.database.models.workflow import WORKFLOW_METADATA, drafts, projects
 
 pytestmark = pytest.mark.integration
@@ -23,28 +23,17 @@ def test_current_preview_references(disposable_url, workflow_v2):
     prepare_alembic(disposable_url, target="head")
 
     async def run():
-        app = create_app(
-            Settings(
-                _env_file=None,
-                database_url=SecretStr(disposable_url),
-                auth_secret=SecretStr("synthetic-preview-secret"),
-                workflow_v2=workflow_v2,
-            )
-        )
+        clock = Clock()
+        double = PortalDouble(clock)
+        app = create_app(portal_settings(disposable_url, workflow_v2=workflow_v2), clock=clock)
+        await install_double(app, double)
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url="http://test"
             ) as client:
-                response = await client.post(
-                    "/api/auth/register",
-                    json={"email": "preview@example.test", "password": "synthetic-password"},
-                )
-                assert response.status_code == 201, response.text
-                owner = UUID(response.json()["user"]["id"])
+                signed_in = await sign_in(client, double, double.account())
+                owner = UUID(signed_in.json()["user"]["id"])
                 async with app.state.database.engine.begin() as conn:
-                    await conn.execute(
-                        text("UPDATE users SET email_verified_at=now() WHERE id=:id"), {"id": owner}
-                    )
                     project = (
                         await conn.execute(
                             insert(projects)

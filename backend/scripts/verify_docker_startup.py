@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 import yaml
@@ -23,67 +23,16 @@ APPLICATION_STACK = {
     "app",
     "llm-worker",
     "export-worker",
-    "email-worker",
 }
-SERVICES = APPLICATION_STACK | {"mailpit"}
+SERVICES = APPLICATION_STACK
 CLOSURES = {
     "postgres": {"postgres"},
     "backend": {"postgres", "migrate", "backend"},
     "frontend": {"postgres", "migrate", "backend", "app"},
     "llm-worker": {"postgres", "migrate", "llm-worker"},
     "export-worker": {"postgres", "migrate", "export-worker"},
-    "email-worker": {"postgres", "migrate", "email-worker"},
 }
-
-
-def wait_for_confirmation(
-    mailpit,
-    recipient,
-    public_origin,
-    owner_id,
-    *,
-    timeout=15,
-    clock=time.monotonic,
-    sleep=time.sleep,
-):
-    """Test-only bounded capture polling; never print the returned raw token."""
-    deadline = clock() + timeout
-    while clock() < deadline:
-        response = mailpit.get("/api/v1/messages", timeout=min(2, deadline - clock()))
-        response.raise_for_status()
-        for item in response.json()["messages"]:
-            if not any(address["Address"] == recipient for address in item["To"]):
-                continue
-            remaining = deadline - clock()
-            if remaining <= 0:
-                break
-            response = mailpit.get("/api/v1/message/" + item["ID"], timeout=min(2, remaining))
-            response.raise_for_status()
-            try:
-                links = [
-                    line.strip()
-                    for line in response.json()["Text"].splitlines()
-                    if line.strip().startswith(("http://", "https://"))
-                ]
-                if len(links) != 1:
-                    raise ValueError
-                url = urlsplit(links[0])
-                fields = parse_qs(url.fragment, strict_parsing=True)
-                if (
-                    f"{url.scheme}://{url.netloc}" != public_origin
-                    or url.path != "/confirm-email"
-                    or url.query
-                    or set(fields) != {"userId", "token"}
-                    or fields["userId"] != [owner_id]
-                    or len(fields["token"]) != 1
-                    or not 20 <= len(fields["token"][0]) <= 128
-                ):
-                    raise ValueError
-                return {"userId": owner_id, "token": fields["token"][0]}
-            except (KeyError, TypeError, ValueError):
-                raise AssertionError("Invalid confirmation email link") from None
-        sleep(min(0.2, max(0, deadline - clock())))
-    raise AssertionError("Confirmation email did not arrive before the polling deadline")
+PORTAL_KEY = "SCOPE_GUARD_PORTAL_SERVICE_KEY"
 
 
 def copy_deployment_fixture(source, destination):
@@ -103,7 +52,7 @@ def copy_deployment_fixture(source, destination):
         *list((source / "deploy/compose").glob("*.yaml")),
         source / "deploy/silo/init.sh",
         source / "scripts/stack.py",
-        source / "scripts/verify_mailpit.py",
+        source / "backend/tests/portal_stand_server.py",
         source / "backend/alembic/env.py",
     ]
     for path in paths:
@@ -117,12 +66,17 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
     executable = [str(Path(compose_binary).resolve())] if compose_binary else ["docker", "compose"]
     token = uuid4().hex
     project = "scg-startup-test-" + token
-    # Choose the browser-reachable origin before starting the API so email links
-    # use configured public state rather than Host/forwarded headers.
+    # Bind the fixed callback to the browser-facing port before starting the API.
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         frontend_port = listener.getsockname()[1]
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        portal_port = listener.getsockname()[1]
     public_origin = f"http://127.0.0.1:{frontend_port}"
+    # A local stand answers inside the backend container's own network namespace:
+    # a loopback origin is the only plain-HTTP Portal the product accepts.
+    portal_origin = f"http://127.0.0.1:{portal_port}"
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -142,12 +96,19 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         SCOPE_GUARD_API_IMAGE=api_image,
         SCOPE_GUARD_FRONTEND_IMAGE=frontend_image,
         SCOPE_GUARD_WORKER_IMAGE=worker_image,
-        MAILPIT_UI_PORT="0",
         POSTGRES_PORT="0",
         BACKEND_PORT="0",
         FRONTEND_PORT=f"127.0.0.1:{frontend_port}",
-        SCOPE_GUARD_PUBLIC_APP_URL=public_origin,
         SCOPE_GUARD_ALLOWED_ORIGINS=json.dumps([public_origin]),
+        SCOPE_GUARD_PORTAL_EXCHANGE_TIMEOUT="7",
+        SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT="3",
+        SCOPE_GUARD_PORTAL_API_URL=portal_origin,
+        SCOPE_GUARD_PORTAL_AUTHORIZE_URL=portal_origin + "/ru/backend/authorize",
+        SCOPE_GUARD_PORTAL_CALLBACK_URL=public_origin + "/portal-session/callback",
+        SCOPE_GUARD_PORTAL_CONSUMER_ID="scope-creep-guard",
+        SCOPE_GUARD_PORTAL_TENANT_ID="anytoolai",
+        SCOPE_GUARD_PORTAL_REGION="ru",
+        SCOPE_GUARD_PORTAL_SERVICE_KEY="synthetic-portal-service-key",
         COMPOSE_DISABLE_ENV_FILE="1",
         HTTP_PROXY="",
         HTTPS_PROXY="",
@@ -233,16 +194,10 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         assert set(full["services"]) == SERVICES
         assert Path(full["services"]["backend"]["build"]["context"]) == root
         assert Path(full["services"]["app"]["build"]["context"]) == root / "frontend"
-        assert full["services"]["mailpit"]["ports"][0]["host_ip"] == "127.0.0.1"
-        assert {port["target"] for port in full["services"]["mailpit"]["ports"]} == {8025}
-        mailpit_environment = full["services"]["mailpit"]["environment"]
-        assert not any(
-            key.startswith(("MP_SMTP_RELAY", "MP_SMTP_FORWARD", "MP_SMTP_AUTH"))
-            for key in mailpit_environment
-        )
-        assert mailpit_environment["MP_DATABASE"] == "/data/mailpit.db"
-        assert str(mailpit_environment["MP_MAX_MESSAGES"]) == "500"
-        assert mailpit_environment["MP_MAX_AGE"] == "7d"
+        assert full["services"]["backend"]["environment"][PORTAL_KEY] == environment[PORTAL_KEY]
+        for service, definition in full["services"].items():
+            if service != "backend":
+                assert PORTAL_KEY not in json.dumps(definition), service
         for role in ("llm-worker", "export-worker"):
             for key in (
                 "SCOPE_GUARD_DATABASE_URL",
@@ -255,13 +210,9 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                     full["services"][role]["environment"][key]
                     == (full["services"]["backend"]["environment"][key])
                 )
-        assert full["volumes"]["scope_creep_guard_mailpit"]["name"] == (
-            project + "_scope_creep_guard_mailpit"
-        )
-        assert not any(
-            "mailpit" in full["services"][service].get("depends_on", {})
-            for service in ("backend", "llm-worker", "export-worker")
-        )
+        assert "scope_creep_guard_mailpit" not in full["volumes"]
+        assert "mailpit" not in json.dumps(full).lower()
+        assert "smtp" not in json.dumps(full).lower()
         for working_directory, filename in (
             (root, "deploy/compose.yaml"),
             (root / "deploy", "compose.yaml"),
@@ -301,7 +252,6 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             in {
                 "AUTH_SECRET",
                 "OPENAI_API_KEY",
-                "MAILPIT_UI_PORT",
                 "POSTGRES_PORT",
                 "BACKEND_PORT",
                 "FRONTEND_PORT",
@@ -381,9 +331,6 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             + ("explicit .env" if legacy_env_discovery else "auto .env")
             + ": project identity and canonical parity"
         )
-        mailpit = config("compose.mailpit.yaml")
-        assert set(mailpit["services"]) == {"mailpit"}
-        assert mailpit["services"]["mailpit"] == full["services"]["mailpit"]
         assert full["volumes"]["scope_creep_guard_postgres"]["name"] == (
             project + "_scope_creep_guard_postgres"
         )
@@ -421,21 +368,25 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             POSTGRES_PASSWORD="synthetic",
             DATABASE_URL="postgres://scopeguard:synthetic@postgres/scope_creep_guard",
             SCOPE_GUARD_ALLOWED_ORIGINS='["https://synthetic.example.test"]',
-            SCOPE_GUARD_PUBLIC_APP_URL="https://synthetic.example.test",
             SCOPE_GUARD_SILO_ROOT_USER="synthetic-admin",
             SCOPE_GUARD_SILO_ROOT_PASSWORD="synthetic-admin-secret",
-            SCOPE_GUARD_SMTP_USERNAME="synthetic@example.test",
-            SCOPE_GUARD_SMTP_PASSWORD="synthetic-smtp-password",
         )
         production = config("docker-compose.dokploy.yml")
-        for service in ("backend", "email-worker"):
-            for key in ("SCOPE_GUARD_SMTP_USERNAME", "SCOPE_GUARD_SMTP_PASSWORD"):
-                assert (
-                    production["services"][service]["environment"].get(key) == environment[key]
-                ), (
-                    service,
-                    key,
-                )
+        for key in (
+            "SCOPE_GUARD_PORTAL_EXCHANGE_TIMEOUT",
+            "SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT",
+            "SCOPE_GUARD_PORTAL_API_URL",
+            "SCOPE_GUARD_PORTAL_AUTHORIZE_URL",
+            "SCOPE_GUARD_PORTAL_CALLBACK_URL",
+            "SCOPE_GUARD_PORTAL_CONSUMER_ID",
+            "SCOPE_GUARD_PORTAL_TENANT_ID",
+            "SCOPE_GUARD_PORTAL_REGION",
+            PORTAL_KEY,
+        ):
+            assert production["services"]["backend"]["environment"][key] == environment[key], key
+        for service, definition in production["services"].items():
+            if service != "backend":
+                assert PORTAL_KEY not in json.dumps(definition), service
         assert production["services"]["llm-worker"]["environment"][review_flag] == "false"
         environment[review_flag] = "true"
         assert (
@@ -480,12 +431,6 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                         "required": True,
                     }
                 assert definition.get("depends_on", {}) == expected_dependencies
-        environment.pop("SCOPE_GUARD_SMTP_USERNAME")
-        environment.pop("SCOPE_GUARD_SMTP_PASSWORD")
-        anonymous_smtp = config("docker-compose.dokploy.yml")
-        for service in ("backend", "email-worker"):
-            for key in ("SCOPE_GUARD_SMTP_USERNAME", "SCOPE_GUARD_SMTP_PASSWORD"):
-                assert anonymous_smtp["services"][service]["environment"].get(key) is None
         for key in (
             "POSTGRES_DB",
             "POSTGRES_USER",
@@ -497,11 +442,16 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         ):
             environment.pop(key)
         environment["SCOPE_GUARD_ALLOWED_ORIGINS"] = json.dumps([public_origin])
-        environment["SCOPE_GUARD_PUBLIC_APP_URL"] = public_origin
         saved_secret = environment.pop("AUTH_SECRET")
         assert compose("config", "--quiet", check=False).returncode != 0
         assert compose("config", "--quiet", entry="compose.postgres.yaml").returncode == 0
         environment["AUTH_SECRET"] = saved_secret
+        saved_key = environment.pop(PORTAL_KEY)
+        assert compose("config", "--quiet", check=False).returncode != 0
+        assert compose("config", "--quiet", entry="compose.postgres.yaml").returncode == 0
+        assert compose("config", "--quiet", entry="compose.llm-worker.yaml").returncode == 0
+        assert compose("config", "--quiet", entry="compose.export-worker.yaml").returncode == 0
+        environment[PORTAL_KEY] = saved_key
         results.append(
             "configuration: root/deploy parity, entry points, paths, isolation, migration gates"
         )
@@ -587,6 +537,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             )
 
         storage = project + "-storage"
+        stand = project + "-portal-stand"
         fault_images = []
         try:
             # First use a component, establishing the same project volume/network.
@@ -653,18 +604,10 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                 == mounts
             )
             head = sql("SELECT version_num FROM alembic_version")
-            assert head == "0011_password_recovery"
+            assert head == "0012_portal_sessions"
             assert "migration_complete" in logs()
             # Migration may have been rerun as a no-op by later component commands.
             assert "migration_start" in logs()
-            run(
-                os.sys.executable,
-                str(root / "scripts/verify_mailpit.py"),
-                "--project",
-                project,
-                "--client-image",
-                api_image,
-            )
             for worker in ("llm-worker", "export-worker"):
                 assert "worker_ready" in logs(worker)
             results.append(
@@ -675,39 +618,155 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
 
             port = compose("port", "app", "3000").stdout.strip().rsplit(":", 1)[1]
             assert int(port) == frontend_port
+            backend_id = compose("ps", "-q", "backend").stdout.strip()
+            run(
+                "docker",
+                "exec",
+                backend_id,
+                "python",
+                "-c",
+                "import socket; s = socket.socket(); "
+                f"s.bind(('127.0.0.1', {portal_port})); s.close()",
+            )
+            run(
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                stand,
+                "--label",
+                "scope-guard.disposable=" + token,
+                "--network",
+                "container:" + backend_id,
+                "-v",
+                str(root / "backend/tests/portal_stand_server.py")
+                + ":/stand/portal_stand_server.py:ro",
+                "--entrypoint",
+                "python",
+                api_image,
+                "/stand/portal_stand_server.py",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(portal_port),
+                "--service-key",
+                environment[PORTAL_KEY],
+                "--consumer-id",
+                environment["SCOPE_GUARD_PORTAL_CONSUMER_ID"],
+                "--tenant-id",
+                environment["SCOPE_GUARD_PORTAL_TENANT_ID"],
+                "--region",
+                environment["SCOPE_GUARD_PORTAL_REGION"],
+                "--authorize-url",
+                environment["SCOPE_GUARD_PORTAL_AUTHORIZE_URL"],
+            )
+            wait_log(stand, "portal_stand_ready")
+
+            def stand_control(path, body=None):
+                arguments = [
+                    "docker",
+                    "exec",
+                    stand,
+                    "python",
+                    "/stand/portal_stand_server.py",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(portal_port),
+                    "--control",
+                    path,
+                ]
+                if body is not None:
+                    arguments += ["--body", json.dumps(body)]
+                answer = json.loads(run(*arguments).stdout)
+                assert answer["status"] == 200, answer
+                return answer["body"]
+
+            account = stand_control("/__stand/account", {})
             with httpx.Client(base_url="http://127.0.0.1:" + port, trust_env=False) as client:
-                registered = client.post(
-                    "/api/auth/register",
-                    json={"email": "startup@example.test", "password": "12345678", "locale": "en"},
+                started = client.post("/api/auth/start", json={"returnTo": "/projects"})
+                assert started.status_code == 200, started.text
+                # The proxy replaces the API's own no-store with its uncached policy.
+                assert started.headers["cache-control"] == "private, no-store"
+                assert set(started.json()) == {"authorizeUrl"}
+                authorize_url = started.json()["authorizeUrl"]
+                url = urlsplit(authorize_url)
+                assert (url.scheme, url.netloc, url.path) == (
+                    "http",
+                    f"127.0.0.1:{portal_port}",
+                    "/ru/backend/authorize",
                 )
-                assert registered.status_code == 201
-                user = registered.json()["user"]
-                assert user["workspaceAccess"] == "email_confirmation_required"
-                assert registered.json()["emailConfirmation"]["status"] == "accepted"
-                pending = client.get("/api/v2/profile/onboarding")
-                assert pending.status_code == 403
-                assert pending.json() == {"error": "errors.emailVerificationRequired"}
-                mail_port = compose("port", "mailpit", "8025").stdout.strip().rsplit(":", 1)[1]
-                with httpx.Client(
-                    base_url="http://127.0.0.1:" + mail_port, trust_env=False
-                ) as mail:
-                    confirmation = wait_for_confirmation(
-                        mail, user["email"], public_origin, user["id"]
-                    )
-                assert client.get("/confirm-email").status_code == 200
-                assert client.get("/api/auth/me").json()["user"]["workspaceAccess"] == (
-                    "email_confirmation_required"
+                pairs = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
+                assert len(pairs) == 4, pairs
+                params = dict(pairs)
+                assert set(params) == {
+                    "consumer_id",
+                    "state",
+                    "code_challenge",
+                    "code_challenge_method",
+                }
+                assert params["consumer_id"] == environment["SCOPE_GUARD_PORTAL_CONSUMER_ID"]
+                assert params["code_challenge_method"] == "S256"
+                issued = stand_control(
+                    "/__stand/authorize",
+                    {"authorizeUrl": authorize_url, "userId": account["userId"]},
                 )
-                with httpx.Client(base_url=public_origin, trust_env=False) as another_browser:
-                    confirmed = another_browser.post("/api/auth/email/confirm", json=confirmation)
-                    assert confirmed.status_code == 200
-                    assert "scg_session=" not in confirmed.headers.get("set-cookie", "")
-                    assert another_browser.get("/api/auth/me").status_code == 401
-                assert client.get("/api/auth/me").json()["user"]["workspaceAccess"] == "allowed"
-                # Prove the same link was not consumed by GET, and is single-use after POST.
-                assert client.post("/api/auth/email/confirm", json=confirmation).status_code == 400
-                compose("stop", "mailpit")
+                assert issued["state"] == params["state"]
+                entered = client.post(
+                    "/api/auth/callback", json={"code": issued["code"], "state": issued["state"]}
+                )
+                assert entered.status_code == 200, entered.text
+                assert set(entered.json()) == {"user", "returnTo"}
+                assert entered.json()["returnTo"] == "/projects"
+                assert entered.headers["cache-control"] == "private, no-store"
+                owner = entered.json()["user"]["id"]
+                cookie = entered.headers["set-cookie"]
+                for part in ("scg_session=", "Path=/", "HttpOnly", "SameSite=lax", "Max-Age="):
+                    assert part in cookie, cookie
+                assert "Secure" not in cookie
+                assert environment[PORTAL_KEY] not in entered.text
+                replay = client.post(
+                    "/api/auth/callback", json={"code": issued["code"], "state": issued["state"]}
+                )
+                assert replay.status_code == 401
+                assert replay.json() == {"error": "errors.portalLoginInvalid"}
+                me = client.get("/api/auth/me")
+                assert me.status_code == 200
+                assert me.json() == {"user": {"id": owner}}
                 assert client.get("/api/v2/profile/onboarding").status_code == 200
+                calls = stand_control("/__stand/calls")
+                assert calls["exchange"] == 1 and calls["introspect"] >= 3, calls
+
+                pending = client.post("/api/auth/start", json={})
+                assert pending.status_code == 200, pending.text
+                pending_issued = stand_control(
+                    "/__stand/authorize",
+                    {"authorizeUrl": pending.json()["authorizeUrl"], "userId": account["userId"]},
+                )
+                with httpx.Client(base_url=public_origin, trust_env=False) as stranger:
+                    stolen = stranger.post(
+                        "/api/auth/callback",
+                        json={"code": pending_issued["code"], "state": pending_issued["state"]},
+                    )
+                    assert stolen.status_code == 401
+                    assert stolen.json() == {"error": "errors.portalLoginInvalid"}
+                    legacy = stranger.get(
+                        "/api/auth/me",
+                        cookies={
+                            "scg_session": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvbGQifQ.synthetic"
+                        },
+                    )
+                    assert legacy.status_code == 401
+                    assert legacy.json() == {"error": "errors.authRequired"}
+                    assert "set-cookie" not in legacy.headers
+                again = client.post(
+                    "/api/auth/callback",
+                    json={"code": pending_issued["code"], "state": pending_issued["state"]},
+                )
+                assert again.status_code == 200, again.text
+                assert again.json()["user"]["id"] == owner
+                assert sql("SELECT count(*) FROM users") == "1"
+                assert sql("SELECT count(*) FROM portal_sessions") == "1"
                 response = client.post(
                     "/api/v2/projects",
                     json={
@@ -741,11 +800,59 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                     client.get("/api/v2/drafts/" + draft["id"]).json()["draft"]["requestText"]
                     == "Confirmed Docker save"
                 )
+                stand_control("/__stand/revoke", {"userId": account["userId"]})
+                revoked = client.get("/api/auth/me")
+                assert revoked.status_code == 401
+                assert revoked.json() == {"error": "errors.authRequired"}
+                assert sql("SELECT count(*) FROM portal_sessions") == "0"
+                stand_control("/__stand/restore", {"userId": account["userId"]})
+                restarted = client.post("/api/auth/start", json={})
+                assert restarted.status_code == 200, restarted.text
+                restored_issued = stand_control(
+                    "/__stand/authorize",
+                    {"authorizeUrl": restarted.json()["authorizeUrl"], "userId": account["userId"]},
+                )
+                restored = client.post(
+                    "/api/auth/callback",
+                    json={"code": restored_issued["code"], "state": restored_issued["state"]},
+                )
+                assert restored.status_code == 200, restored.text
+                assert restored.json()["user"]["id"] == owner
+                assert sql("SELECT count(*) FROM users") == "1"
+                run("docker", "stop", stand)
+                unavailable = client.get("/api/auth/me")
+                assert unavailable.status_code == 503
+                assert unavailable.json() == {"error": "errors.portalUnavailable"}
+                assert unavailable.headers["cache-control"] == "private, no-store"
+                blocked = client.post(
+                    "/api/v2/projects",
+                    json={
+                        "operationId": str(uuid4()),
+                        "name": "Blocked fixture",
+                        "industry": "Design",
+                        "scope": "Design five agreed pages; no new integrations.",
+                        "startDate": "2026-10-01",
+                        "pricingModel": "hourly",
+                        "currency": "USD",
+                        "hourlyRate": "100",
+                        "fixedPrice": None,
+                        "clientEmail": "client@example.test",
+                        "endDate": "2026-12-15",
+                    },
+                )
+                assert blocked.status_code == 503, blocked.text
+                assert blocked.json() == {"error": "errors.portalUnavailable"}
+                assert sql("SELECT count(*) FROM projects") == "1"
+            run("docker", "rm", "-f", stand)
             results.append(
-                "pending registration, captured confirmation POST "
-                "and onboarding through frontend proxy"
+                "Portal delegation, browser-bound attempt, replay and foreign-browser refusal "
+                "through frontend proxy"
             )
             results.append("project and draft confirmed save/read through frontend proxy")
+            results.append(
+                "revoked parent closes the session; a missing Portal fails closed "
+                "without starting an operation"
+            )
             assert "migration_noop" in wait_exit(migrate_run())
             results.append("already-current successful no-op")
 
@@ -1048,7 +1155,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             failed = compose("up", "-d", "--no-build", "--wait", check=False)
             assert failed.returncode != 0
             running = set(compose("ps", "--services", "--status", "running").stdout.split())
-            assert running <= {"postgres", "mailpit"} and "postgres" in running
+            assert running <= {"postgres"} and "postgres" in running
             assert "migration_failed" in logs()
             assert "scopeguard_dev_password" not in logs()
             results.append("existing volume preserved; migration failure blocks fresh dependents")
@@ -1079,6 +1186,17 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             if found.returncode == 0:
                 assert found.stdout.strip() == token
                 run("docker", "rm", "-f", storage)
+            stand_owner = run(
+                "docker",
+                "inspect",
+                "--format",
+                '{{index .Config.Labels "scope-guard.disposable"}}',
+                stand,
+                check=False,
+            )
+            if stand_owner.returncode == 0:
+                assert stand_owner.stdout.strip() == token
+                run("docker", "rm", "-f", stand)
             network = run(
                 "docker",
                 "network",

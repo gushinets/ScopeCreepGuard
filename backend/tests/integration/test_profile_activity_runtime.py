@@ -6,10 +6,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from integration.support import portal_owner
 from sqlalchemy import create_engine, text
 
 from scope_guard.database.migrations import migrate
-from scope_guard.database.repositories.users import Users
 from scope_guard.database.session import Database, normalize_url
 
 pytestmark = pytest.mark.integration
@@ -28,8 +28,8 @@ def test_projectless_event_identity_serializes_conflicting_concurrent_delivery(d
         database = Database(normalize_url(disposable_url))
         try:
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("concurrent@example.test", "synthetic")
-                profile = await Profiles(work.session).get(owner.id)
+                owner = await portal_owner(work.session)
+                profile = await Profiles(work.session).get(owner)
                 await work.commit()
 
             async def deliver(operation):
@@ -38,7 +38,7 @@ def test_projectless_event_identity_serializes_conflicting_concurrent_delivery(d
                         await EventRepository(work.session).append(
                             ActivityEvent(
                                 profile_id=profile["id"],
-                                actor_user_id=owner.id,
+                                actor_user_id=owner,
                                 operation_id=operation,
                                 event_type="profile.updated",
                                 source="profile",
@@ -86,7 +86,7 @@ def test_forced_precommit_failure_rolls_back_project_revision_and_event(
         database = Database(normalize_url(disposable_url))
         try:
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("rollback@example.test", "synthetic")
+                owner = await portal_owner(work.session)
                 await work.commit()
             original = WorkflowSQLRepository.event
 
@@ -98,7 +98,7 @@ def test_forced_precommit_failure_rolls_back_project_revision_and_event(
             service = WorkflowService(lambda: WorkflowUnitOfWork(database.new_uow()))
             with pytest.raises(RuntimeError, match="forced_precommit_failure"):
                 await service.create_project(
-                    owner.id,
+                    owner,
                     {
                         "operationId": str(uuid4()),
                         "name": "Rolled back",
@@ -132,44 +132,26 @@ def test_forced_precommit_failure_rolls_back_project_revision_and_event(
 
 def test_authenticated_profile_api_and_browser_sessions(disposable_url):
     import httpx
-    from pydantic import SecretStr
+    from portal_double import PortalDouble
+    from portal_stand import Clock, install_double, portal_settings, sign_in
     from scope_guard_api.main import create_app
-
-    from scope_guard.core.config import Settings
 
     engine = create_engine(normalize_url(disposable_url))
     with engine.begin() as connection:
         migrate(connection, target="head")
 
     async def exercise():
-        app = create_app(
-            Settings(
-                _env_file=None,
-                database_url=SecretStr(disposable_url),
-                auth_secret=SecretStr("synthetic-profile-test"),
-                workflow_v2=True,
-            )
-        )
+        clock = Clock()
+        double = PortalDouble(clock)
+        app = create_app(portal_settings(disposable_url, workflow_v2=True), clock=clock)
+        await install_double(app, double)
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url="http://test"
             ) as client:
                 assert (await client.get("/api/v2/profile")).status_code == 401
-                body = {"email": "api@example.test", "password": "synthetic-password"}
-                registered = await client.post("/api/auth/register", json=body)
-                assert registered.status_code == 201
-                from uuid import UUID
-
-                from scope_guard.database.repositories.users import AuthUnitOfWork
-                from scope_guard.integrations.auth.passwords import Passwords
-                from scope_guard.services.auth.tokens import AuthTokenService
-
-                confirmation = AuthTokenService(
-                    lambda: AuthUnitOfWork(app.state.database.new_uow()), Passwords()
-                )
-                owner_id = UUID(registered.json()["user"]["id"])
-                link = await confirmation.issue_pending_confirmation(owner_id)
-                await confirmation.confirm_email(owner_id, link.raw)
+                account = double.account()
+                await sign_in(client, double, account)
                 assert "scg_browser" in client.cookies
                 # Upgrade: concurrent tabs share an existing authentication cookie,
                 # but no product-browser cookie has yet reached either tab.
@@ -255,9 +237,7 @@ def test_authenticated_profile_api_and_browser_sessions(disposable_url):
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app), base_url="http://test"
                 ) as other_browser:
-                    assert (
-                        await other_browser.post("/api/auth/login", json=body)
-                    ).status_code == 200
+                    await sign_in(other_browser, double, account)
                     assert other_browser.cookies["scg_browser"] != client.cookies["scg_browser"]
                 async with app.state.database.new_uow() as work:
                     assert (
@@ -284,11 +264,11 @@ def test_registration_profile_cas_events_and_sessions(disposable_url):
         database = Database(normalize_url(disposable_url))
         try:
             async with database.new_uow() as work:
-                await Users(work.session).insert("rolled-back@example.test", "synthetic")
+                await portal_owner(work.session)
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("profile@example.test", "synthetic")
-                other = await Users(work.session).insert("other@example.test", "synthetic")
-                profile = await Profiles(work.session).get(owner.id)
+                owner = await portal_owner(work.session)
+                other = await portal_owner(work.session)
+                profile = await Profiles(work.session).get(owner)
                 assert profile["revision"] == "1"
                 assert profile["preferences"]["locale"] is None
                 await work.commit()
@@ -296,14 +276,14 @@ def test_registration_profile_cas_events_and_sessions(disposable_url):
             changes = {"displayName": "Designer", "preferences": {"timezone": "Europe/Moscow"}}
             async with database.new_uow() as work:
                 repository = Profiles(work.session)
-                result = await repository.update(owner.id, 1, operation, changes)
+                result = await repository.update(owner, 1, operation, changes)
                 for _ in range(2):
-                    assert await repository.update(owner.id, 1, operation, changes) == result
+                    assert await repository.update(owner, 1, operation, changes) == result
                 with pytest.raises(WorkflowError, match="operationMismatch"):
-                    await repository.update(owner.id, 1, operation, {"displayName": "Changed"})
+                    await repository.update(owner, 1, operation, {"displayName": "Changed"})
                 with pytest.raises(WorkflowError, match="profileConflict"):
-                    await repository.update(owner.id, 1, uuid4(), changes)
-                assert (await repository.get(other.id))["displayName"] is None
+                    await repository.update(owner, 1, uuid4(), changes)
+                assert (await repository.get(other))["displayName"] is None
                 await work.commit()
             now = datetime.now(UTC)
             async with database.new_uow() as work:
@@ -317,7 +297,7 @@ def test_registration_profile_cas_events_and_sessions(disposable_url):
                 assert successor != session
                 event = ActivityEvent(
                     profile_id=profile["id"],
-                    actor_user_id=owner.id,
+                    actor_user_id=owner,
                     operation_id=uuid4(),
                     event_type="profile.updated",
                     source="profile",
@@ -373,11 +353,11 @@ def test_durable_admission_deadline_and_publication_events(disposable_url):
                 return WorkflowUnitOfWork(database.new_uow())
 
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("llm@example.test", "synthetic")
+                owner = await portal_owner(work.session)
                 await work.commit()
             workflow = WorkflowService(factory)
             project = await workflow.create_project(
-                owner.id,
+                owner,
                 {
                     "operationId": str(uuid4()),
                     "name": "Project",
@@ -390,9 +370,9 @@ def test_durable_admission_deadline_and_publication_events(disposable_url):
                     "fixedPrice": None,
                 },
             )
-            draft = await workflow.project_draft(owner.id, UUID(project["id"]))
+            draft = await workflow.project_draft(owner, UUID(project["id"]))
             draft = await workflow.save(
-                owner.id,
+                owner,
                 UUID(draft["id"]),
                 {
                     "operationId": str(uuid4()),
@@ -419,16 +399,15 @@ def test_durable_admission_deadline_and_publication_events(disposable_url):
                 "locale": "en",
             }
             try:
-                failed = await operations.admit(owner.id, UUID(draft["id"]), "check", command)
+                failed = await operations.admit(owner, UUID(draft["id"]), "check", command)
                 for _ in range(2):
                     assert (
-                        await operations.admit(owner.id, UUID(draft["id"]), "check", command)
-                        == failed
+                        await operations.admit(owner, UUID(draft["id"]), "check", command) == failed
                     )
                 assert failed["status"] == "failed"
                 policy["maxCost"] = "1.00"
                 queued = await operations.admit(
-                    owner.id, UUID(draft["id"]), "check", {**command, "operationId": str(uuid4())}
+                    owner, UUID(draft["id"]), "check", {**command, "operationId": str(uuid4())}
                 )
             finally:
                 browser_key.reset(token)
@@ -487,7 +466,7 @@ def test_workflow_new_events_and_legacy_receipt_bridge(disposable_url):
         database = Database(normalize_url(disposable_url))
         try:
             async with database.new_uow() as work:
-                owner = await Users(work.session).insert("workflow@example.test", "synthetic")
+                owner = await portal_owner(work.session)
                 await work.commit()
             service = WorkflowService(lambda: WorkflowUnitOfWork(database.new_uow()))
             body = {
@@ -503,14 +482,14 @@ def test_workflow_new_events_and_legacy_receipt_bridge(disposable_url):
             }
             token = browser_key.set("c" * 64)
             try:
-                project = await service.create_project(owner.id, body)
+                project = await service.create_project(owner, body)
                 assert project["profileId"]
                 for _ in range(2):
-                    assert (await service.create_project(owner.id, body))["id"] == project["id"]
-                draft = await service.project_draft(owner.id, UUID(project["id"]))
+                    assert (await service.create_project(owner, body))["id"] == project["id"]
+                draft = await service.project_draft(owner, UUID(project["id"]))
                 for _ in range(3):
                     draft = await service.save(
-                        owner.id,
+                        owner,
                         UUID(draft["id"]),
                         {
                             "operationId": str(uuid4()),
@@ -525,7 +504,7 @@ def test_workflow_new_events_and_legacy_receipt_bridge(disposable_url):
                         {"id": project["profileId"]},
                     )
                 await service.save(
-                    owner.id,
+                    owner,
                     UUID(draft["id"]),
                     {
                         "operationId": str(uuid4()),
@@ -581,7 +560,7 @@ def test_workflow_new_events_and_legacy_receipt_bridge(disposable_url):
                             "VALUES(:project,:op,'agreement_voided',"
                             "'user',:owner,'{}',1) RETURNING id"
                         ),
-                        {"project": project["id"], "op": operation, "owner": owner.id},
+                        {"project": project["id"], "op": operation, "owner": owner},
                     )
                     event = ActivityEvent(
                         profile_id=project["profileId"],
@@ -590,7 +569,7 @@ def test_workflow_new_events_and_legacy_receipt_bridge(disposable_url):
                         event_type="change_order.voided",
                         source="workflow",
                         deduplication_key=f"{project['id']}:{operation}:change_order.voided",
-                        actor_user_id=owner.id,
+                        actor_user_id=owner,
                         legacy_event_type="agreement_voided",
                     )
                     assert await EventRepository(work.session).append(event) == legacy_id

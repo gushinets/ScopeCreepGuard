@@ -23,7 +23,7 @@ beforeEach(() => {
   saved = { id: 'd1', projectId: 'p1', revision: '3', requestText: 'Server-confirmed request', lastAnalysisRunId: null, analysisIsStale: true, draftDocument: { version: 2, reply: { text: '', tone: 'neutral', language: 'en', generated: { warm: '', neutral: '', firm: '' } }, changeOrder: null }, analysisRun: null, createdAt: '2026-10-12T00:00:00Z', updatedAt: '2026-10-12T00:00:00Z' }
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     requests.push(url)
-    if (url === '/api/auth/me') return Response.json({ user: { id: 'u1', email: 'owner@example.test' } })
+    if (url === '/api/auth/me') return Response.json({ user: { id: 'u1' } })
     if (url === '/api/v2/projects') return Response.json({ projects: [project] })
     if (url === '/api/v2/projects/p1/draft' || url === '/api/v2/drafts/d1') {
       if (init?.method === 'PUT') {

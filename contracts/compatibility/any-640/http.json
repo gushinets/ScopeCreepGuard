@@ -1,20 +1,16 @@
 {
   "version": 1,
   "baseCommit": "97518baacaba56a1a2542fe145b14d62644c5fda",
-  "boundaries": "Real TS handlers and Drizzle; synthetic current-user/locale and deterministic LLM adapters; signed tokens are symbolic.",
+  "boundaries": "Historical TS and Drizzle operations with synthetic current-user/locale and LLM adapters. Auth operations use the current Portal contract with symbolic cookies, codes and challenges.",
   "errorCodes": [
     "errors.draftProofInvalid",
     "errors.draftNotFound",
     "errors.draftSaveFailed",
     "errors.draftLoadFailed",
     "errors.requestBodyInvalid",
-    "errors.emailRequired",
-    "errors.passwordRequired",
-    "errors.invalidEmail",
-    "errors.passwordTooShort",
-    "errors.duplicateEmail",
-    "errors.invalidCredentials",
     "errors.authRequired",
+    "errors.portalLoginInvalid",
+    "errors.portalUnavailable",
     "errors.projectNotFound",
     "errors.projectNameRequired",
     "errors.scopeRequired",
@@ -50,27 +46,21 @@
   "operations": [
     {
       "method": "POST",
-      "path": "/api/auth/register",
-      "request": {
-        "email": " Owner@Example.Test ",
-        "password": "synthetic-password"
-      },
-      "status": 201,
+      "path": "/api/auth/start",
+      "request": {},
+      "status": 200,
       "body": {
-        "user": {
-          "id": "$user",
-          "email": "owner@example.test"
-        }
+        "authorizeUrl": "https://portal.example/ru/backend/authorize?consumer_id=scope-creep-guard&state=$state&code_challenge=$challenge&code_challenge_method=S256"
       },
       "headers": {
         "content-type": "application/json"
       },
       "cookies": [
-        "scg_session=$session; Path=/; Expires=Sat, 17 Oct 2026 09:00:00 GMT; Max-Age=604800; HttpOnly; SameSite=lax"
+        "scg_browser=$browser; HttpOnly; Path=/; SameSite=lax"
       ],
       "effects": {
         "rows": {
-          "users": 1,
+          "users": 0,
           "projects": 0,
           "history": 0,
           "drafts": 0,
@@ -83,27 +73,27 @@
     },
     {
       "method": "POST",
-      "path": "/api/auth/login",
+      "path": "/api/auth/callback",
       "request": {
-        "email": " Owner@Example.Test ",
-        "password": "synthetic-password"
+        "code": "$code",
+        "state": "$state"
       },
       "status": 200,
       "body": {
         "user": {
-          "id": "$user",
-          "email": "owner@example.test"
-        }
+          "id": "$user"
+        },
+        "returnTo": "/"
       },
       "headers": {
         "content-type": "application/json"
       },
       "cookies": [
-        "scg_session=$session; Path=/; Expires=Sat, 17 Oct 2026 09:00:00 GMT; Max-Age=604800; HttpOnly; SameSite=lax"
+        "scg_session=$session; Path=/; Expires=Sat, 10 Oct 2026 09:30:00 GMT; Max-Age=1800; HttpOnly; SameSite=lax"
       ],
       "effects": {
         "rows": {
-          "users": 0,
+          "users": 1,
           "projects": 0,
           "history": 0,
           "drafts": 0,
@@ -121,8 +111,7 @@
       "status": 200,
       "body": {
         "user": {
-          "id": "$user",
-          "email": "owner@example.test"
+          "id": "$user"
         }
       },
       "headers": {
@@ -1545,38 +1534,40 @@
     },
     {
       "method": "POST",
-      "path": "/api/auth/register",
-      "scenario": "duplicate_email",
+      "path": "/api/auth/callback",
+      "scenario": "invalid_state",
       "request": {
-        "email": "owner@example.test",
-        "password": "synthetic-password"
-      },
-      "status": 409,
-      "body": {
-        "error": "errors.duplicateEmail"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/api/auth/login",
-      "scenario": "invalid_credentials",
-      "request": {
-        "email": "owner@example.test",
-        "password": "wrong-password"
+        "code": "$code",
+        "state": "$state"
       },
       "status": 401,
       "body": {
-        "error": "errors.invalidCredentials"
+        "error": "errors.portalLoginInvalid"
       }
     },
     {
       "method": "POST",
-      "path": "/api/auth/register",
-      "scenario": "email_before_password",
-      "request": {},
+      "path": "/api/auth/callback",
+      "scenario": "portal_unavailable",
+      "request": {
+        "code": "$code",
+        "state": "$state"
+      },
+      "status": 503,
+      "body": {
+        "error": "errors.portalUnavailable"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/callback",
+      "scenario": "missing_code",
+      "request": {
+        "state": "$state"
+      },
       "status": 400,
       "body": {
-        "error": "errors.emailRequired"
+        "error": "errors.requestBodyInvalid"
       }
     },
     {
@@ -1591,7 +1582,7 @@
     },
     {
       "method": "POST",
-      "path": "/api/auth/register",
+      "path": "/api/auth/start",
       "scenario": "null_body",
       "request": null,
       "status": 400,
@@ -1601,7 +1592,7 @@
     },
     {
       "method": "POST",
-      "path": "/api/auth/login",
+      "path": "/api/auth/callback",
       "scenario": "null_body",
       "request": null,
       "status": 400,

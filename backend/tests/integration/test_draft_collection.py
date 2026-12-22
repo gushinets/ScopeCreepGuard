@@ -7,11 +7,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from portal_double import PortalDouble
+from portal_stand import Clock, install_double, portal_settings, sign_in
 from scope_guard_api.main import create_app
 from sqlalchemy import create_engine, text
 
-from scope_guard.core.config import Settings
 from scope_guard.database.migrations import migrate
 from scope_guard.database.session import normalize_url
 
@@ -35,41 +35,24 @@ def test_collection_filters_pages_exports_and_ownership(disposable_url, monkeypa
     monkeypatch.setattr("scope_guard_api.errors.log_unexpected", failures.append)
 
     async def exercise():
-        app = create_app(
-            Settings(
-                _env_file=None,
-                workflow_v2=True,
-                database_url=SecretStr(disposable_url),
-                auth_secret=SecretStr("synthetic-any556-at-least-32-characters"),
-            )
-        )
+        clock = Clock()
+        double = PortalDouble(clock)
+        app = create_app(portal_settings(disposable_url, workflow_v2=True), clock=clock)
+        await install_double(app, double)
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as owner_a,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as owner_b,
         ):
             cookies = []
-            for index in range(2):
-                result = await client.post(
-                    "/api/auth/register",
-                    json={
-                        "email": f"draft-{index}@example.test",
-                        "password": "12345678",
-                    },
-                )
-                assert result.status_code == 201, result.text
-                from uuid import UUID
-
-                from scope_guard.database.repositories.users import AuthUnitOfWork
-                from scope_guard.integrations.auth.passwords import Passwords
-                from scope_guard.services.auth.tokens import AuthTokenService
-
-                confirmation = AuthTokenService(
-                    lambda: AuthUnitOfWork(app.state.database.new_uow()), Passwords()
-                )
-                owner_id = UUID(result.json()["user"]["id"])
-                link = await confirmation.issue_pending_confirmation(owner_id)
-                await confirmation.confirm_email(owner_id, link.raw)
-                cookies.append(result.headers["set-cookie"].split(";")[0])
+            for browser in (owner_a, owner_b):
+                await sign_in(browser, double, double.account())
+                cookies.append("scg_session=" + browser.cookies["scg_session"])
 
             async def call(path, *, method="GET", body=None, owner=0):
                 return await client.request(

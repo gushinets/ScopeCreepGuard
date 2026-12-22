@@ -25,7 +25,7 @@ beforeEach(() => {
   }]))
   vi.stubGlobal('fetch', vi.fn(async (request: RequestInfo | URL, init?: RequestInit) => {
     const url = String(request)
-    if (url === '/api/auth/me') return Response.json({ user: { id: 'owner', email: 'owner@example.test' } })
+    if (url === '/api/auth/me') return Response.json({ user: { id: 'owner' } })
     if (url === '/api/v2/projects') {
       if (init?.method === 'POST') {
         const project = { ...projects[0], id: 'p4', name: 'New project', history: [] }

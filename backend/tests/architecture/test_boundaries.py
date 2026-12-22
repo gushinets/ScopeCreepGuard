@@ -127,3 +127,31 @@ def test_backend_never_imports_api():
     assert not violations, violations
     assert not (BACKEND / "modules").exists()
     assert not (BACKEND / "infrastructure").exists()
+
+
+def test_portal_boundary_stays_server_side():
+    """The Portal client must not depend on transport, persistence or product services."""
+    module = BACKEND / "integrations" / "anytoolai"
+    assert module.is_dir(), "Missing AnyToolAI Portal boundary"
+    banned = (
+        "fastapi",
+        "starlette",
+        "sqlalchemy",
+        "alembic",
+        "scope_guard_api",
+        "scope_guard.services",
+        "scope_guard.database",
+        "scope_guard.core",
+    )
+    violations = [
+        (str(path), name)
+        for path in module.rglob("*.py")
+        for name in imports(path)
+        if name.startswith(banned)
+    ]
+    assert not violations, violations
+    verified = BACKEND / "domain" / "auth" / "portal.py"
+    assert verified.is_file(), "Missing verified-owner domain module"
+    assert not [
+        name for name in imports(verified) if name.startswith(("httpx", "pydantic") + banned)
+    ]

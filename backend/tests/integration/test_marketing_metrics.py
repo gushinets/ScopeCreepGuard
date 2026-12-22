@@ -6,11 +6,11 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
+from integration.support import portal_owner
 from sqlalchemy import create_engine, text
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.marketing import LOCK_KEY
-from scope_guard.database.repositories.users import Users
 from scope_guard.database.repositories.workflow import WorkflowUnitOfWork
 from scope_guard.database.session import Database, normalize_url
 from scope_guard.services.drafts.workflow import WorkflowService
@@ -28,18 +28,18 @@ def prepare(url, target="head"):
 
 async def seed(database, when, *, excluded=False):
     async with database.new_uow() as work:
-        owner = await Users(work.session).insert(f"{uuid4()}@example.test", "synthetic")
+        owner = await portal_owner(work.session)
         await work.session.execute(
             text(
                 "UPDATE profiles SET created_at=:stamp,analytics_excluded=:excluded "
                 "WHERE user_id=:owner"
             ),
-            {"stamp": when - timedelta(days=1), "excluded": excluded, "owner": owner.id},
+            {"stamp": when - timedelta(days=1), "excluded": excluded, "owner": owner},
         )
         await work.commit()
     workflow = WorkflowService(lambda: WorkflowUnitOfWork(database.new_uow()))
     project = await workflow.create_project(
-        owner.id,
+        owner,
         {
             "operationId": str(uuid4()),
             "name": "Metrics fixture",
@@ -52,8 +52,8 @@ async def seed(database, when, *, excluded=False):
             "fixedPrice": None,
         },
     )
-    draft = await workflow.project_draft(owner.id, UUID(project["id"]))
-    return {"owner": owner.id, "project": project["id"], "draft": draft["id"], "stamp": when}
+    draft = await workflow.project_draft(owner, UUID(project["id"]))
+    return {"owner": owner, "project": project["id"], "draft": draft["id"], "stamp": when}
 
 
 async def saved_check(database, values, *, run=None, purpose="check"):
@@ -177,10 +177,9 @@ def test_t2_failure_keeps_authenticated_api_result_and_rollback_is_atomic(
     disposable_url, monkeypatch, caplog
 ):
     import httpx
-    from pydantic import SecretStr
+    from portal_double import PortalDouble
+    from portal_stand import Clock, install_double, portal_settings, sign_in
     from scope_guard_api.main import create_app
-
-    from scope_guard.core.config import Settings
 
     prepare(disposable_url)
 
@@ -190,38 +189,18 @@ def test_t2_failure_keeps_authenticated_api_result_and_rollback_is_atomic(
 
     async def exercise():
         monkeypatch.setattr(Database, "_reconcile_metrics", fail)
-        app = create_app(
-            Settings(
-                _env_file=None,
-                database_url=SecretStr(disposable_url),
-                auth_secret=SecretStr("metrics-test"),
-                workflow_v2=True,
-            )
-        )
+        clock = Clock()
+        double = PortalDouble(clock)
+        app = create_app(portal_settings(disposable_url, workflow_v2=True), clock=clock)
+        await install_double(app, double)
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url="http://test"
             ) as client:
-                response = await client.post(
-                    "/api/auth/register",
-                    json={"email": "metrics@example.test", "password": "synthetic-password"},
-                )
-                assert response.status_code == 201, response.text
-                from uuid import UUID
-
-                from scope_guard.database.repositories.users import AuthUnitOfWork
-                from scope_guard.integrations.auth.passwords import Passwords
-                from scope_guard.services.auth.tokens import AuthTokenService
-
-                confirmation = AuthTokenService(
-                    lambda: AuthUnitOfWork(app.state.database.new_uow()), Passwords()
-                )
-                owner_id = UUID(response.json()["user"]["id"])
-                link = await confirmation.issue_pending_confirmation(owner_id)
-                await confirmation.confirm_email(owner_id, link.raw)
+                await sign_in(client, double, double.account())
                 assert (await client.get("/api/v2/profile")).status_code == 200
                 async with app.state.database.new_uow() as work:
-                    await Users(work.session).insert("rollback@example.test", "synthetic")
+                    await portal_owner(work.session)
                     # no commit: profile, revision and event must roll back with user
                 async with app.state.database.new_uow() as work:
                     for table in ("users", "profiles", "profile_revisions", "activity_events"):
@@ -256,7 +235,7 @@ def test_waiting_reconciliation_takes_snapshot_after_lock_and_preserves_freshnes
             # Ensure the waiting transaction exists before a later source commit.
             await asyncio.sleep(0.15)
             async with database.new_metrics_uow() as source:
-                await Users(source.session).insert("late@example.test", "synthetic")
+                await portal_owner(source.session)
                 await source.commit()
             boundary = await blocking.session.scalar(text("SELECT clock_timestamp()"))
             await blocking.commit()
@@ -431,7 +410,7 @@ def test_partial_t2_write_rolls_back_atomically_and_next_read_repairs(disposable
         metrics = MetricsService(database.new_metrics_uow)
         before = (await metrics.read(today, today + timedelta(days=1)))[0]
         async with database.new_metrics_uow() as source:
-            await Users(source.session).insert("atomic@example.test", "synthetic")
+            await portal_owner(source.session)
             await source.commit()
         original = MarketingRepository.save
 

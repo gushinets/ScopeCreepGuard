@@ -19,9 +19,9 @@ changes before starting work.
   service definitions under `deploy/compose/`. Bare invocation from deploy on
   current Compose works
   through its non-secret `.env` bootstrap (`COMPOSE_FILE=../compose.yaml`). Component entry points are
-  `deploy/compose.{postgres,backend,frontend,llm-worker,export-worker,mailpit}.yaml`. Do not invent feature-overlay combinations.
+  `deploy/compose.{postgres,backend,frontend,llm-worker,export-worker}.yaml`. Do not invent feature-overlay combinations.
 - Full end-to-end verification requires PostgreSQL, migrate, backend, app, both
-  workers and Mailpit, with private test object storage. Component checks prove only their
+  workers, with private test object storage. Component checks prove only their
   bounded scope, not full application readiness.
 - Tests must use unique Compose project names and disposable databases/volumes.
   Never reset a database or remove a volume without explicit authorization.
@@ -43,11 +43,13 @@ changes before starting work.
 - Preserve the existing project name (`scopecreepguard` default, explicit `-p`
   or `COMPOSE_PROJECT_NAME` for existing/custom deployments). Never introduce
   global named volumes that break disposable test isolation.
-- Mailpit is local capture only: `mailpit:1025` internally, UI loopback port
-  `${MAILPIT_UI_PORT:-8025}`, project-scoped persistent storage, 500 messages / 7d.
-  Keep the official version/digest pinned. Do not expose SMTP or enable relay.
-  Mailpit readiness must not gate API/workers. Local SMTP success does not prove
-  delivery to external inboxes.
+- Registration and sign-in are delegated to the AnyToolAI Payment Portal; the
+  product stores no passwords and sends no email. Only the `backend` service
+  receives `SCOPE_GUARD_PORTAL_SERVICE_KEY`, and only through a secret
+  environment value: never the web image, workers, images or test output. Portal
+  calls are server-side Bearer requests to the configured API origin, without
+  redirects or a browser Origin, and a dependency failure fails closed. Do not
+  restore local registration, password recovery, SMTP or Mailpit.
 
 - Keep include paths and role runtime settings compatible with Compose 2.24.0 and
   current Compose; do not restore relative include env_file sentinels or cross-file

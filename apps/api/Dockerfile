@@ -11,8 +11,6 @@ RUN uv sync --locked --package scope-guard-api --no-dev --no-editable
 
 FROM builder AS checks
 RUN uv sync --locked --all-packages --all-groups --no-editable
-# The frozen JOSE/bcrypt compatibility test executes the frontend's Node fixture.
-COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
 FROM python:3.12-slim AS runtime
