@@ -156,7 +156,7 @@ class Stand:
         token = body["access_token"]
         delegation = self.tokens.get(token) if isinstance(token, str) else None
         if delegation is None:
-            raise Refusal(401, "backend_session_code_invalid")
+            raise Refusal(401, "backend_parent_authority_invalid")
         account = self.accounts[delegation["user_id"]]
         if account["revoked"]:
             raise Refusal(401, "backend_parent_authority_invalid")

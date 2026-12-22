@@ -1192,21 +1192,28 @@ export interface components {
             /** Proof */
             proof: string;
         };
+        /** AuthAuthorizeResponse */
+        AuthAuthorizeResponse: {
+            /** Authorizeurl */
+            authorizeUrl: string;
+        };
         /** AuthCallbackResponse */
         AuthCallbackResponse: {
             user: components["schemas"]["UserResponse"];
             /** Returnto */
             returnTo: string;
         };
+        /** AuthEntryResponse */
+        AuthEntryResponse: {
+            /** Starturl */
+            startUrl: string;
+        };
         /** AuthResponse */
         AuthResponse: {
             user: components["schemas"]["UserResponse"];
         };
         /** AuthStartResponse */
-        AuthStartResponse: {
-            /** Authorizeurl */
-            authorizeUrl: string;
-        };
+        AuthStartResponse: components["schemas"]["AuthAuthorizeResponse"] | components["schemas"]["AuthEntryResponse"];
         /** ChangeOrderLabels */
         ChangeOrderLabels: {
             /** Title */

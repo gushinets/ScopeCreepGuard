@@ -42,19 +42,21 @@ class Clock:
 
 def portal_settings(url: str, **overrides) -> Settings:
     """Settings of one application whose Portal calls are answered by the double."""
+    defaults = {
+        "allowed_origins": ("https://app.test",),
+        "portal_api_url": API_URL,
+        "portal_authorize_url": AUTHORIZE_URL,
+        "portal_callback_url": CALLBACK_URL,
+        "portal_consumer_id": CONSUMER_ID,
+        "portal_tenant_id": TENANT_ID,
+        "portal_region": REGION,
+        "portal_service_key": SecretStr(SERVICE_KEY),
+    }
     return Settings(
         _env_file=None,
         database_url=SecretStr(url),
         auth_secret=SecretStr("synthetic-portal-session-test"),
-        allowed_origins=("https://app.test",),
-        portal_api_url=API_URL,
-        portal_authorize_url=AUTHORIZE_URL,
-        portal_callback_url=CALLBACK_URL,
-        portal_consumer_id=CONSUMER_ID,
-        portal_tenant_id=TENANT_ID,
-        portal_region=REGION,
-        portal_service_key=SecretStr(SERVICE_KEY),
-        **overrides,
+        **(defaults | overrides),
     )
 
 

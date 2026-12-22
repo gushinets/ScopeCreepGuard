@@ -10,8 +10,7 @@ export interface PortalCallback {
   state: string
 }
 
-/** Only a Portal authorize page over HTTPS, or a local stand, may be opened. */
-export function authorizePage(value: unknown): string | null {
+function signInUrl(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length > 2048) return null
   let url: URL
   try {
@@ -21,7 +20,12 @@ export function authorizePage(value: unknown): string | null {
   }
   const local = LOOPBACK.has(url.hostname)
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) || url.username || url.password || url.hash) return null
-  if (!url.pathname.endsWith('/backend/authorize')) return null
+  return url
+}
+
+export function authorizePage(value: unknown): string | null {
+  const url = signInUrl(value)
+  if (!url?.pathname.endsWith('/backend/authorize')) return null
   const names = [...url.searchParams.keys()]
   if (names.length !== AUTHORIZE_PARAMETERS.length || new Set(names).size !== names.length) return null
   if (!AUTHORIZE_PARAMETERS.every((name) => url.searchParams.has(name))) return null
@@ -29,6 +33,11 @@ export function authorizePage(value: unknown): string | null {
   if (!url.searchParams.get('consumer_id')) return null
   if (!OPAQUE.test(url.searchParams.get('state') ?? '') || !OPAQUE.test(url.searchParams.get('code_challenge') ?? '')) return null
   return url.toString()
+}
+
+export function entryPage(value: unknown): string | null {
+  const url = signInUrl(value)
+  return url?.pathname === '/login' ? url.toString() : null
 }
 
 /** Read exactly one code/state pair from the callback fragment and erase it at once. */

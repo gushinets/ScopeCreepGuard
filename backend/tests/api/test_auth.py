@@ -5,7 +5,8 @@ import json
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
+from scope_guard_api.contracts import AuthStartResponse
 from scope_guard_api.main import create_app
 
 from scope_guard.core.config import Settings
@@ -88,6 +89,61 @@ def test_unconfigured_portal_fails_closed_without_a_session_cookie(secret):
     assert me.json() == {"error": "errors.requestFailed"}
     assert me.headers["cache-control"] == "no-store"
     assert "set-cookie" not in me.headers
+
+
+PORTAL = {
+    "allowed_origins": ("https://app.test", "https://alias.test"),
+    "portal_api_url": "https://portal.test",
+    "portal_authorize_url": "https://portal.test/ru/backend/authorize",
+    "portal_callback_url": "https://app.test/portal-session/callback",
+    "portal_consumer_id": "scope-creep-guard",
+    "portal_tenant_id": "anytoolai",
+    "portal_region": "ru",
+    "portal_service_key": SecretStr("synthetic"),
+}
+
+
+def test_start_moves_a_foreign_entry_origin_before_touching_the_service():
+    # Without a database the service cannot create an attempt, so a 200 is the move itself.
+    for value, expected in (
+        ("/projects/1", "%2Fprojects%2F1"),
+        ("https://evil.test/steal", "%2F"),
+        (None, "%2F"),
+    ):
+        moved = exercise(
+            "POST",
+            "/api/auth/start",
+            body={"returnTo": value},
+            headers={"origin": "https://alias.test"},
+            **PORTAL,
+        )
+        assert moved.status_code == 200, (value, moved.text)
+        assert moved.json() == {"startUrl": f"https://app.test/login?returnTo={expected}"}
+        assert moved.headers["cache-control"] == "no-store"
+        assert moved.headers["referrer-policy"] == "no-referrer"
+        assert "set-cookie" not in moved.headers
+
+
+def test_invalid_unicode_destination_falls_back_before_encoding_the_entry_url():
+    moved = exercise(
+        "POST",
+        "/api/auth/start",
+        content=r'{"returnTo":"/projects?name=\ud800"}',
+        headers={"origin": "https://alias.test"},
+        **PORTAL,
+    )
+    assert moved.status_code == 200
+    assert moved.json() == {"startUrl": "https://app.test/login?returnTo=%2F"}
+
+
+def test_start_response_requires_exactly_one_destination():
+    entry = {"startUrl": "https://app.test/login?returnTo=%2F"}
+    authorize = {"authorizeUrl": PORTAL["portal_authorize_url"]}
+    for body in (entry, authorize):
+        assert AuthStartResponse.model_validate(body).to_wire() == body
+    for invalid in ({}, {"startUrl": None}, entry | authorize):
+        with pytest.raises(ValidationError):
+            AuthStartResponse.model_validate(invalid)
 
 
 @pytest.mark.parametrize("path", ["/api/auth/start", "/api/auth/callback", "/api/auth/logout"])

@@ -90,6 +90,39 @@ it.each([
   expect(leave).not.toHaveBeenCalled()
 })
 
+it('moves to the callback origin sign-in page when the API asks for it', async () => {
+  const fetcher = serve(path => path === '/api/auth/start'
+    ? Response.json({ startUrl: 'http://localhost:3000/login?returnTo=%2Fhistory' })
+    : guest(path))
+  const leave = renderSignIn('/login?returnTo=/history')
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
+  expect(leave.mock.calls[0][0]).toBe('http://localhost:3000/login?returnTo=%2Fhistory')
+  expect(started(fetcher)).toHaveLength(1)
+})
+
+it.each([
+  ['a script', 'javascript:alert(1)'],
+  ['another page', 'https://app.test/projects'],
+  ['credentials', 'https://user:secret@app.test/login'],
+])('refuses to leave for %s as the entry page', async (_label, startUrl) => {
+  serve(path => path === '/api/auth/start' ? Response.json({ startUrl }) : guest(path))
+  const leave = renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.requestFailed)
+  expect(leave).not.toHaveBeenCalled()
+})
+
+it('refuses an ambiguous start response without leaving', async () => {
+  serve(path => path === '/api/auth/start'
+    ? Response.json({ startUrl: 'https://app.test/login?returnTo=%2F', authorizeUrl: AUTHORIZE })
+    : guest(path))
+  const leave = renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.requestFailed)
+  expect(leave).not.toHaveBeenCalled()
+})
+
 it('reports a transport failure without leaving', async () => {
   serve(path => path === '/api/auth/start' ? Promise.reject(new TypeError('offline')) : guest(path))
   const leave = renderSignIn()

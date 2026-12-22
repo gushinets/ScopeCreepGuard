@@ -34,11 +34,6 @@ MAX_RESPONSE_BYTES = 16_384
 CODE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 RETRY_AFTER = re.compile(r"^[1-9][0-9]{0,5}$")
-REFUSALS = {
-    "backend_session_code_invalid": PortalCodeInvalid,
-    "backend_delegation_expired": PortalSessionExpired,
-    "backend_parent_authority_invalid": PortalSessionRevoked,
-}
 
 
 def pkce_challenge(verifier: str) -> str:
@@ -187,7 +182,12 @@ class PortalClient:
             if response.status_code == 200:
                 return payload
             # Only a complete identity refusal can end a recoverable session.
-            for code, refusal in REFUSALS.items():
-                if payload == {"detail": {"code": code}}:
-                    raise refusal()
+            if payload == {"detail": {"code": "backend_parent_authority_invalid"}}:
+                raise PortalSessionRevoked()
+            if payload == {"detail": {"code": "backend_delegation_expired"}}:
+                raise PortalSessionExpired()
+            if path == EXCHANGE_PATH and payload == {
+                "detail": {"code": "backend_session_code_invalid"}
+            }:
+                raise PortalCodeInvalid()
         raise PortalUnavailable(_retry_after(response))

@@ -169,6 +169,60 @@ def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(dispos
     asyncio.run(exercise())
 
 
+def test_start_moves_a_foreign_entry_host_to_the_callback_origin(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(
+            disposable_url,
+            allowed_origins=("http://127.0.0.1:3000", "http://localhost:3000"),
+            portal_callback_url="http://localhost:3000/portal-session/callback",
+        ) as (stand, client):
+            account = stand.double.account()
+            moved = await client.post(
+                "http://127.0.0.1:3000/api/auth/start",
+                json={"returnTo": "/projects/1"},
+                headers={"origin": "http://127.0.0.1:3000"},
+            )
+            # No attempt exists yet: the state could never match the callback host's cookie.
+            assert moved.status_code == 200, moved.text
+            assert moved.json() == {
+                "startUrl": "http://localhost:3000/login?returnTo=%2Fprojects%2F1"
+            }
+            assert moved.headers["cache-control"] == "no-store"
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 0
+            assert stand.double.calls == []
+
+            started = await client.post(
+                "http://localhost:3000/api/auth/start",
+                json={"returnTo": "/projects/1"},
+                headers={"origin": "http://localhost:3000"},
+            )
+            assert set(started.json()) == {"authorizeUrl"}
+
+            code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+            entered = await client.post(
+                "http://localhost:3000/api/auth/callback",
+                json={"code": code, "state": state},
+                headers={"origin": "http://localhost:3000"},
+            )
+            assert entered.status_code == 200, entered.text
+            assert entered.json()["returnTo"] == "/projects/1"
+            assert stand.double.count(EXCHANGE_PATH) == 1
+            # One jar, two hosts: the attempt belongs to the cookie the callback host sent.
+            sent = entered.request.headers["cookie"]
+            browser = next(
+                part.split("=", 1)[1]
+                for part in sent.split("; ")
+                if part.startswith("scg_browser=")
+            )
+            attempt = await stand.one("SELECT * FROM portal_login_attempts")
+            assert attempt["browser_key_hash"] == digest(browser)
+            assert attempt["return_to"] == "/projects/1"
+
+    asyncio.run(exercise())
+
+
 def test_callback_opens_a_server_session_after_exchange_and_introspection(disposable_url):
     prepare_alembic(disposable_url, target="head")
 
@@ -715,15 +769,15 @@ def test_owner_verification_refusals_deadlines_and_dependency_failures(disposabl
                 assert await stand.scalar(SESSIONS_OF, {"owner": owner_b}) == 1
                 assert (await other.get("/api/auth/me")).status_code == 200
 
-                stand.double.fail_next(
-                    INTROSPECT_PATH,
-                    status=401,
-                    payload={"detail": {"code": "backend_parent_authority_invalid"}, "extra": 1},
-                )
-                malformed = await other.get("/api/auth/me")
-                assert malformed.status_code == 503
-                assert malformed.json() == {"error": "errors.portalUnavailable"}
-                assert (await other.get("/api/auth/me")).status_code == 200
+                for payload in (
+                    {"detail": {"code": "backend_parent_authority_invalid"}, "extra": 1},
+                    {"detail": {"code": "backend_session_code_invalid"}},
+                ):
+                    stand.double.fail_next(INTROSPECT_PATH, status=401, payload=payload)
+                    malformed = await other.get("/api/auth/me")
+                    assert malformed.status_code == 503
+                    assert malformed.json() == {"error": "errors.portalUnavailable"}
+                    assert (await other.get("/api/auth/me")).status_code == 200
 
                 stand.double.fail_next(
                     INTROSPECT_PATH, status=503, code="backend_session_unavailable"

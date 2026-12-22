@@ -9258,6 +9258,20 @@
         ],
         "title": "AnalyzeResponse"
       },
+      "AuthAuthorizeResponse": {
+        "properties": {
+          "authorizeUrl": {
+            "type": "string",
+            "title": "Authorizeurl"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "authorizeUrl"
+        ],
+        "title": "AuthAuthorizeResponse"
+      },
       "AuthCallbackResponse": {
         "properties": {
           "user": {
@@ -9275,6 +9289,20 @@
         ],
         "title": "AuthCallbackResponse"
       },
+      "AuthEntryResponse": {
+        "properties": {
+          "startUrl": {
+            "type": "string",
+            "title": "Starturl"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "startUrl"
+        ],
+        "title": "AuthEntryResponse"
+      },
       "AuthResponse": {
         "properties": {
           "user": {
@@ -9288,15 +9316,13 @@
         "title": "AuthResponse"
       },
       "AuthStartResponse": {
-        "properties": {
-          "authorizeUrl": {
-            "type": "string",
-            "title": "Authorizeurl"
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/AuthAuthorizeResponse"
+          },
+          {
+            "$ref": "#/components/schemas/AuthEntryResponse"
           }
-        },
-        "type": "object",
-        "required": [
-          "authorizeUrl"
         ],
         "title": "AuthStartResponse"
       },
