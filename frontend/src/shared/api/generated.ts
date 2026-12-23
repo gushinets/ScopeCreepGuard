@@ -1208,6 +1208,19 @@ export interface components {
             /** Starturl */
             startUrl: string;
         };
+        /** AuthLogoutResponse */
+        AuthLogoutResponse: {
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /**
+             * Checksession
+             * @description A different session cookie may be active.
+             */
+            checkSession?: boolean;
+        };
         /** AuthResponse */
         AuthResponse: {
             user: components["schemas"]["UserResponse"];
@@ -2671,7 +2684,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OkResponse"];
+                    "application/json": components["schemas"]["AuthLogoutResponse"];
                 };
             };
             /** @description Bad Request */

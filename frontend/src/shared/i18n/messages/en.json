@@ -33,7 +33,9 @@
     "callbackWaiting": "Completing sign-in…",
     "callbackInvalid": "This sign-in link is no longer valid. Start a new sign-in.",
     "sessionUnavailable": "Session check unavailable",
-    "sessionChecking": "Checking your session…"
+    "sessionChecking": "Checking your session…",
+    "signedOut": "Your previous session has ended",
+    "replacementUnavailable": "We couldn’t check whether another session is active. Try again."
   },
   "projects": {
     "title": "Projects",

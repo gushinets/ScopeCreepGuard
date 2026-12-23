@@ -32,10 +32,14 @@ export function ProtectedWorkspace() {
 }
 
 export function PublicAuthLayout() {
-  const { user, phase, error } = useSession()
+  const session = useSession()
+  const { user, phase, error } = session
   const t = useTranslations()
   const location = useLocation()
   if (phase === 'checking') return <AuthShell title={t('auth.portalTitle')}><p role="status">{t('auth.sessionChecking')}</p></AuthShell>
+  if (phase === 'signedOut' && session.check) return <AuthShell title={t('auth.signedOut')}>
+    {session.check === 'pending' ? <p role="status">{t('auth.sessionChecking')}</p> : <SessionRetry />}
+  </AuthShell>
   if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
   // A retry after a failed callback must reach a new sign-in, not the previous workspace.
   if (user && !location.state?.fromPortalCallback) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
@@ -59,7 +63,8 @@ function SessionRetry({ allowSignOut = false }: { allowSignOut?: boolean }) {
     }
   }
   return <>
-    {pending ? <p role="status">{t(pending === 'logout' ? 'nav.loggingOut' : 'auth.sessionChecking')}</p> : error && <p role="alert">{t(error)}</p>}
+    {pending ? <p role="status">{t(pending === 'logout' ? 'nav.loggingOut' : 'auth.sessionChecking')}</p>
+      : <p role="alert">{t(error || 'auth.replacementUnavailable')}</p>}
     <Button type="button" disabled={pending !== null} focusableWhenDisabled onClick={() => { void run(retryLogout ? 'logout' : 'refresh') }}>
       {t('drafts.retry')}
     </Button>

@@ -371,7 +371,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OkResponse"
+                  "$ref": "#/components/schemas/AuthLogoutResponse"
                 }
               }
             }
@@ -9345,6 +9345,25 @@
           "startUrl"
         ],
         "title": "AuthEntryResponse"
+      },
+      "AuthLogoutResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "checkSession": {
+            "type": "boolean",
+            "title": "Checksession",
+            "description": "A different session cookie may be active."
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "AuthLogoutResponse"
       },
       "AuthResponse": {
         "properties": {

@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import RootModel, StrictStr
+from pydantic import Field, RootModel, StrictStr
 
 from scope_guard_api.errors import ErrorCode
 from scope_guard_api.schemas.analysis import AnalysisSnapshot
@@ -22,6 +22,12 @@ class ErrorResponse(WireModel):
 
 class OkResponse(WireModel):
     ok: Literal[True]
+
+
+class AuthLogoutResponse(OkResponse):
+    check_session: bool = Field(
+        default_factory=bool, description="A different session cookie may be active."
+    )
 
 
 class AuthAuthorizeResponse(WireModel, extra="forbid"):
@@ -110,7 +116,7 @@ RESPONSE_MODELS = {
     "POST /api/auth/start": AuthStartResponse,
     "POST /api/auth/callback": AuthCallbackResponse,
     "GET /api/auth/me": AuthResponse,
-    "POST /api/auth/logout": OkResponse,
+    "POST /api/auth/logout": AuthLogoutResponse,
     "GET /api/projects": ProjectsResponse,
     "POST /api/projects": ProjectEnvelope,
     "GET /api/projects/{id}": ProjectEnvelope,

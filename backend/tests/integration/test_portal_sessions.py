@@ -1194,6 +1194,7 @@ def test_retry_preserves_login_started_after_failure_at_same_clock_tick(
                 result = await callback()
             retry = await client.post("/api/auth/logout", headers=headers)
             assert retry.status_code == 200
+            assert retry.json() == {"ok": True, "checkSession": finish_first}
             assert "scg_session=" not in retry.headers.get("set-cookie", "")
             if not finish_first:
                 result = await callback()
@@ -1268,6 +1269,7 @@ def test_logout_retry_after_browser_restart_revokes_the_original_session(
             stand.clock.advance(delay)
             result = await client.post("/api/auth/logout", headers=headers if delay else {})
             assert result.status_code == 200
+            assert result.json() == {"ok": True, "checkSession": False}
             assert name not in client.cookies
             assert await stand.scalar(SESSIONS) == 0
             async with stand.browser(scg_session=token) as stale:
@@ -1322,7 +1324,9 @@ def test_logout_retry_and_current_sign_out_have_independent_targets(
                     failed = await client.post("/api/auth/logout", headers=retry)
                 assert failed.status_code == 503
                 assert "set-cookie" not in failed.headers
-                assert (await client.post("/api/auth/logout", headers=retry)).status_code == 200
+                completed = await client.post("/api/auth/logout", headers=retry)
+                assert completed.status_code == 200
+                assert completed.json() == {"ok": True, "checkSession": True}
                 assert client.cookies["scg_session"] == current
                 assert (await client.get("/api/auth/me")).json()["user"] == signed_in.json()["user"]
                 assert await stand.scalar(PENDING) == 1

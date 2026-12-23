@@ -38,5 +38,5 @@ it('changes interface locale without remounting or clearing editor state', async
   fireEvent.click(screen.getByText('English'))
   await screen.findByText('en')
   expect((screen.getByLabelText('editor') as HTMLInputElement).value).toBe('my newer text')
-  expect(document.documentElement.lang).toBe('en')
+  await waitFor(() => expect(document.documentElement.lang).toBe('en'))
 })
