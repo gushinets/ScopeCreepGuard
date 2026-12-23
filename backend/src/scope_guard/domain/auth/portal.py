@@ -20,8 +20,12 @@ SESSION_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
 def portal_url(value: str, *, origin_only: bool, production: bool = False) -> str:
-    url = urlsplit(value)
-    _ = url.port  # Reject malformed and out-of-range ports at configuration time.
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        # Parser errors can echo credentials or a malformed port.
+        raise ValueError("invalid_portal_url") from None
     local = url.hostname in {"localhost", "127.0.0.1", "::1"}
     if (
         url.scheme not in {"http", "https"}
@@ -29,7 +33,9 @@ def portal_url(value: str, *, origin_only: bool, production: bool = False) -> st
         or url.username is not None
         or url.password is not None
         or any(c in value for c in "?#\\")
-        or any(ord(character) < 33 for character in value)
+        or not value.isprintable()
+        or " " in value
+        or port == 0
         or (origin_only and url.path not in {"", "/"})
         or (not origin_only and not url.path.startswith("/"))
         or (url.scheme == "http" and (production or not local))

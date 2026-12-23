@@ -99,7 +99,9 @@ keys for all directions and rotation slots. For each direction put the new
 key on the receiving side first, switch the sender, verify both directions, and
 remove the previous slot from the receiver. For browser login settings, see the
 [Portal configuration in the root README](../README.md#настройки-anytoolai-payment-portal).
-Set the inbound key and permissions to enable manifest access.
+Set the inbound key and permissions to enable manifest access. With inbound
+settings, a native API launch also requires an explicit
+`SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT`. Compose supplies 2 seconds by default.
 
 Portal reads `GET /internal/v1/capability-manifest?tenant_id=anytoolai&region=ru`
 on the SCG Nginx origin. Send its inbound service Bearer and omit browser
