@@ -541,7 +541,7 @@ API/обработчиков выполните явный миграционн�
 cd backend
 uv sync --locked --all-packages --all-groups --python 3.12
 uv run python -m scope_guard.database.startup --database-url-env SCOPE_GUARD_DATABASE_URL
-uv run uvicorn scope_guard_api.main:app --host 127.0.0.1 --port 8000 --reload --loop scope_guard.database.session:event_loop
+uv run uvicorn scope_guard_api.main:app --host 127.0.0.1 --port 8000 --reload --no-access-log --loop scope_guard.database.session:event_loop
 ```
 
 Мигратор читает окружение процесса, а не `.env`. Для двух native-обработчиков

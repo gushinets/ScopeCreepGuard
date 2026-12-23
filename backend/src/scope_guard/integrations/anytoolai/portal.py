@@ -89,7 +89,8 @@ async def _read_payload(response: httpx.Response) -> dict:
     try:
         return wire.parse_object(bytes(content))
     except (ValueError, RecursionError):
-        raise PortalUnavailable(_retry_after(response)) from None
+        pass
+    raise PortalUnavailable(_retry_after(response))
 
 
 class PortalClient:
@@ -174,7 +175,8 @@ class PortalClient:
         try:
             return reader(payload, self._scope)
         except (ValueError, TypeError, KeyError, OverflowError):
-            raise PortalUnavailable() from None
+            pass
+        raise PortalUnavailable()
 
     async def _call(self, path: str, body: dict, timeout: float) -> dict:
         try:
@@ -187,16 +189,18 @@ class PortalClient:
                 finally:
                     await response.aclose()
         except (httpx.HTTPError, OSError):
-            raise PortalUnavailable() from None
-        if response.status_code == 200:
-            return payload
-        # Only a complete identity refusal can end a recoverable session.
-        if payload == {"detail": {"code": "backend_parent_authority_invalid"}}:
-            raise PortalSessionRevoked()
-        if payload == {"detail": {"code": "backend_delegation_expired"}}:
-            raise PortalSessionExpired()
-        if path == EXCHANGE_PATH and payload == {
-            "detail": {"code": "backend_session_code_invalid"}
-        }:
-            raise PortalCodeInvalid()
-        raise PortalUnavailable(_retry_after(response))
+            pass
+        else:
+            if response.status_code == 200:
+                return payload
+            # Only a complete identity refusal can end a recoverable session.
+            if payload == {"detail": {"code": "backend_parent_authority_invalid"}}:
+                raise PortalSessionRevoked()
+            if payload == {"detail": {"code": "backend_delegation_expired"}}:
+                raise PortalSessionExpired()
+            if path == EXCHANGE_PATH and payload == {
+                "detail": {"code": "backend_session_code_invalid"}
+            }:
+                raise PortalCodeInvalid()
+            raise PortalUnavailable(_retry_after(response))
+        raise PortalUnavailable()
