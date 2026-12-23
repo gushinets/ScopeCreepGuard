@@ -125,8 +125,9 @@ class Stand:
 async def portal_app(url: str, *, base_url: str = "http://test", **overrides):
     """One application over an owned database with the Portal double in its place."""
     clock = Clock()
-    double = PortalDouble(clock)
-    app = create_app(portal_settings(url, **overrides), clock=clock)
+    config = portal_settings(url, **overrides)
+    double = PortalDouble(clock, service_key=config.portal_service_key.get_secret_value())
+    app = create_app(config, clock=clock)
     await install_double(app, double)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(

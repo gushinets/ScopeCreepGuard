@@ -115,6 +115,38 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         NO_PROXY="postgres,backend,storage,localhost,127.0.0.1",
     )
     results = []
+    portal_keys = {
+        "SCOPE_GUARD_PORTAL_" + name: "synthetic-portal-" + letter * 32
+        for name, letter in (
+            ("SERVICE_KEY", "o"),
+            ("BACKEND_SERVICE_KEY", "i"),
+            ("BACKEND_PREVIOUS_SERVICE_KEY", "p"),
+        )
+    }
+
+    def verify_portal_environment(entry):
+        # Exercise all three rotation slots without changing the Portal stand's key.
+        original_key = environment[PORTAL_KEY]
+        environment.update(portal_keys)
+        try:
+            configured = config(entry)
+        finally:
+            for key in portal_keys:
+                environment.pop(key)
+            environment[PORTAL_KEY] = original_key
+        for name, definition in configured["services"].items():
+            role_environment = definition.get("environment", {})
+            if name == "backend":
+                assert all(
+                    role_environment.get(key) == value for key, value in portal_keys.items()
+                ), "A05: backend must receive the three runtime keys"
+                definition = {
+                    key: value for key, value in definition.items() if key != "environment"
+                }
+            wire = json.dumps(definition)
+            assert not any(key in wire or value in wire for key, value in portal_keys.items()), (
+                "A05: Portal credentials escaped API runtime"
+            )
 
     def run(*args, check=True, timeout=240):
         if compose_binary and args[:2] == ("docker", "compose"):
@@ -179,6 +211,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         legacy_env_discovery = compose_version == "2.24.0"
         results.append("Compose " + compose_version)
         full = config("compose.yaml")
+        verify_portal_environment("compose.yaml")
         review_flag = "SCOPE_GUARD_LLM_SEMANTIC_REVIEW_ENABLED"
         assert full["services"]["llm-worker"]["environment"][review_flag] == "false"
         for review_enabled in ("true", "false"):
@@ -387,6 +420,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         for service, definition in production["services"].items():
             if service != "backend":
                 assert PORTAL_KEY not in json.dumps(definition), service
+        verify_portal_environment("docker-compose.dokploy.yml")
         assert production["services"]["llm-worker"]["environment"][review_flag] == "false"
         environment[review_flag] = "true"
         assert (
@@ -495,6 +529,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                 environment.clear()
                 environment.update(saved)
         results.append("worker configs require only their own role settings")
+        results.append("A05: Portal keys are confined to backend runtime in local and production")
         if config_only:
             return results
 

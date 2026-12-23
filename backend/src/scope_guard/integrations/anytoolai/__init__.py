@@ -1,1 +1,1 @@
-"""AnyToolAI Payment Portal delegation V2 boundary."""
+"""Server-side Payment Portal integration."""

@@ -230,3 +230,148 @@ def test_callback_must_also_use_secure_transport(production, origin):
             allowed_origins=(origin,),
             portal_callback_url=origin + "/portal-session/callback",
         )
+
+
+@pytest.mark.parametrize("old", [None, "synthetic-previous-" + "r" * 32])
+def test_A01_portal_settings(monkeypatch, old):
+    from portal_fixture import IN, OUT, settings
+    from pydantic import SecretStr
+
+    portal = settings(
+        monkeypatch, overrides={"backend_previous_service_key": old, "backend_permissions": ""}
+    ).portal
+    assert (portal.api_url, portal.consumer_id, portal.tenant_id, portal.region) == (
+        "https://portal.example.test",
+        "scope-creep-guard",
+        "anytoolai",
+        "ru",
+    )
+    assert portal.introspect_timeout == 2
+    assert (portal.service_key, portal.backend_service_key) == (SecretStr(OUT), SecretStr(IN))
+    assert portal.backend_previous_service_key == (SecretStr(old) if old else None)
+    assert not portal.backend_permissions
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (key, None)
+        for key in (
+            "api_url",
+            "consumer_id",
+            "tenant_id",
+            "region",
+            "service_key",
+            "backend_service_key",
+            "introspect_timeout",
+        )
+    ]
+    + [("tenant_id", ""), ("region", " "), ("consumer_id", "private consumer")]
+    + [("introspect_timeout", value) for value in ("0", "-1", "NaN", "inf")],
+)
+def test_A02_invalid_portal_settings(monkeypatch, field, value):
+    from portal_fixture import IN, OUT, settings
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as error:
+        settings(monkeypatch, overrides={field: value})
+    for marker in (IN, OUT, "private consumer"):
+        assert marker not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "production", "allowed"),
+    [
+        ("https://portal.example.test", True, True),
+        ("http://127.0.0.1:8123", False, True),
+        ("http://portal.example.test", False, False),
+        ("http://127.0.0.1:8123", True, False),
+        ("https://private:credentials@portal.example.test", False, False),
+        ("https://portal.example.test/api", False, False),
+        ("https://portal.example.test?private", False, False),
+        ("https://portal.example.test#private", False, False),
+    ],
+)
+def test_A03_portal_origin(monkeypatch, url, production, allowed):
+    from portal_fixture import settings
+    from pydantic import ValidationError
+
+    if allowed:
+        assert (
+            settings(monkeypatch, overrides={"api_url": url}, production=production).portal.api_url
+            == url
+        )
+    else:
+        with pytest.raises(ValidationError) as error:
+            settings(monkeypatch, overrides={"api_url": url}, production=production)
+        assert url not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "slot", ["service_key", "backend_service_key", "backend_previous_service_key"]
+)
+def test_A04_portal_key_format(monkeypatch, slot):
+    from portal_fixture import settings
+    from pydantic import SecretStr, ValidationError
+
+    alphabet = "AZaz09._~+/-"
+    for length in (32, 256):
+        body = (alphabet * 22)[:length]
+        for padding in ("", "=", "=="):
+            value = body + padding
+            config = settings(monkeypatch, overrides={slot: value})
+            assert getattr(config.portal, slot) == SecretStr(value)
+            assert value not in repr(config)
+            assert value not in repr(config.portal)
+    for value in (
+        "x" * 31,
+        "x" * 257,
+        "x" * 32 + " ",
+        "x" * 32 + "\n",
+        "x" * 32 + "=x",
+        "x" * 32 + "===",
+    ):
+        with pytest.raises(ValidationError) as error:
+            settings(monkeypatch, overrides={slot: value})
+        assert "x" * 31 not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("slot", "direction"),
+    [
+        ("backend_service_key", "service_key"),
+        ("backend_previous_service_key", "service_key"),
+        ("backend_previous_service_key", "backend_service_key"),
+    ],
+)
+def test_A04_portal_keys_are_distinct(monkeypatch, slot, direction):
+    from portal_fixture import CONFIG, settings
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as error:
+        settings(monkeypatch, overrides={slot: CONFIG[direction]})
+    assert CONFIG[direction] not in str(error.value)
+
+
+def test_A06_scope_and_permissions_belong_to_each_configuration(monkeypatch):
+    from portal_fixture import settings
+
+    first = settings(monkeypatch).portal
+    second = settings(
+        monkeypatch,
+        overrides={
+            "tenant_id": "demo",
+            "region": "test",
+            "backend_permissions": None,
+        },
+    ).portal
+    assert (first.tenant_id, first.region, first.backend_permissions) == (
+        "anytoolai",
+        "ru",
+        frozenset({"manifest:read"}),
+    )
+    assert (second.tenant_id, second.region, second.backend_permissions) == (
+        "demo",
+        "test",
+        frozenset(),
+    )

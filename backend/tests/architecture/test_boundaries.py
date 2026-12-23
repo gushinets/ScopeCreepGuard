@@ -155,3 +155,26 @@ def test_portal_boundary_stays_server_side():
     assert not [
         name for name in imports(verified) if name.startswith(("httpx", "pydantic") + banned)
     ]
+
+
+def test_D11_single_portal_module_and_composition():
+    graph = module_graph()
+    root = "scope_guard.integrations.anytoolai"
+    route = "scope_guard_api.routes.manifest"
+    assert {
+        root + "." + name for name in ("auth", "errors", "manifest", "portal", "settings", "wire")
+    } <= graph.keys()
+    assert "scope_guard_api.dependencies" in graph[route]
+    assert "scope_guard_api.bootstrap" in graph["scope_guard_api.dependencies"]
+    assert {root + ".auth", root + ".manifest", root + ".portal"} <= set(
+        graph["scope_guard_api.bootstrap"]
+    )
+    clients = []
+    for directory in (BACKEND, API):
+        for path in directory.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            if any(
+                isinstance(node, ast.ClassDef) and node.name == "PortalClient" for node in tree.body
+            ):
+                clients.append(path)
+    assert clients == [BACKEND / "integrations/anytoolai/portal.py"]

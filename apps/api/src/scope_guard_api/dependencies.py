@@ -1,6 +1,17 @@
 from fastapi import Request
 
-from scope_guard_api import bootstrap
+import scope_guard_api.bootstrap as bootstrap
+
+
+def capability_manifest(request: Request):
+    from fastapi import HTTPException
+    from scope_guard.integrations.anytoolai.errors import ManifestRefused
+
+    try:
+        return bootstrap.capability_manifest(request)
+    except ManifestRefused as error:
+        headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else None
+        raise HTTPException(error.status, detail={"code": str(error)}, headers=headers) from None
 
 
 def auth_service(request: Request):
