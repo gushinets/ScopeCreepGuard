@@ -7,11 +7,12 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
 from pydantic_settings import BaseSettings
+
+from scope_guard.domain.auth.portal import AUTHORIZE_SUFFIX, portal_url
 
 SERVICE_KEY = r"[A-Za-z0-9._~+/-]{32,256}={0,2}"
 CONSUMER_ID = "scope-creep-guard"
@@ -25,29 +26,14 @@ class PortalSettings(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     api_url: str = Field(repr=False)
-    consumer_id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,63}$")
+    consumer_id: str
     tenant_id: str
     region: str
-    introspect_timeout: float = Field(gt=0, le=30, allow_inf_nan=False)
+    introspect_timeout: float
     service_key: SecretStr = Field(repr=False)
     backend_service_key: SecretStr = Field(repr=False)
     backend_previous_service_key: SecretStr | None = Field(default=None, repr=False)
     backend_permissions: frozenset[str] = frozenset()
-
-    @field_validator("api_url")
-    @classmethod
-    def validate_origin(cls, value: str, info: ValidationInfo) -> str:
-        try:
-            return api_origin(value, production=(info.context or {}).get("production", True))
-        except ValueError:
-            raise ValueError("invalid_portal_api_origin") from None
-
-    @field_validator("tenant_id", "region")
-    @classmethod
-    def validate_scope(cls, value: str) -> str:
-        if not value or any(char.isspace() or not char.isprintable() for char in value):
-            raise ValueError("invalid_portal_scope")
-        return value
 
     @field_validator("service_key", "backend_service_key", "backend_previous_service_key")
     @classmethod
@@ -72,33 +58,12 @@ class PortalSettings(BaseModel):
         return self
 
 
-def api_origin(value: str, *, production: bool) -> str:
-    if any(char.isspace() or not char.isprintable() for char in value) or any(
-        char in value for char in "\\?#"
-    ):
-        raise ValueError("invalid_portal_api_origin")
-    url = urlsplit(value)
-    if (
-        not url.hostname
-        or url.username is not None
-        or url.port == 0
-        or url.path not in {"", "/"}
-        or (
-            url.scheme != "https"
-            and not (
-                url.scheme == "http"
-                and not production
-                and url.hostname in {"localhost", "127.0.0.1", "::1"}
-            )
-        )
-    ):
-        raise ValueError("invalid_portal_api_origin")
-    return value.rstrip("/")
-
-
 class PortalEnvironment(BaseSettings):
     production: bool = False
     portal_api_url: str | None = Field(default=None, repr=False)
+    portal_authorize_url: str | None = None
+    portal_callback_url: str | None = None
+    portal_exchange_timeout: float = Field(default=5, gt=0, le=30, allow_inf_nan=False)
     portal_consumer_id: str | None = None
     portal_tenant_id: str | None = None
     portal_region: str | None = None
@@ -115,23 +80,47 @@ class PortalEnvironment(BaseSettings):
 
     @model_validator(mode="after")
     def configure_portal(self):
-        if all(
-            value is None
+        manifest_configured = any(
+            value is not None
             for value in (
                 self.portal_backend_service_key,
                 self.portal_backend_previous_service_key,
                 self.portal_backend_permissions,
             )
-        ):
+        )
+        configured = (
+            self.portal_api_url,
+            self.portal_authorize_url,
+            self.portal_callback_url,
+            self.portal_consumer_id,
+            self.portal_tenant_id,
+            self.portal_region,
+            self.portal_service_key,
+        )
+        if not manifest_configured and all(value is None for value in configured):
             return self
-        values = {name: getattr(self, "portal_" + name) for name in PortalSettings.model_fields}
+        if any(value is None for value in configured):
+            raise ValueError("incomplete_portal_configuration")
+        self.portal_api_url = portal_url(
+            self.portal_api_url, origin_only=True, production=self.production
+        ).rstrip("/")
+        self.portal_authorize_url = portal_url(
+            self.portal_authorize_url, origin_only=False, production=self.production
+        )
+        if not urlsplit(self.portal_authorize_url).path.endswith(AUTHORIZE_SUFFIX):
+            raise ValueError("invalid_portal_authorize_url")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", self.portal_consumer_id):
+            raise ValueError("invalid_portal_consumer_id")
+        for value in (self.portal_tenant_id, self.portal_region):
+            if not 1 <= len(value) <= 64 or not value.isprintable() or " " in value:
+                raise ValueError("invalid_portal_scope")
+        if not self.portal_service_key.get_secret_value():
+            raise ValueError("invalid_portal_service_key")
+        if not manifest_configured:
+            return self
         if "portal_introspect_timeout" not in self.model_fields_set:
-            values["introspect_timeout"] = None
-        try:
-            values["backend_permissions"] = (self.portal_backend_permissions or "").split()
-            self._portal = PortalSettings.model_validate(
-                values, context={"production": self.production}
-            )
-        except ValueError:
-            raise ValueError("invalid_or_incomplete_portal_configuration") from None
+            raise ValueError("incomplete_portal_configuration")
+        values = {name: getattr(self, "portal_" + name) for name in PortalSettings.model_fields}
+        values["backend_permissions"] = (self.portal_backend_permissions or "").split()
+        self._portal = PortalSettings.model_validate(values)
         return self
