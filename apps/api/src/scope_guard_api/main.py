@@ -26,6 +26,8 @@ from scope_guard_api.routes.evaluations import router as evaluations_router
 from scope_guard_api.routes.generation import router as generation_router
 from scope_guard_api.routes.health import router as health_router
 from scope_guard_api.routes.locale import router as locale_router
+from scope_guard_api.routes.manifest import ManifestCacheMiddleware
+from scope_guard_api.routes.manifest import router as manifest_router
 from scope_guard_api.routes.profiles import router as profiles_router
 from scope_guard_api.routes.projects import router as projects_router
 from scope_guard_api.routes.technical import router as technical_router
@@ -55,6 +57,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
     application.add_middleware(
         WorkflowBoundary, enabled=settings.workflow_v2, llm_enabled=settings.llm_workflow
     )
+    application.add_middleware(ManifestCacheMiddleware)
     application.include_router(health_router)
     application.include_router(auth_router)
     application.include_router(projects_router)
@@ -65,6 +68,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
     application.include_router(evaluations_router)
     application.include_router(workflow_router)
     application.include_router(profiles_router)
+    application.include_router(manifest_router)
 
     from scope_guard.domain.drafts.workflow import WorkflowError
     from starlette.responses import JSONResponse

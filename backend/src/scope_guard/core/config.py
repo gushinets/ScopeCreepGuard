@@ -4,12 +4,13 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 
 from scope_guard.domain.auth.portal import AUTHORIZE_SUFFIX, CALLBACK_PATH, portal_url
+from scope_guard.integrations.anytoolai.settings import PortalEnvironment
 
 
-class Settings(BaseSettings):
+class Settings(PortalEnvironment):
     model_config = SettingsConfigDict(
         env_prefix="SCOPE_GUARD_",
         env_file=".env",
@@ -35,7 +36,6 @@ class Settings(BaseSettings):
     auth_secret: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("SCOPE_GUARD_AUTH_SECRET", "AUTH_SECRET")
     )
-    production: bool = False
     workflow_v2: bool = False
     llm_workflow: bool = False
     llm_semantic_review_enabled: bool = False
@@ -86,15 +86,9 @@ class Settings(BaseSettings):
         default=None, validation_alias=AliasChoices("SCOPE_GUARD_DATABASE_URL", "DATABASE_URL")
     )
 
-    portal_api_url: str | None = None
     portal_authorize_url: str | None = None
     portal_callback_url: str | None = None
-    portal_consumer_id: str | None = None
-    portal_tenant_id: str | None = None
-    portal_region: str | None = None
-    portal_service_key: SecretStr | None = None
     portal_exchange_timeout: float = Field(default=5, gt=0, le=30, allow_inf_nan=False)
-    portal_introspect_timeout: float = Field(default=2, gt=0, le=30, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_portal(self):

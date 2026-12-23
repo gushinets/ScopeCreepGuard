@@ -2,22 +2,211 @@
 
 import argparse
 import json
-import os
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
+from portal_tls import untrusted_tls
 from verify_any641_runtime import docker
+
+MANIFEST = "/internal/v1/capability-manifest"
+MANIFEST_QUERY = "?tenant_id=anytoolai&region=ru"
+MANIFEST_IN = "synthetic-proxy-in-" + "i" * 32
+MANIFEST_OUT = "synthetic-proxy-out-" + "o" * 32
+PRIVATE_MARKER = "synthetic-proxy-private"
+PRIVATE_VALUES = (MANIFEST_IN, MANIFEST_OUT, PRIVATE_MARKER)
+
+
+def check_manifest_response(response, case):
+    assert "no-store" in response.headers.get("cache-control", ""), case
+    assert "<html" not in response.text.lower(), case
+    assert not any(name.startswith("access-control-allow-") for name in response.headers), case
+    assert not any(marker in response.text + str(response.headers) for marker in PRIVATE_VALUES), (
+        case
+    )
+    return response.json()
+
+
+def verify_manifest_proxy(client, origin, identifier, calls, image):
+    headers = {"Authorization": f"Bearer {MANIFEST_IN}"}
+    path = MANIFEST + MANIFEST_QUERY
+    before = len(calls)
+
+    def check(response, status, case):
+        assert response.status_code == status, case
+        body = check_manifest_response(response, case)
+        if status in {401, 403}:
+            assert body == {"error": "refused"}, case
+        return body
+
+    first = check(
+        client.get(
+            path,
+            headers=headers
+            | {
+                "Cookie": f"private={PRIVATE_MARKER}",
+                "X-Test": PRIVATE_MARKER,
+                "X-Forwarded-Host": PRIVATE_MARKER,
+            },
+        ),
+        200,
+        "E01/E02 valid request",
+    )
+    assert calls[-1][:2] == ("GET", path)
+    assert calls[-1][2].get_all("Authorization") == [headers["Authorization"]]
+    assert {name.lower() for name in calls[-1][2]} == {"host", "authorization"}
+    check(client.get(path), 401, "E01 no injection")
+    assert calls[-1][2].get_all("Authorization") is None
+    check(
+        client.get(path, headers={"Authorization": f"Bearer {MANIFEST_OUT}"}), 401, "E02 wrong key"
+    )
+    for query in (f"?tenant_id={PRIVATE_MARKER}&region=ru", "?tenant_id=anytoolai&region=eu"):
+        check(client.get(MANIFEST + query, headers=headers), 403, "E02 foreign scope")
+    fresh = check(client.get(path, headers=headers), 200, "E02 fresh result")
+    assert fresh["generated_at"] != first["generated_at"] and len(calls) == before + 6
+    for query in ("&tenant_id=anytoolai", "&region=ru"):
+        check(client.get(path + query, headers=headers), 400, "E03 duplicate scope")
+        assert calls[-1][1] == path + query
+    address = urlsplit(origin)
+    for first_key, second_key in (
+        (MANIFEST_IN, MANIFEST_IN),
+        (MANIFEST_IN, MANIFEST_OUT),
+        (MANIFEST_OUT, MANIFEST_IN),
+    ):
+        before = len(calls)
+        with socket.create_connection((address.hostname, address.port), timeout=5) as raw:
+            raw.sendall(
+                (
+                    f"GET {path}&private={PRIVATE_MARKER} HTTP/1.1\r\nHost: app.test\r\n"
+                    f"Authorization: Bearer {first_key}\r\nauthorization: Bearer {second_key}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode()
+            )
+            with raw.makefile("rb") as stream:
+                wire = stream.read().decode().lower()
+        assert wire.split()[1] in {"400", "401"}
+        assert "cache-control:" in wire and "no-store" in wire
+        assert not any(marker in wire for marker in ("access-control-allow-", *PRIVATE_VALUES))
+        if len(calls) != before:
+            observed = calls[-1][2].get_all("Authorization")
+            assert len(observed) > 1 or "," in observed[0], "E03 collapsed Authorization"
+    for supplied_origin in ("https://app.test", f"https://{PRIVATE_MARKER}.test"):
+        check(client.get(path, headers=headers | {"Origin": supplied_origin}), 403, "E04 Origin")
+        assert calls[-1][2].get_all("Origin") == [supplied_origin]
+    check(
+        client.options(
+            path,
+            headers={
+                "Origin": "https://app.test",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization",
+            },
+        ),
+        405,
+        "E04 preflight",
+    )
+    assert calls[-1][0] == "OPTIONS"
+    before = len(calls)
+    check(
+        client.get(path + f"&disconnect={PRIVATE_MARKER}", headers=headers), 502, "E05 connection"
+    )
+    assert len(calls) == before + 1
+    nginx = docker("exec", identifier, "nginx", "-T")
+    block = nginx.split("location = " + MANIFEST, 1)[1].split("\n    }", 1)[0]
+    for directive in (
+        "proxy_ssl_verify on",
+        "proxy_ssl_server_name on",
+        "proxy_cache off",
+        "proxy_next_upstream off",
+    ):
+        assert directive in block, "E05 " + directive
+    diagnostics = [
+        container_logs(identifier),
+        docker("inspect", identifier).encode(),
+        docker("history", "--no-trunc", image).encode(),
+        subprocess.check_output(
+            [
+                "docker",
+                "exec",
+                identifier,
+                "sh",
+                "-c",
+                "find /usr/share/nginx/html -type f -exec cat {} +",
+            ]
+        ),
+    ]
+    for data in diagnostics:
+        assert not any(
+            marker.encode() in data for marker in (*PRIVATE_VALUES, "SCOPE_GUARD_PORTAL_")
+        ), "E06: private marker appeared in diagnostics or static files"
+    before = len(calls)
+    for neighbor in ("/internal/v1/unknown", MANIFEST + "/", MANIFEST + "/other"):
+        check(client.get(neighbor, headers=headers), 404, "E07 adjacent paths")
+    assert len(calls) == before
+    return 7
+
+
+def verify_manifest_upstream_failures(image, bind_host):
+    with socket.socket() as unavailable:
+        unavailable.bind((bind_host, 0))
+        with static_image(
+            image, f"http://host.docker.internal:{unavailable.getsockname()[1]}", bind_host
+        ) as (
+            origin,
+            identifier,
+        ):
+            assert_manifest_upstream_failure(origin, identifier)
+    with tempfile.TemporaryDirectory(prefix="scg-manifest-tls-") as directory:
+        context, _ = untrusted_tls(Path(directory), "host.docker.internal")
+        with ThreadingHTTPServer((bind_host, 0), BaseHTTPRequestHandler) as peer:
+            peer.socket = context.wrap_socket(peer.socket, server_side=True)
+            thread = threading.Thread(target=peer.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with static_image(
+                    image, f"https://host.docker.internal:{peer.server_port}", bind_host
+                ) as (
+                    origin,
+                    identifier,
+                ):
+                    assert_manifest_upstream_failure(origin, identifier)
+            finally:
+                peer.shutdown()
+                thread.join(timeout=5)
+
+
+def assert_manifest_upstream_failure(origin, identifier):
+    with httpx.Client(base_url=origin, trust_env=False) as client:
+        response = client.get(
+            MANIFEST + MANIFEST_QUERY + f"&private={PRIVATE_MARKER}",
+            headers={"Authorization": f"Bearer {MANIFEST_IN}"},
+        )
+        assert 500 <= response.status_code < 600
+        check_manifest_response(response, "E05/E06 upstream unavailable")
+        logs = container_logs(identifier)
+        assert not any(marker.encode() in logs for marker in PRIVATE_VALUES)
+
+
+def container_logs(identifier):
+    return subprocess.check_output(["docker", "logs", identifier], stderr=subprocess.STDOUT)
 
 
 @contextmanager
-def static_image(image, upstream, edge=""):
+def static_image(image, upstream, bind_host, edge=""):
     token = uuid4().hex
+    # Docker Desktop already routes this name to the host's loopback.
+    host_mapping = (
+        [] if bind_host == "127.0.0.1" else ["--add-host", f"host.docker.internal:{bind_host}"]
+    )
     identifier = docker(
         "run",
         "--rm",
@@ -28,7 +217,7 @@ def static_image(image, upstream, edge=""):
         "SCOPE_GUARD_API_ORIGIN=" + upstream,
         "-e",
         "SCOPE_GUARD_EDGE_PROXY_CIDRS=" + edge,
-        *([] if os.name == "nt" else ["--add-host", "host.docker.internal:host-gateway"]),
+        *host_mapping,
         "-p",
         "127.0.0.1::3000",
         image,
@@ -64,7 +253,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="scope-guard-react-migration:check")
     args = parser.parse_args()
+    bind_host = "127.0.0.1"
+    if docker("info", "--format", "{{.OperatingSystem}}") != "Docker Desktop":
+        configurations = json.loads(
+            docker("network", "inspect", "bridge", "--format", "{{json .IPAM.Config}}")
+        )
+        bind_host = next(
+            config["Gateway"]
+            for config in configurations
+            if config.get("Gateway") and ip_address(config["Gateway"]).version == 4
+        )
     calls = []
+    manifest_calls = []
     cancel_started = threading.Event()
     cancelled = threading.Event()
 
@@ -84,7 +284,39 @@ def main():
         def do_DELETE(self):
             self.do_POST()
 
+        def do_OPTIONS(self):
+            self.do_POST()
+
         def do_POST(self):
+            if urlsplit(self.path).path == MANIFEST:
+                manifest_calls.append((self.command, self.path, self.headers))
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if "disconnect" in query:
+                    return
+                if self.command != "GET":
+                    status = 405
+                elif self.headers.get_all("Authorization") != [f"Bearer {MANIFEST_IN}"]:
+                    status = 401
+                elif any(len(query.get(field, [])) != 1 for field in ("tenant_id", "region")):
+                    status = 400
+                elif self.headers.get_all("Origin") or query != {
+                    "tenant_id": ["anytoolai"],
+                    "region": ["ru"],
+                }:
+                    status = 403
+                else:
+                    status = 200
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {"generated_at": len(manifest_calls)}
+                        if status == 200
+                        else {"error": "refused"}
+                    ).encode()
+                )
+                return
             if self.path == "/api/cancel":
                 cancel_started.set()
                 self.connection.settimeout(5)
@@ -134,16 +366,22 @@ def main():
                 else b'{"error":"errors.requestFailed"}'
             )
 
-    server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+    server = ThreadingHTTPServer((bind_host, 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     checks = 0
     try:
-        with static_image(args.image, "http://host.docker.internal:" + str(server.server_port)) as (
+        with static_image(
+            args.image, f"http://host.docker.internal:{server.server_port}", bind_host
+        ) as (
             origin,
             identifier,
         ):
             with httpx.Client(base_url=origin, trust_env=False, follow_redirects=False) as client:
+                checks += verify_manifest_proxy(
+                    client, origin, identifier, manifest_calls, args.image
+                )
+                assert not calls, "E07 unexpected forwarding outside the exact manifest path"
                 for path in [
                     "/",
                     "/login",
@@ -168,6 +406,7 @@ def main():
                 for method, path in [
                     ("GET", "/api"),
                     ("GET", "/api/unknown"),
+                    ("GET", "/api" + MANIFEST),
                     ("POST", "/api/v2/projects?keep=yes"),
                     ("PUT", "/api/v2/drafts/id"),
                     ("PATCH", "/api/projects/id"),
@@ -184,7 +423,9 @@ def main():
                             "Content-Type": "application/json",
                             "X-Request-ID": "correlation",
                             "Idempotency-Key": "same-key",
-                            "Authorization": "ignored",
+                            "Authorization": f"Bearer {MANIFEST_IN}"
+                            if path == "/api" + MANIFEST
+                            else "ignored",
                             "X-Forwarded-Host": "evil.test",
                             "X-Forwarded-For": "203.0.113.99",
                             "X-Scope-Guard-Client-IP": "198.51.100.99",
@@ -260,7 +501,10 @@ def main():
         # The host acts as an explicitly trusted edge for this separate instance.
         # Nginx must choose the last untrusted hop, never the caller's first entry.
         with static_image(
-            args.image, "http://host.docker.internal:" + str(server.server_port), edge=real_peer
+            args.image,
+            f"http://host.docker.internal:{server.server_port}",
+            bind_host,
+            edge=real_peer,
         ) as (origin, _):
             with httpx.Client(base_url=origin, trust_env=False) as client:
                 client.get(
@@ -273,6 +517,7 @@ def main():
                 assert calls[-1][2]["X-Scope-Guard-Client-IP"] == "198.51.100.7"
                 assert "X-Forwarded-For" not in calls[-1][2]
                 checks += 1
+        verify_manifest_upstream_failures(args.image, bind_host)
     finally:
         server.shutdown()
         server.server_close()
