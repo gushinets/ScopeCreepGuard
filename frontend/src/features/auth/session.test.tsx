@@ -130,7 +130,7 @@ it.each(['network', 'server'])('pins logout to the original session across a %s 
     attempts.push(new Headers(init?.headers).get('X-SCG-Logout-Target'))
     if (attempts.length === 1 && failure === 'server') return Response.json({ error: 'errors.requestFailed' }, { status: 503, headers })
     if (attempts.length < 3) throw new TypeError('network')
-    return Response.json({ ok: true })
+    return Response.json({ ok: true, checkSession: true })
   }))
   renderSession()
   await screen.findByText('A')

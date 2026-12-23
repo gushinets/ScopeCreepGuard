@@ -24,10 +24,10 @@ from starlette.responses import JSONResponse
 
 from scope_guard_api.contracts import (
     AuthCallbackResponse,
+    AuthLogoutResponse,
     AuthResponse,
     AuthStartResponse,
     ErrorResponse,
-    OkResponse,
 )
 from scope_guard_api.dependencies import auth_service
 from scope_guard_api.errors import ApiError, ErrorCode, read_json_object
@@ -216,7 +216,7 @@ def retry_session(
 
 @router.post(
     "/logout",
-    response_model=OkResponse,
+    response_model=AuthLogoutResponse,
     responses={503: {"model": ErrorResponse, **TARGET_RESPONSE}},
     openapi_extra={
         "parameters": [
@@ -249,7 +249,9 @@ async def logout(request: Request, service: AuthDependency):
             await service.retry_logout(*original)
         except Exception:
             return JSONResponse({"error": ErrorCode.request_failed.value}, 503, headers=NO_STORE)
-        response = JSONResponse({"ok": True}, headers=NO_STORE)
+        # A different cookie warrants a check, but only /me can identify its owner.
+        check_session = bool(token and SESSION_TOKEN.fullmatch(token))
+        response = JSONResponse({"ok": True, "checkSession": check_session}, headers=NO_STORE)
         response.delete_cookie(
             LOGOUT_RETRY + target,
             path=LOGOUT_PATH,

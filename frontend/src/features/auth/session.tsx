@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { apiFetch, apiJson, ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
+import type { components } from '@/shared/api/generated'
 import { sessionEpoch } from '@/shared/api/session-epoch'
 import { featureContext } from '@/shared/ui/feature-context'
 import { withBrowserIdentity } from '@/shared/storage/browser-bootstrap'
@@ -17,9 +18,7 @@ export async function sessionResponse<T extends { user: AuthUser }>(path: string
   return result
 }
 
-type SessionState = {
-  user: AuthUser | null
-  phase: Session['phase']
+type SessionState = Session & {
   error: ErrorCode | ''
   refresh: () => Promise<AuthUser | null>
   authenticated: (user: AuthUser) => void
@@ -29,7 +28,7 @@ export const [SessionContext, useSession] = featureContext<SessionState>('Sessio
 
 type Session =
   | { phase: 'ready'; user: AuthUser | null }
-  | { phase: 'signedOut'; user: null }
+  | { phase: 'signedOut'; user: null; check?: 'pending' | 'failed' }
   | { phase: 'checking' | 'unavailable' | 'suspended'; user: AuthUser | null; target?: string }
   | { phase: 'logoutFailed'; user: null; target?: string }
 
@@ -39,7 +38,7 @@ function logoutTarget(state: Session) {
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<Session>({ phase: 'checking', user: null })
-  const { user, phase } = state
+  const { phase } = state
   const logoutFailed = phase === 'logoutFailed'
   const error = logoutFailed ? (state.target ? ERROR_CODES.logoutFailed : ERROR_CODES.logoutUnconfirmed)
     : phase === 'unavailable' || phase === 'suspended' ? ERROR_CODES.authServiceUnavailable : ''
@@ -50,7 +49,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
     pending.current = null
     rejected.current = false
-    setState(next)
+    // A guest response confirms the exit. Only a verified new identity supersedes it.
+    setState(previous => previous.phase === 'signedOut' && next.phase === 'ready' && !next.user
+      ? { phase: 'signedOut', user: null } : next)
   }, [])
   const adopt = useCallback((identity: AuthUser | null) => replace({ phase: 'ready', user: identity }), [replace])
   const refresh = useCallback(() => {
@@ -82,7 +83,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const current = sessionEpoch.target()
         if (target && current && target !== current) sessionEpoch.suspend()
         const phase = sessionEpoch.requestSignal().aborted ? 'suspended' : 'unavailable'
-        setState(previous => ({ phase, user: previous.user, target: logoutTarget(previous) ?? target }))
+        setState(previous => previous.phase === 'signedOut'
+          ? { ...previous, check: 'failed' }
+          : { phase, user: previous.user, target: logoutTarget(previous) ?? target })
       }
       return null
     }).finally(() => { if (pending.current === task) pending.current = null })
@@ -98,7 +101,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       rejected.current ||= refused
       sessionEpoch.suspend()
       pending.current = null
-      setState(previous => ({ phase: 'checking', user: previous.user, target: logoutTarget(previous) }))
+      setState(previous => previous.phase === 'signedOut'
+        ? { ...previous, check: 'pending' }
+        : { phase: 'checking', user: previous.user, target: logoutTarget(previous) })
       void refresh()
     }
     const restored = (event: PageTransitionEvent) => {
@@ -119,7 +124,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [refresh, logoutFailed])
   async function logout() {
-    if (signingOut.current) return
+    if (signingOut.current || phase === 'signedOut') return
     const target = logoutTarget(state)
     if (logoutFailed && !target) {
       await refresh()
@@ -127,22 +132,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
     signingOut.current = true
     try {
-      await apiJson('/api/auth/logout', {
+      const answer = await apiJson<components['schemas']['AuthLogoutResponse']>('/api/auth/logout', {
         method: 'POST',
         headers: target ? { [targetHeader]: target } : undefined,
       })
-      if (!logoutFailed) return replace({ phase: 'signedOut', user: null })
+      if (answer?.ok !== true) throw new ApiClientError(ERROR_CODES.requestFailed, 0)
+      if (answer.checkSession !== true) return replace({ phase: 'signedOut', user: null })
+      replace({ phase: 'signedOut', user: null, check: 'pending' })
     } catch (failure) {
       const response = failure instanceof ApiClientError ? failure : null
       if (response?.status !== 400 && response?.status !== 401) {
         return replace({ phase: 'logoutFailed', user: null, target: target ?? response?.headers.get(targetHeader) ?? undefined })
       }
+      replace({ phase: 'checking', user: null })
     } finally {
       signingOut.current = false
     }
-    // A scoped retry or an expired selector says nothing about the current cookie.
-    replace({ phase: 'checking', user: null })
     await refresh()
   }
-  return <SessionContext.Provider value={{ user, phase, error, refresh, authenticated: adopt, logout }}>{children}</SessionContext.Provider>
+  return <SessionContext.Provider value={{ ...state, error, refresh, authenticated: adopt, logout }}>{children}</SessionContext.Provider>
 }

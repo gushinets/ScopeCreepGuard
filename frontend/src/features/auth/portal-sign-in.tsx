@@ -8,6 +8,7 @@ import { publicDestination } from '@/shared/config/navigation'
 import { Button } from '@/shared/ui/button'
 import { AuthShell } from './auth-shell'
 import { authorizePage, entryPage } from './portal'
+import { useSession } from './session'
 
 type Status = 'idle' | 'waiting' | 'failed'
 
@@ -18,6 +19,7 @@ const leaveForPortal = (url: string) => {
 /** The single keyboard-accessible entry: one same-origin start request, then the Portal. */
 export function PortalSignIn({ leave = leaveForPortal }: { leave?: (url: string) => void }) {
   const { state: navigationState } = useLocation()
+  const { phase } = useSession()
   const [params] = useSearchParams()
   const t = useTranslations()
   const [status, setStatus] = useState<Status>('idle')
@@ -50,7 +52,7 @@ export function PortalSignIn({ leave = leaveForPortal }: { leave?: (url: string)
     }
   }
   return (
-    <AuthShell title={t('auth.portalTitle')}>
+    <AuthShell title={t(phase === 'signedOut' ? 'auth.signedOut' : 'auth.portalTitle')}>
       <p>{t('auth.portalDescription')}</p>
       {status === 'waiting' && <p role="status">{t('auth.portalWaiting')}</p>}
       {status === 'failed' && <p role="alert">{t(error || ERROR_CODES.requestFailed)}</p>}
