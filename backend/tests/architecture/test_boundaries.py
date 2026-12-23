@@ -158,6 +158,9 @@ def test_portal_boundary_stays_server_side():
 
 
 def test_D11_single_portal_module_and_composition():
+    from scope_guard.core.config import Settings
+    from scope_guard.integrations.anytoolai.settings import PortalEnvironment
+
     graph = module_graph()
     root = "scope_guard.integrations.anytoolai"
     route = "scope_guard_api.routes.manifest"
@@ -178,3 +181,6 @@ def test_D11_single_portal_module_and_composition():
             ):
                 clients.append(path)
     assert clients == [BACKEND / "integrations/anytoolai/portal.py"]
+    assert {name for name in Settings.model_fields if name.startswith("portal_")} <= set(
+        PortalEnvironment.model_fields
+    )

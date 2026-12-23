@@ -357,6 +357,11 @@ docker compose --env-file ../.env up -d --build
 `SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT` (по умолчанию 2).
 Допустимы значения больше 0 и до 30 включительно.
 
+Для публикации [Capability Manifest V1](backend/README.md#anytoolai-payment-portal)
+дополнительно задайте входящий ключ и разрешение `manifest:read`.
+При запуске API напрямую укажите `SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT`
+явно. В Compose значение по умолчанию передаётся автоматически.
+
 Все семь настроек таблицы обязательны для `backend`: неполная конфигурация отклоняется
 при старте. Передавайте их через окружение подстановки Compose (экспорт в
 оболочке или явный `--env-file`), а не через общий `.env`: оба обработчика

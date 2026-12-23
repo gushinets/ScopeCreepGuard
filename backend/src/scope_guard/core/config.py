@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from scope_guard.domain.auth.portal import AUTHORIZE_SUFFIX, CALLBACK_PATH, portal_url
+from scope_guard.domain.auth.portal import CALLBACK_PATH, portal_url
 from scope_guard.integrations.anytoolai.settings import PortalEnvironment
 
 
@@ -86,33 +86,10 @@ class Settings(PortalEnvironment):
         default=None, validation_alias=AliasChoices("SCOPE_GUARD_DATABASE_URL", "DATABASE_URL")
     )
 
-    portal_authorize_url: str | None = None
-    portal_callback_url: str | None = None
-    portal_exchange_timeout: float = Field(default=5, gt=0, le=30, allow_inf_nan=False)
-
     @model_validator(mode="after")
     def validate_portal(self):
-        configured = (
-            self.portal_api_url,
-            self.portal_authorize_url,
-            self.portal_callback_url,
-            self.portal_consumer_id,
-            self.portal_tenant_id,
-            self.portal_region,
-            self.portal_service_key,
-        )
-        if all(value is None for value in configured):
+        if self.portal_api_url is None:
             return self
-        if any(value is None for value in configured):
-            raise ValueError("incomplete_portal_configuration")
-        self.portal_api_url = portal_url(
-            self.portal_api_url, origin_only=True, production=self.production
-        ).rstrip("/")
-        self.portal_authorize_url = portal_url(
-            self.portal_authorize_url, origin_only=False, production=self.production
-        )
-        if not urlsplit(self.portal_authorize_url).path.endswith(AUTHORIZE_SUFFIX):
-            raise ValueError("invalid_portal_authorize_url")
         # The Portal redirects only to this fixed callback, so it must be the
         # product's own page on an origin that already admits browser requests.
         if self.portal_callback_url not in {
@@ -120,13 +97,6 @@ class Settings(PortalEnvironment):
         }:
             raise ValueError("invalid_portal_callback_url")
         portal_url(self.portal_callback_url, origin_only=False, production=self.production)
-        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", self.portal_consumer_id):
-            raise ValueError("invalid_portal_consumer_id")
-        for value in (self.portal_tenant_id, self.portal_region):
-            if not re.fullmatch(r"[^\s\x00-\x1f\x7f]{1,64}", value):
-                raise ValueError("invalid_portal_scope")
-        if not self.portal_service_key.get_secret_value():
-            raise ValueError("invalid_portal_service_key")
         if not self.auth_secret:
             raise ValueError("AUTH_SECRET must be set when Portal is configured")
         return self
