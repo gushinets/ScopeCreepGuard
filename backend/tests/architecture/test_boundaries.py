@@ -155,3 +155,15 @@ def test_portal_boundary_stays_server_side():
     assert not [
         name for name in imports(verified) if name.startswith(("httpx", "pydantic") + banned)
     ]
+
+
+def test_only_the_anytoolai_adapter_imports_the_public_sdk():
+    adapter = "scope_guard.integrations.anytoolai.portal"
+    graph = module_graph()
+    uses_sdk = {
+        module: [name for name in dependencies if name.startswith("payments_portal_sdk")]
+        for module, dependencies in graph.items()
+        if any(name.startswith("payments_portal_sdk") for name in dependencies)
+    }
+    assert uses_sdk == {adapter: ["payments_portal_sdk"]}
+    assert "scope_guard.integrations.anytoolai.wire" not in graph

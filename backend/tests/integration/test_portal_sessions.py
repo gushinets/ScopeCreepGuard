@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
 import httpx
+import payments_portal_sdk as sdk
 import pytest
 from integration.support import prepare_alembic
 from portal_double import (
@@ -18,13 +19,15 @@ from portal_double import (
     REGION,
     SERVICE_KEY,
     TENANT_ID,
+    PortalDouble,
+    pkce_challenge,
 )
-from portal_stand import START, portal_app
+from portal_stand import START, Clock, portal_app, portal_settings, sign_in
+from scope_guard_api.main import create_app
 
 from scope_guard.database.repositories.portal_sessions import ATTEMPT_TTL, PortalSessions, digest
 from scope_guard.database.repositories.profiles import Profiles
 from scope_guard.database.schema_verification import SchemaCompatibilityError
-from scope_guard.integrations.anytoolai.portal import pkce_challenge
 
 pytestmark = pytest.mark.integration
 
@@ -74,6 +77,55 @@ def test_configured_portal_refuses_the_previous_schema_at_startup(disposable_url
         with pytest.raises(SchemaCompatibilityError):
             async with portal_app(disposable_url, workflow_v2=True, llm_workflow=llm_workflow):
                 pytest.fail("Started the Portal API without the Portal tables")
+
+    asyncio.run(exercise())
+
+
+def test_application_shutdown_awaits_the_sdk_transport(disposable_url, monkeypatch):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        clock = Clock()
+        double = PortalDouble(clock)
+        closing, release_close = asyncio.Event(), asyncio.Event()
+        closed = []
+
+        class Transport(httpx.MockTransport):
+            async def aclose(self):
+                closing.set()
+                await release_close.wait()
+                closed.append(self)
+
+        transport = Transport(double.handle)
+        monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **options: transport)
+        sdk_close = sdk.PortalClient.aclose
+        clients = []
+
+        async def observe(client):
+            clients.append(client)
+            await sdk_close(client)
+
+        monkeypatch.setattr(sdk.PortalClient, "aclose", observe)
+        app = create_app(portal_settings(disposable_url), clock=clock)
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as browser:
+                await sign_in(browser, double, double.account())
+                assert (await browser.get("/api/auth/me")).status_code == 200
+        finally:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                shutdown = tasks.create_task(lifespan.__aexit__(None, None, None))
+                await closing.wait()
+                try:
+                    assert not shutdown.done()
+                    assert len(clients) == 1
+                finally:
+                    release_close.set()
+        assert closed == [transport]
+        assert double.paths() == [EXCHANGE_PATH, INTROSPECT_PATH, INTROSPECT_PATH]
 
     asyncio.run(exercise())
 
@@ -646,8 +698,16 @@ def test_attempt_is_spent_and_committed_before_the_portal_call(disposable_url):
     asyncio.run(exercise())
 
 
-def test_callback_fails_closed_on_every_portal_refusal(disposable_url):
+def test_callback_fails_closed_on_every_portal_refusal(disposable_url, monkeypatch):
     prepare_alembic(disposable_url, target="head")
+    sdk_exchanges = []
+    sdk_exchange = sdk.PortalClient.exchange
+
+    async def observe(client, code, code_verifier):
+        sdk_exchanges.append(code)
+        return await sdk_exchange(client, code, code_verifier)
+
+    monkeypatch.setattr(sdk.PortalClient, "exchange", observe)
 
     async def exercise():
         async with portal_app(disposable_url) as (stand, client):
@@ -780,6 +840,7 @@ def test_callback_fails_closed_on_every_portal_refusal(disposable_url):
                 assert await stand.scalar(SESSIONS) == 0
 
             exchanges = stand.double.count(EXCHANGE_PATH)
+            sdk_exchanges.clear()
             tokens = len(stand.double.tokens)
             stand.double.fail_next(
                 EXCHANGE_PATH, error=httpx.ReadTimeout("lost response"), after_effects=True
@@ -792,7 +853,11 @@ def test_callback_fails_closed_on_every_portal_refusal(disposable_url):
             assert len(stand.double.tokens) == tokens + 1
             retry = await callback(code, state)
             assert retry.status_code == 401
+            assert retry.json() == {"error": "errors.portalLoginInvalid"}
             assert stand.double.count(EXCHANGE_PATH) == exchanges + 1
+            assert sdk_exchanges == [code]
+            assert await stand.scalar("SELECT count(*) FROM users") == 0
+            assert await stand.scalar(SESSIONS) == 0
 
             await stand.execute(
                 "CREATE FUNCTION reject_profile() RETURNS trigger LANGUAGE plpgsql AS $$ "
@@ -909,6 +974,63 @@ def test_every_protected_request_introspects_and_isolates_owners(disposable_url)
                 assert relogin.json()["user"]["id"] == str(owner_a)
                 assert await stand.scalar("SELECT count(*) FROM users") == 2
                 stand.double.assert_server_side()
+
+    asyncio.run(exercise())
+
+
+def test_concurrent_introspection_failures_keep_their_own_retry_after(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with (
+            portal_app(disposable_url) as (stand, alice),
+            stand.browser() as bob,
+        ):
+            assert (await stand.login(alice, stand.double.account())).status_code == 200
+            assert (await stand.login(bob, stand.double.account())).status_code == 200
+            first_arrived, second_arrived, release_first = (
+                asyncio.Event(),
+                asyncio.Event(),
+                asyncio.Event(),
+            )
+            introspections = stand.double.count(INTROSPECT_PATH)
+
+            async def delay(path):
+                assert path == INTROSPECT_PATH
+                if stand.double.count(path) == introspections + 1:
+                    first_arrived.set()
+                    await release_first.wait()
+                else:
+                    second_arrived.set()
+
+            stand.double.on_request = delay
+            for status, retry_after in [(429, 17), (503, None), (503, None)]:
+                stand.double.fail_next(
+                    INTROSPECT_PATH,
+                    status=status,
+                    code="backend_session_unavailable",
+                    retry_after=retry_after,
+                )
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                first = tasks.create_task(alice.get("/api/auth/me"))
+                await first_arrived.wait()
+                second = tasks.create_task(bob.get("/api/auth/me"))
+                await second_arrived.wait()
+                responses = [await second]
+                release_first.set()
+                responses.append(await first)
+            stand.double.on_request = None
+            responses.append(await alice.get("/api/auth/me"))
+            for response in responses:
+                assert response.status_code == 503
+                assert response.json() == {"error": "errors.portalUnavailable"}
+            assert [response.headers.get("retry-after") for response in responses] == [
+                "17",
+                None,
+                None,
+            ]
+            assert (await alice.get("/api/auth/me")).status_code == 200
+            assert (await bob.get("/api/auth/me")).status_code == 200
 
     asyncio.run(exercise())
 
