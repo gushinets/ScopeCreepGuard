@@ -41,3 +41,23 @@ The application images used tag `dev1058-f02-29c5ba0-15088326` and the SCG revis
 | Private storage, Compose smoke | `sha256:f07c0d19f957a60732907cc895166d342f3659e809bbc1f3131ae6bf1c86f321` |
 | Private storage, browser tests | `sha256:c726c92b5a49c97fd590c95ad08c710e4bf4b0c37ac727e43ce24902a49c5442` |
 | Private storage, final backend suite | `sha256:5aa1741ee5894e2253d017db047bf1a594dc987374b1a6c8808bbae3f0d21f3e` |
+
+## A02 and A03 diagnostic checks
+
+SCG revision `f5bacaa34aa6de8ee161789dd479d52bb10b4e87` with changes to `Settings` and its tests produced SHA-256 `dc71b1ecd9ba1b28183b42d71ff455e96668d46914046a497521389496537129` for `git diff --binary -- backend`. The Portal checkout and PostgreSQL image were unchanged.
+
+Before the fix, a missing tenant or an API URL with credentials exposed the input dictionary through both structured error formats. After the fix, all 18 service-only cases across environment variables, dotenv and constructor arguments rejected the invalid configuration with the original reason and no input values. The checks covered both rotation states. A separate A01–A04 run inside the backend image with networking disabled found no keys or URL credentials in text, `repr`, `errors()` or `json()`.
+
+The rerun passed 1,351 backend tests with PostgreSQL required, 513 frontend tests, 20 HTTP contract tests, 15 CI tests, 191 focused Portal tests and both browser journeys. The contract, proxy, worker, Compose, PDF, build and static checks passed. The Portal test server and registration limits described above still apply.
+
+The application and gateway images used tag `dev1058-a02-f5bacaa-18692464` and the SCG revision label above. Private storage had no revision label.
+
+| Image or fixture | Image ID |
+| --- | --- |
+| Backend | `sha256:6eeb31fa973eba7e783ff15cf2df9527787c0b1d971a1e86b6dfa7ef6875087f` |
+| Worker | `sha256:3b9ff97eedbe2d1f6317d7675c3b5db207377a0a649775ed6572233ab1defb81` |
+| Frontend | `sha256:273ab35dfbec277b727e66c9dfc12fdc62ce6f32ebf095f6b99b945a2b978d64` |
+| Gateway checks, backend | `sha256:ca0c2225e8de7cc987f7458d75d87c937d1e4cdad7add333a638e68fca629aca` |
+| Gateway checks, frontend | `sha256:220ca8a3ca7dd3e05047cab6325520a506a477b963e15e6b778e4bd7e2085673` |
+| Private storage, Compose and browser tests | `sha256:a96c0691b5251f6ec67523cf534ea94d0730092ede56f4da54c9351f9427a408` |
+| Private storage, backend suite | `sha256:3c4dd12041b3e7fc1e216ad4ec24e22bd8c5a425a4fa3d17f0faf8db051ce5f6` |
