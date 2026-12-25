@@ -1,12 +1,9 @@
 """Verify the documented SCG integration against a local Payment Portal checkout."""
 
 import argparse
-import asyncio
 import json
 import subprocess
 from pathlib import Path
-
-import httpx
 
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE_REVISION = "c25616d083a73618fb163900f76904bd30fce0d4"
@@ -42,7 +39,7 @@ def verify_runbook():
         "C13",
         "C17",
     ):
-        assert phrase in documentation, "F03 missing runbook evidence: " + phrase
+        assert phrase in documentation, "Missing runbook text: " + phrase
 
 
 def verify_docs(checkout):
@@ -80,7 +77,8 @@ def verify_docs(checkout):
         assert f"| {field} | `{value}` |" in documentation
 
 
-async def fetch_scg():
+def fetch_scg():
+    from fastapi.testclient import TestClient
     from scope_guard_api.main import create_app
 
     from scope_guard.core.config import Settings
@@ -89,10 +87,6 @@ async def fetch_scg():
     config = Settings(
         _env_file=None,
         portal_api_url="https://portal.example.test",
-        portal_authorize_url="https://portal.example.test/ru/backend/authorize",
-        portal_callback_url="https://scg.example.test/portal-session/callback",
-        allowed_origins=("https://scg.example.test",),
-        auth_secret="synthetic-browser-signing-key",
         portal_consumer_id="scope-creep-guard",
         portal_tenant_id="anytoolai",
         portal_region="ru",
@@ -101,10 +95,8 @@ async def fetch_scg():
         portal_service_key="test-outgoing-" + "o" * 32,
         portal_backend_service_key=incoming,
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app(config)), base_url="http://scg"
-    ) as client:
-        response = await client.get(
+    with TestClient(create_app(config)) as client:
+        response = client.get(
             "/internal/v1/capability-manifest",
             params={"tenant_id": "anytoolai", "region": "ru"},
             headers={"Authorization": f"Bearer {incoming}"},
@@ -174,7 +166,7 @@ def main():
         verify_docs(checkout)
         print("F01 passed")
     if args.case in {"F02", "all"}:
-        payload = asyncio.run(fetch_scg())
+        payload = fetch_scg()
         subprocess.run(
             [str(checkout / ".venv/bin/python"), "-c", PORTAL_TEST],
             input=json.dumps(payload),
@@ -186,7 +178,7 @@ def main():
         print("F02 passed")
     if args.case in {"F03", "all"}:
         verify_runbook()
-        print("F03 passed")
+        print("Runbook text check passed. Review the recorded verification results for F03.")
 
 
 if __name__ == "__main__":

@@ -237,9 +237,19 @@ def test_A01_portal_settings(monkeypatch, old):
     from portal_fixture import IN, OUT, settings
     from pydantic import SecretStr
 
-    portal = settings(
-        monkeypatch, overrides={"backend_previous_service_key": old, "backend_permissions": ""}
-    ).portal
+    config = settings(
+        monkeypatch,
+        overrides={
+            "authorize_url": None,
+            "callback_url": None,
+            "backend_previous_service_key": old,
+            "backend_permissions": "",
+        },
+        allowed_origins=(),
+        auth_secret=None,
+    )
+    portal = config.portal
+    assert portal is not None
     assert (portal.api_url, portal.consumer_id, portal.tenant_id, portal.region) == (
         "https://portal.example.test",
         "scope-creep-guard",

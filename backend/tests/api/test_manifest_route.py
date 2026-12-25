@@ -23,8 +23,6 @@ def stand(monkeypatch):
         config = settings(
             monkeypatch,
             overrides=overrides,
-            allowed_origins=(UI_ORIGIN,),
-            auth_secret="test-browser-key",
             **options,
         )
         app = create_app(config)
@@ -69,10 +67,18 @@ def request(client, caplog, status, *, query=QUERY, headers=None, method="GET"):
 def test_D01_manifest_uses_composition_without_portal_or_database(
     stand, monkeypatch, caplog, workflow, tenant, region
 ):
-    _, client = stand({"tenant_id": tenant, "region": region}, workflow_v2=workflow)
+    app, client = stand(
+        {"tenant_id": tenant, "region": region, "authorize_url": None, "callback_url": None},
+        workflow_v2=workflow,
+        database_url=None,
+        auth_secret=None,
+    )
     authorize = Mock(wraps=bootstrap.authorize_manifest)
     monkeypatch.setattr(bootstrap, "authorize_manifest", authorize)
-    response = request(client, caplog, 200, query=f"?tenant_id={tenant}&region={region}")
+    with client:
+        assert app.state.database is None
+        assert app.state.portal is None
+        response = request(client, caplog, 200, query=f"?tenant_id={tenant}&region={region}")
     assert response.headers["content-type"] == "application/json"
     payload = response.json()
     assert set(payload) == {
@@ -100,6 +106,13 @@ def test_D01_manifest_uses_composition_without_portal_or_database(
         }
     ]
     authorize.assert_called_once()
+
+
+def test_browser_login_still_requires_database_at_startup(stand):
+    _, client = stand(database_url=None)
+    with pytest.raises(RuntimeError, match="Portal and LLM workflows require a database"):
+        with client:
+            pytest.fail("Browser login started without a database")
 
 
 @pytest.mark.parametrize(
