@@ -88,27 +88,32 @@ class PortalEnvironment(BaseSettings):
                 self.portal_backend_permissions,
             )
         )
-        configured = (
+        authorize_url, callback_url = self.portal_authorize_url, self.portal_callback_url
+        login_configured = authorize_url is not None or callback_url is not None
+        shared = (
             self.portal_api_url,
-            self.portal_authorize_url,
-            self.portal_callback_url,
             self.portal_consumer_id,
             self.portal_tenant_id,
             self.portal_region,
             self.portal_service_key,
         )
-        if not manifest_configured and all(value is None for value in configured):
-            return self
-        if any(value is None for value in configured):
+        if not (manifest_configured or login_configured):
+            if all(value is None for value in shared):
+                return self
+            raise ValueError("incomplete_portal_configuration")
+        if any(value is None for value in shared):
             raise ValueError("incomplete_portal_configuration")
         self.portal_api_url = portal_url(
             self.portal_api_url, origin_only=True, production=self.production
         ).rstrip("/")
-        self.portal_authorize_url = portal_url(
-            self.portal_authorize_url, origin_only=False, production=self.production
-        )
-        if not urlsplit(self.portal_authorize_url).path.endswith(AUTHORIZE_SUFFIX):
-            raise ValueError("invalid_portal_authorize_url")
+        if login_configured:
+            if authorize_url is None or callback_url is None:
+                raise ValueError("incomplete_portal_configuration")
+            self.portal_authorize_url = portal_url(
+                authorize_url, origin_only=False, production=self.production
+            )
+            if not urlsplit(self.portal_authorize_url).path.endswith(AUTHORIZE_SUFFIX):
+                raise ValueError("invalid_portal_authorize_url")
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", self.portal_consumer_id):
             raise ValueError("invalid_portal_consumer_id")
         for value in (self.portal_tenant_id, self.portal_region):
