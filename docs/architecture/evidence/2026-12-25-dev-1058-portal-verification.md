@@ -19,3 +19,25 @@ The [verification commands](../../../backend/README.md#anytoolai-payment-portal)
 The isolated results cover the SCG checks for C02–C05 and C07–C12 and the SCG receiving side of C17. F01 records locally consistent parameters. Confirmation of the registered values and the formal AC1 check are assigned to [DEV-1060](https://linear.app/paveldik/issue/DEV-1060).
 
 The verifier did not start a registered Portal and SCG peer stack. C01 catalog preservation, live manifest retrieval and introspection, pilot registration checks C13–C16, and the complete two-sided C17 rotation remain pending test registration. C06 and paid purchase flows require separate purchase history and are outside this run.
+
+## F02 and F03 rerun
+
+SCG was at `29c5ba0c0b3529d306cf0a608461c07c7fc8f2d7` with local changes to the verifier, session event handling and their regression tests. The SHA-256 of `git diff --binary -- backend frontend` was `e22e275135436534a1529dc39d4cdbc30fc0558df6302d4f07b526be4c86943a`. The Portal checkout remained clean at the revision above.
+
+- A01, D01, the browser startup guard and F02 passed all seven focused cases. F02 previously failed at startup with browser login settings and no database. Both F02 and the full contract command now pass with those settings, with synthetic database URLs and with an invalid local dotenv file. A separate run blocked network connections and reads of that file. SCG returned HTTP 200 and restored its environment and working directory. Portal accepted V1 and rejected all three invalid variants. F01 and the runbook text check passed.
+- All 1,350 SCG backend tests passed with PostgreSQL required. The first run saw one HTTP 500 on login start during a logout test. The cause remains unknown. The same scenario passed 25 consecutive times on fresh databases, and 1,000 additional login starts succeeded.
+- All 513 frontend tests, 20 HTTP contract tests, 15 CI tests and 191 focused Portal tests passed. The frontend regression covers focus and persisted page restoration immediately after a failed logout. Both browser journeys passed on a disposable stack with 53 active drafts. A failed save started no CSV download and retry returned HTTP 200 with the preserved edit.
+- Both Compose versions, the full stack with the Portal test server, 31 runtime checks, 32 proxy checks, worker checks, contract generation, static analysis, build and PDF checks passed. The registered peer and purchase checks have the same limits described above.
+
+The application images used tag `dev1058-f02-29c5ba0-15088326` and the SCG revision label above. The PostgreSQL image was unchanged. PostgreSQL and the private storage fixtures had no revision labels.
+
+| Image or fixture | Image ID |
+| --- | --- |
+| Backend | `sha256:d60bb6a5e71104edc6a0ba690fb82898304a4efe9e18e90b1540362e66e7e91e` |
+| Worker | `sha256:7ed43da9e5bbddb64282a3c6e2fc3b09bf60b9bce1b58d64a8f85ec9b8f9e8ea` |
+| Frontend | `sha256:49760b242d822b9b37ee84a85a9483a680bed5f274cee7708971e27910f6a4c6` |
+| Gateway checks, backend | `sha256:cad7c6693179ca5be20d8a323af9e72e4c5ced948b38425749607417badbc6d3` |
+| Gateway checks, frontend | `sha256:bbb060e855ccecd28ce5880f18b3e7a74c76730b43407de6540a126af1384a52` |
+| Private storage, Compose smoke | `sha256:f07c0d19f957a60732907cc895166d342f3659e809bbc1f3131ae6bf1c86f321` |
+| Private storage, browser tests | `sha256:c726c92b5a49c97fd590c95ad08c710e4bf4b0c37ac727e43ce24902a49c5442` |
+| Private storage, final backend suite | `sha256:5aa1741ee5894e2253d017db047bf1a594dc987374b1a6c8808bbae3f0d21f3e` |

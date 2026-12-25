@@ -1,11 +1,41 @@
 import re
+import subprocess
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=UTC)
 SCG_VERSION = "sha256:5d790a3443c70b4025104e60d99b8a6c474d469d4b370c8c33c12d71be43959c"
 PORTAL_VERSION = "sha256:a39bac9f210a6ac67e97e117f8481a5954dc3f36bdaab2fd54c7522b27d6ec29"
+
+
+def test_F02_fetch_ignores_operator_environment_and_dotenv(tmp_path):
+    # A fresh interpreter exercises creation of the module-level FastAPI app.
+    (tmp_path / ".env").write_text("SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT=invalid\n")
+    environment = {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "scripts"),
+        "SCOPE_GUARD_PORTAL_AUTHORIZE_URL": "https://portal.example.test/ru/backend/authorize",
+        "SCOPE_GUARD_PORTAL_CALLBACK_URL": "https://app.example.test/portal-session/callback",
+        "SCOPE_GUARD_ALLOWED_ORIGINS": '["https://app.example.test"]',
+        "AUTH_SECRET": "synthetic-browser-key",
+        "DATABASE_URL": "invalid",
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from verify_portal_contract import fetch_scg; print(fetch_scg()['manifest_version'])",
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == SCG_VERSION
 
 
 def test_C01_full_manifest():
