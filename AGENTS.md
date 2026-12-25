@@ -13,6 +13,13 @@ directory's README for naming and handoff structure; `docs/plans.md` is a histor
 document, not a plan directory. Inspect Git state and preserve unrelated local
 changes before starting work.
 
+## AnyToolAI Payment Portal
+
+Follow the Portal [integration guide](https://github.com/gushinets/payments-portal/blob/c25616d083a73618fb163900f76904bd30fce0d4/docs/integrations/external-backend-integration.md),
+[agent instructions](https://github.com/gushinets/payments-portal/blob/c25616d083a73618fb163900f76904bd30fce0d4/docs/integrations/agent-instructions.md),
+and [acceptance checklist](https://github.com/gushinets/payments-portal/blob/c25616d083a73618fb163900f76904bd30fce0d4/docs/integrations/acceptance-checklist.md#common-contract).
+Use the [SCG configuration and verification instructions](backend/README.md#anytoolai-payment-portal).
+
 ## Docker startup and verification
 
 - From root, `docker compose up -d --build` uses root `compose.yaml` with shared

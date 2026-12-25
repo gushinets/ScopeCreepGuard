@@ -28,6 +28,66 @@ CARD = {
 }
 
 
+def test_D09_manifest_key_never_substitutes_for_project_owner(disposable_url):
+    from portal_fixture import BEARER, IN, OUT, PATH, QUERY
+    from portal_stand import portal_app
+    from scope_guard_api.project_input import parse_project
+    from sqlalchemy import insert
+
+    from scope_guard.database.models.workflow import projects
+    from scope_guard.database.queries.projects import values
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def run():
+        async with portal_app(
+            disposable_url,
+            workflow_v2=False,
+            portal_service_key=OUT,
+            portal_backend_service_key=IN,
+            portal_backend_permissions="manifest:read",
+            portal_introspect_timeout=2,
+        ) as (stand, client):
+            owner = stand.double.account()
+            other = stand.double.account()
+
+            async def logout(login):
+                target = {"X-SCG-Logout-Target": login.headers["X-SCG-Logout-Target"]}
+                assert (await client.post("/api/auth/logout", headers=target)).status_code == 200
+
+            owner_login = await stand.login(client, owner)
+            assert owner_login.status_code == 200
+            # Current schemas allow legacy reads but require the v2 writer.
+            async with stand.app.state.database.engine.begin() as conn:
+                identifier = await conn.scalar(
+                    insert(projects)
+                    .values(
+                        user_id=UUID(owner_login.json()["user"]["id"]),
+                        updated_at=text("now()"),
+                        **values(parse_project(CARD)),
+                    )
+                    .returning(projects.c.id)
+                )
+            path = f"/api/projects/{identifier}"
+            before = await client.get(path)
+            assert before.status_code == 200
+            await logout(owner_login)
+            other_login = await stand.login(client, other)
+            assert other_login.status_code == 200
+            assert (await client.get(path, headers=BEARER)).status_code == 404
+            await logout(other_login)
+            assert (await client.get(path, headers=BEARER)).status_code == 401
+            assert (await client.get("/api/auth/me", headers=BEARER)).status_code == 401
+            manifest = await client.get(PATH + QUERY, headers=BEARER)
+            assert manifest.status_code == 200
+            for value in (str(owner.user_id), str(other.user_id), str(identifier)):
+                assert value not in manifest.text
+            assert (await stand.login(client, owner)).status_code == 200
+            assert (await client.get(path)).json() == before.json()
+
+    asyncio.run(run())
+
+
 def test_project_ownership_history_snapshots_and_cascades(disposable_url, historical_auth):
     prepare_alembic(disposable_url)
 

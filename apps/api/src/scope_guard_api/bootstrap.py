@@ -11,12 +11,28 @@ from scope_guard.database.queries.projects import ProjectReadWork
 from scope_guard.database.repositories.portal_sessions import PortalUnitOfWork
 from scope_guard.database.repositories.projects import ProjectUnitOfWork
 from scope_guard.database.session import create_database
+from scope_guard.integrations.anytoolai.auth import authorize_manifest
+from scope_guard.integrations.anytoolai.manifest import build_manifest
 from scope_guard.integrations.documents.technical.operations import TechnicalOperations
 from scope_guard.integrations.llm.openai import OpenAIGeneration
 from scope_guard.integrations.llm.rate_limit import GenerationLimiter
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
 from scope_guard.services.auth.use_cases import AuthError, AuthService
 from scope_guard.services.projects.use_cases import ProjectService
+
+
+def capability_manifest(request: Request) -> dict:
+    state = request.app.state
+    query = request.query_params
+    tenants, regions = query.getlist("tenant_id"), query.getlist("region")
+    authorize_manifest(
+        state.settings.portal,
+        request.headers.getlist("authorization"),
+        request.headers.getlist("origin"),
+        tenants,
+        regions,
+    )
+    return build_manifest(tenants[0], regions[0], datetime.fromtimestamp(state.clock(), UTC))
 
 
 def auth_service(request: Request) -> AuthService:
@@ -108,7 +124,7 @@ def lifespan(settings):
         database = create_database(settings)
         app.state.database = database
         try:
-            if settings.llm_workflow or settings.portal_api_url is not None:
+            if settings.llm_workflow or app.state.portal is not None:
                 from scope_guard.database.schema_verification import verify_portal_sessions_schema
 
                 if database is None:
@@ -141,7 +157,7 @@ def configure_app(application, settings):
 
 def portal_client(settings):
     """The only server-side owner of the Portal service credential."""
-    if settings.portal_api_url is None:
+    if settings.portal_authorize_url is None:
         return None
     from scope_guard.integrations.anytoolai.portal import PortalClient
 

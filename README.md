@@ -357,7 +357,11 @@ docker compose --env-file ../.env up -d --build
 `SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT` (по умолчанию 2).
 Допустимы значения больше 0 и до 30 включительно.
 
-Все семь настроек таблицы обязательны для `backend`: неполная конфигурация отклоняется
+Для публикации [Capability Manifest V1](backend/README.md#anytoolai-payment-portal)
+в Compose дополнительно задайте входящий ключ и разрешение `manifest:read`.
+По ссылке также описан прямой запуск API только в сервисном режиме.
+
+Все семь настроек таблицы обязательны для браузерного входа: неполная конфигурация отклоняется
 при старте. Передавайте их через окружение подстановки Compose (экспорт в
 оболочке или явный `--env-file`), а не через общий `.env`: оба обработчика
 читают его через `env_file`, и частичная конфигурация Portal остановит их, а
@@ -541,7 +545,7 @@ API/обработчиков выполните явный миграционн�
 cd backend
 uv sync --locked --all-packages --all-groups --python 3.12
 uv run python -m scope_guard.database.startup --database-url-env SCOPE_GUARD_DATABASE_URL
-uv run uvicorn scope_guard_api.main:app --host 127.0.0.1 --port 8000 --reload --loop scope_guard.database.session:event_loop
+uv run uvicorn scope_guard_api.main:app --host 127.0.0.1 --port 8000 --reload --no-access-log --loop scope_guard.database.session:event_loop
 ```
 
 Мигратор читает окружение процесса, а не `.env`. Для двух native-обработчиков

@@ -40,7 +40,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "../apps/api/src"]
+pythonpath = ["src", "../apps/api/src", "scripts"]
 markers = ["integration: requires an owned disposable PostgreSQL container"]
 
 [tool.ruff]

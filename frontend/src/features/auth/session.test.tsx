@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiJson } from '@/shared/api/client'
 import { SessionProvider, useSession } from './session'
@@ -119,6 +119,20 @@ it('does not recheck an owner mismatch while signing out', async () => {
   await act(async () => logout.resolve(Response.json({ ok: true })))
   expect(me).toHaveBeenCalledOnce()
   expect(screen.getByTestId('owner').textContent).toBe('anonymous')
+})
+
+it('blocks automatic session checks as soon as sign-out fails, before React commits the error', async () => {
+  const me = vi.fn(async () => Response.json({ user: { id: 'A' } }))
+  vi.stubGlobal('fetch', (path: string) => path === '/api/auth/me' ? me() : Response.json({}, { status: 503 }))
+  const { result } = renderHook(useSession, { wrapper: SessionProvider })
+  await waitFor(() => expect(result.current.user?.id).toBe('A'))
+  await act(async () => {
+    await result.current.logout()
+    fireEvent(window, new Event('focus'))
+    fireEvent(window, new PageTransitionEvent('pageshow', { persisted: true }))
+  })
+  expect(me).toHaveBeenCalledOnce()
+  expect(result.current.phase).toBe('logoutFailed')
 })
 
 it.each(['network', 'server'])('pins logout to the original session across a %s failure', async failure => {

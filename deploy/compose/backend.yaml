@@ -34,6 +34,9 @@ services:
       retries: 12
       start_period: 30s
     environment:
+      SCOPE_GUARD_PORTAL_BACKEND_SERVICE_KEY:
+      SCOPE_GUARD_PORTAL_BACKEND_PREVIOUS_SERVICE_KEY:
+      SCOPE_GUARD_PORTAL_BACKEND_PERMISSIONS:
       SCOPE_GUARD_DATABASE_URL: ${SCOPE_GUARD_DATABASE_URL:-postgres://scopeguard:scopeguard_dev_password@postgres:5432/scope_creep_guard}
       SCOPE_GUARD_PRODUCTION: ${SCOPE_GUARD_PRODUCTION:-false}
       SCOPE_GUARD_TRUSTED_PROXY_HOSTS: ${SCOPE_GUARD_TRUSTED_PROXY_HOSTS:-["app"]}
