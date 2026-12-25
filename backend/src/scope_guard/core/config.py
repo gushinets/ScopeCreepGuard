@@ -1,9 +1,18 @@
 import re
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    ModelWrapValidatorHandler,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import InitErrorDetails
 from pydantic_settings import SettingsConfigDict
 
 from scope_guard.domain.auth.portal import CALLBACK_PATH, portal_url
@@ -100,3 +109,18 @@ class Settings(PortalEnvironment):
         if not self.auth_secret:
             raise ValueError("AUTH_SECRET must be set when Portal is configured")
         return self
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def protect_settings_input(
+        cls, values: object, handler: ModelWrapValidatorHandler[Self]
+    ) -> Self:
+        # hide_input_in_errors only affects text. Model errors can retain the entire environment.
+        try:
+            return handler(values)
+        except ValidationError as error:
+            details = [
+                InitErrorDetails(type=e["type"], loc=e["loc"], ctx=e.get("ctx", {}), input=None)
+                for e in error.errors(include_input=False)
+            ]
+        raise ValidationError.from_exception_data(cls.__name__, details, hide_input=True)
