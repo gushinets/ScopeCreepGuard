@@ -6,6 +6,8 @@ and the exact V2 field sets are exercised as they would be against a stand.
 One-time codes, PKCE, expiry, parent revocation and failures are all explicit.
 """
 
+import base64
+import hashlib
 import json
 import re
 import secrets
@@ -17,7 +19,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
-from scope_guard.integrations.anytoolai.portal import PortalClient, pkce_challenge
+from scope_guard.integrations.anytoolai.portal import PortalClient
 
 SERVICE_KEY = "synthetic-portal-service-key"
 CONSUMER_ID = "scope-creep-guard"
@@ -33,6 +35,11 @@ DELEGATION_TTL = timedelta(minutes=30)
 OPAQUE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 PORTAL_HOST = urlsplit(API_URL).netloc
+
+
+def pkce_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 @dataclass

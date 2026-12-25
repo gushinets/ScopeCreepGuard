@@ -4,6 +4,7 @@ import asyncio
 import json
 
 import httpx
+import payments_portal_sdk as sdk
 import pytest
 from pydantic import SecretStr, ValidationError
 from scope_guard_api.contracts import AuthStartResponse
@@ -42,16 +43,27 @@ def test_removed_local_credential_routes_are_gone():
     assert {path for path in schema["paths"] if path.startswith("/api/auth")} == AUTH_PATHS
 
 
-def test_entry_validation_precedes_every_dependency():
+@pytest.fixture(params=[False, True], ids=["unconfigured", "configured"])
+def entry_settings(request, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("invalid request reached the SDK")
+
+    monkeypatch.setattr(sdk.PortalClient, "begin", unexpected)
+    monkeypatch.setattr(sdk.PortalClient, "exchange", unexpected)
+    return PORTAL if request.param else {}
+
+
+def test_entry_validation_precedes_every_dependency(entry_settings):
     for body in (
         {"callbackUrl": "https://evil.test/portal-session/callback"},
         {"returnTo": "/", "redirectUri": "https://evil.test"},
         {"returnTo": "/", "state": "s" * 43},
     ):
-        response = exercise("POST", "/api/auth/start", body=body)
+        response = exercise("POST", "/api/auth/start", body=body, **entry_settings)
         assert response.status_code == 400, body
         assert response.json() == {"error": "errors.requestBodyInvalid"}
         assert response.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in response.headers
     for body in (
         {},
         {"code": "c" * 43},
@@ -59,14 +71,18 @@ def test_entry_validation_precedes_every_dependency():
         {"code": 1, "state": "s" * 43},
         {"code": "c" * 43, "state": "s" * 43, "extra": 1},
     ):
-        response = exercise("POST", "/api/auth/callback", body=body)
+        response = exercise("POST", "/api/auth/callback", body=body, **entry_settings)
         assert response.status_code == 400, body
         assert response.json() == {"error": "errors.requestBodyInvalid"}
         assert response.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in response.headers
     for raw in ("[]", '"text"', "null", "{", "1"):
         for path in ("/api/auth/start", "/api/auth/callback"):
-            response = exercise("POST", path, content=raw, headers=JSON_HEADERS)
+            response = exercise("POST", path, content=raw, headers=JSON_HEADERS, **entry_settings)
             assert response.status_code == 400, (path, raw)
+            assert response.json() == {"error": "errors.requestBodyInvalid"}
+            assert response.headers["cache-control"] == "no-store"
+            assert "set-cookie" not in response.headers
 
 
 @pytest.mark.parametrize("secret", [None, SecretStr("synthetic")])
@@ -148,17 +164,18 @@ def test_start_response_requires_exactly_one_destination():
 
 
 @pytest.mark.parametrize("path", ["/api/auth/start", "/api/auth/callback", "/api/auth/logout"])
-def test_auth_rejects_foreign_origins_before_parsing(path):
+def test_auth_rejects_foreign_origins_before_parsing(path, entry_settings):
     response = exercise(
         "POST",
         path,
         content="{",
         headers={"origin": "null"},
-        allowed_origins=("https://app.test",),
+        **(entry_settings or {"allowed_origins": ("https://app.test",)}),
     )
     assert response.status_code == 403
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {"error": "errors.requestFailed"}
+    assert "set-cookie" not in response.headers
 
 
 def test_logout_without_configuration_expires_the_cookie():

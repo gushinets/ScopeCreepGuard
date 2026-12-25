@@ -165,7 +165,7 @@ def test_D11_single_portal_module_and_composition():
     root = "scope_guard.integrations.anytoolai"
     route = "scope_guard_api.routes.manifest"
     assert {
-        root + "." + name for name in ("auth", "errors", "manifest", "portal", "settings", "wire")
+        root + "." + name for name in ("auth", "errors", "manifest", "portal", "settings")
     } <= graph.keys()
     assert "scope_guard_api.dependencies" in graph[route]
     assert "scope_guard_api.bootstrap" in graph["scope_guard_api.dependencies"]
@@ -184,3 +184,15 @@ def test_D11_single_portal_module_and_composition():
     assert {name for name in Settings.model_fields if name.startswith("portal_")} <= set(
         PortalEnvironment.model_fields
     )
+
+
+def test_only_the_anytoolai_adapter_imports_the_public_sdk():
+    adapter = "scope_guard.integrations.anytoolai.portal"
+    graph = module_graph()
+    uses_sdk = {
+        module: [name for name in dependencies if name.startswith("payments_portal_sdk")]
+        for module, dependencies in graph.items()
+        if any(name.startswith("payments_portal_sdk") for name in dependencies)
+    }
+    assert uses_sdk == {adapter: ["payments_portal_sdk"]}
+    assert "scope_guard.integrations.anytoolai.wire" not in graph
