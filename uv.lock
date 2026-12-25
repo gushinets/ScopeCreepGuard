@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.12.*"
 
 [manifest]
@@ -892,6 +892,20 @@ wheels = [
 ]
 
 [[package]]
+name = "payments-portal-sdk"
+version = "0.1.0"
+source = { url = "https://github.com/gushinets/payments-portal/releases/download/v0.1.0/payments_portal_sdk-0.1.0-py3-none-any.whl" }
+dependencies = [
+    { name = "httpx" },
+]
+wheels = [
+    { url = "https://github.com/gushinets/payments-portal/releases/download/v0.1.0/payments_portal_sdk-0.1.0-py3-none-any.whl", hash = "sha256:267614b1b380f809bdfc0c916226ea56a3b220225e7c44087b1bfb40acca5630" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "httpx", specifier = ">=0.28.1,<0.29" }]
+
+[[package]]
 name = "pillow"
 version = "13.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1310,6 +1324,7 @@ dependencies = [
     { name = "lingua-language-detector" },
     { name = "litellm" },
     { name = "openai" },
+    { name = "payments-portal-sdk" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
     { name = "pydantic-ai-slim" },
@@ -1339,6 +1354,7 @@ requires-dist = [
     { name = "lingua-language-detector", specifier = "==2.1.1" },
     { name = "litellm", specifier = "==1.103.10" },
     { name = "openai", specifier = "==2.43.0" },
+    { name = "payments-portal-sdk", url = "https://github.com/gushinets/payments-portal/releases/download/v0.1.0/payments_portal_sdk-0.1.0-py3-none-any.whl" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pydantic", specifier = "==2.13.4" },
     { name = "pydantic-ai-slim", specifier = "==2.64.0" },

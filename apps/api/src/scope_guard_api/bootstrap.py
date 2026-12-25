@@ -154,6 +154,7 @@ def portal_client(settings):
         region=settings.portal_region,
         exchange_timeout=settings.portal_exchange_timeout,
         introspect_timeout=settings.portal_introspect_timeout,
+        production=settings.production,
     )
 
 

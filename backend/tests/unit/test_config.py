@@ -1,3 +1,6 @@
+import asyncio
+
+import payments_portal_sdk as sdk
 import pytest
 from pydantic import ValidationError
 
@@ -173,6 +176,53 @@ def test_plain_http_is_limited_to_a_local_stand():
 
     with pytest.raises(ValidationError, match="invalid_portal_url"):
         portal_settings(**local, production=True)
+
+
+@pytest.mark.parametrize("production", [False, True])
+def test_portal_bootstrap_passes_configured_sdk_arguments(production, monkeypatch):
+    from scope_guard_api.bootstrap import portal_client
+
+    calls = []
+    sdk_init = sdk.PortalClient.__init__
+
+    def observe(client, **options):
+        calls.append(options)
+        sdk_init(client, **options)
+
+    monkeypatch.setattr(sdk.PortalClient, "__init__", observe)
+    addresses = (
+        {}
+        if production
+        else {
+            "portal_api_url": "http://127.0.0.1:8080",
+            "portal_authorize_url": "http://127.0.0.1:3000/ru/backend/authorize",
+            "portal_callback_url": "http://localhost:3000/portal-session/callback",
+            "allowed_origins": ("http://localhost:3000",),
+        }
+    )
+    for exchange, introspect in [(4, 1), (30, 1), (4, 30)]:
+        settings = portal_settings(
+            production=production,
+            portal_exchange_timeout=exchange,
+            portal_introspect_timeout=introspect,
+            **addresses,
+        )
+        client = portal_client(settings)
+        asyncio.run(client.aclose())
+        (received,) = calls
+        received.pop("transport")
+        assert received == {
+            "api_url": settings.portal_api_url,
+            "authorize_url": settings.portal_authorize_url,
+            "service_key": PORTAL["portal_service_key"],
+            "consumer_id": PORTAL["portal_consumer_id"],
+            "tenant_id": PORTAL["portal_tenant_id"],
+            "region": PORTAL["portal_region"],
+            "exchange_timeout": exchange,
+            "introspect_timeout": introspect,
+            "allow_loopback_http": not production,
+        }
+        calls.clear()
 
 
 @pytest.mark.parametrize(
