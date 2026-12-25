@@ -12,12 +12,12 @@ from uuid import UUID
 
 from scope_guard.domain.auth.portal import (
     SESSION_TOKEN,
+    DelegatedGrant,
     PortalCodeInvalid,
     PortalSessionExpired,
     PortalSessionRevoked,
     PortalUnavailable,
     digest,
-    local_destination,
 )
 from scope_guard.domain.auth.validation import AuthError
 from scope_guard.services.auth.ports import PortalPort, PortalWork
@@ -38,7 +38,7 @@ class AuthService:
             raise AuthError("errors.requestFailed", 503)
         return self.work, self.portal
 
-    async def start(self, browser_hash: str | None, return_to: object) -> tuple[str, UUID]:
+    async def start(self, browser_hash: str | None, return_to: str) -> tuple[str, UUID]:
         """Bind one short-lived attempt to this browser and return the authorize URL."""
         work, portal = self.configured()
         if browser_hash is None:
@@ -52,7 +52,7 @@ class AuthService:
                 state=attempt.state,
                 challenge=attempt.code_challenge,
                 verifier=attempt.code_verifier,
-                return_to=local_destination(return_to),
+                return_to=return_to,
                 now=now,
             )
             await unit.commit()
@@ -76,8 +76,21 @@ class AuthService:
         ):
             # Only the product's own 43-character state and code can be redeemed.
             raise AuthError("errors.portalLoginInvalid", 401)
+        verifier, return_to = await self._consume_attempt(work, browser_hash, state)
+        try:
+            grant = await portal.exchange(code, verifier)
+        except (PortalCodeInvalid, PortalSessionExpired, PortalSessionRevoked):
+            raise AuthError("errors.portalLoginInvalid", 401) from None
+        except PortalUnavailable as error:
+            raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
+        user, token = await self._publish_session(work, browser_hash, state, grant, previous_token)
+        return user, token, grant.owner.valid_until, return_to
+
+    async def _consume_attempt(
+        self, work: Callable[[], PortalWork], browser_hash: str, state: str
+    ) -> tuple[str, str]:
+        # A lost answer must leave the attempt spent.
         now = self.clock()
-        # The attempt is spent before any Portal call: a lost answer never retries.
         async with work() as unit:
             attempt = await unit.sessions.consume_attempt(
                 browser_hash=browser_hash, state=state, now=now
@@ -85,29 +98,32 @@ class AuthService:
             await unit.commit()
         if attempt is None:
             raise AuthError("errors.portalLoginInvalid", 401)
-        verifier, return_to = attempt
-        try:
-            grant = await portal.exchange(code, verifier)
-        except (PortalCodeInvalid, PortalSessionExpired, PortalSessionRevoked):
-            raise AuthError("errors.portalLoginInvalid", 401) from None
-        except PortalUnavailable as error:
-            raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
+        return attempt
+
+    async def _publish_session(
+        self,
+        work: Callable[[], PortalWork],
+        browser_hash: str,
+        state: str,
+        grant: DelegatedGrant,
+        previous_token: str | None,
+    ) -> tuple[dict[str, str], str]:
         now = self.clock()
-        identity = grant.owner.tenant_id, grant.owner.region, grant.owner.user_id
+        verified = grant.owner
         async with work() as unit:
             attempt_id = await unit.sessions.current_attempt(browser_hash, state, now)
-            if attempt_id is None or grant.owner.valid_until <= self.clock():
+            if attempt_id is None or verified.valid_until <= self.clock():
                 # Keep verified revisions for existing owners without provisioning a failed login.
-                existing = await unit.owners.find(*identity)
+                existing = await unit.owners.find(*verified.identity)
                 if existing is not None:
                     await unit.sessions.record_policy(
-                        self.consumer_id, existing, grant.owner.consumer_policy_revision, now
+                        self.consumer_id, existing, verified.consumer_policy_revision, now
                     )
                     await unit.commit()
                 raise AuthError("errors.portalLoginInvalid", 401)
-            owner, created = await unit.owners.resolve(*identity)
+            owner, created = await unit.owners.resolve(*verified.identity)
             if not await unit.sessions.record_policy(
-                self.consumer_id, owner, grant.owner.consumer_policy_revision, now
+                self.consumer_id, owner, verified.consumer_policy_revision, now
             ):
                 raise AuthError("errors.portalUnavailable", 503)
             token = secrets.token_urlsafe(32)
@@ -128,13 +144,13 @@ class AuthService:
                         credential=grant.credential,
                         user_id=owner,
                         consumer_id=self.consumer_id,
-                        tenant_id=grant.owner.tenant_id,
-                        region=grant.owner.region,
-                        portal_user_id=grant.owner.user_id,
-                        expires_at=grant.owner.valid_until,
+                        tenant_id=verified.tenant_id,
+                        region=verified.region,
+                        portal_user_id=verified.user_id,
+                        expires_at=verified.valid_until,
                         now=now,
                     )
-                    if grant.owner.valid_until <= self.clock():
+                    if verified.valid_until <= self.clock():
                         raise AuthError("errors.portalLoginInvalid", 401)
             except (Exception, CancelledError):
                 # The savepoint isolates all login writes. For an existing owner the
@@ -143,7 +159,7 @@ class AuthService:
                     await unit.commit()
                 raise
             await unit.commit()
-        return {"id": str(owner)}, token, grant.owner.valid_until, return_to
+        return {"id": str(owner)}, token
 
     async def owner(self, token: str | None) -> dict[str, str]:
         """Introspect the delegation and return the verified owner, or close access."""
@@ -169,12 +185,8 @@ class AuthService:
         except PortalUnavailable as error:
             # A recoverable session survives a dependency failure.
             raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
-        if (
-            verified.tenant_id,
-            verified.region,
-            verified.user_id,
-            session["consumer_id"],
-        ) != (session["tenant_id"], session["region"], session["portal_user_id"], self.consumer_id):
+        stored_identity = session["tenant_id"], session["region"], session["portal_user_id"]
+        if verified.identity != stored_identity or session["consumer_id"] != self.consumer_id:
             await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401)
         async with work() as unit:

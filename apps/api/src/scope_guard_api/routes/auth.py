@@ -5,11 +5,10 @@ import re
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from math import ceil
-from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Request
 from scope_guard.domain.auth.portal import (
     CALLBACK_PATH,
     MAX_DELEGATION_SECONDS,
@@ -17,9 +16,9 @@ from scope_guard.domain.auth.portal import (
     digest,
     local_destination,
 )
+from scope_guard.domain.auth.validation import AuthError
 from scope_guard.services.activity.context import browser_key
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
-from scope_guard.services.auth.use_cases import AuthError, AuthService
 from starlette.responses import JSONResponse
 
 from scope_guard_api.contracts import (
@@ -29,7 +28,7 @@ from scope_guard_api.contracts import (
     AuthStartResponse,
     ErrorResponse,
 )
-from scope_guard_api.dependencies import auth_service
+from scope_guard_api.dependencies import AuthDependency, session_owner
 from scope_guard_api.errors import ApiError, ErrorCode, read_json_object
 
 router = APIRouter(
@@ -43,7 +42,6 @@ router = APIRouter(
     },
 )
 
-AuthDependency = Annotated[AuthService, Depends(auth_service)]
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 ENTRY_PATH = "/login"
 LOGOUT_RETRY = "scg_logout_retry_"
@@ -116,14 +114,16 @@ async def start(request: Request, service: AuthDependency):
         values = await body(request, {"returnTo"})
     except ApiError as error:
         return refuse(error)
+    return_to = local_destination(values.get("returnTo"))
     callback = request.app.state.settings.portal_callback_url
+    callback_origin = callback.removesuffix(CALLBACK_PATH) if callback else None
     origin = request.headers.get("origin")
-    if callback and origin and origin != callback.removesuffix(CALLBACK_PATH):
+    if callback_origin and origin and origin != callback_origin:
         # Only the callback host's cookie can redeem the state, so its page starts the attempt.
-        entry = callback.removesuffix(CALLBACK_PATH) + ENTRY_PATH
-        destination = quote(local_destination(values.get("returnTo")), safe="")
+        entry = callback_origin + ENTRY_PATH
+        destination = quote(return_to, safe="")
         return JSONResponse({"startUrl": f"{entry}?returnTo={destination}"}, headers=NO_STORE)
-    url, attempt_id = await service.start(browser_key.get(), values.get("returnTo"))
+    url, attempt_id = await service.start(browser_key.get(), return_to)
     response = JSONResponse({"authorizeUrl": url}, headers=NO_STORE)
     # Keep the attempt identity available even if the logout transaction cannot start.
     # It never authenticates a callback or replaces the browser binding.
@@ -177,7 +177,7 @@ def auth_failure(error: AuthError) -> JSONResponse:
 async def me(request: Request, service: AuthDependency):
     token = request.cookies.get(SESSION_COOKIE_NAME)
     try:
-        response = JSONResponse({"user": await service.owner(token)}, headers=NO_STORE)
+        response = JSONResponse({"user": await session_owner(request, service)}, headers=NO_STORE)
     except AuthError as error:
         if error.status != 503:
             raise
@@ -212,6 +212,28 @@ def retry_session(
     if digest(session_hash) != target or int(deadline) <= request.app.state.clock():
         return None
     return session_hash, browser, UUID(hex=attempt) if attempt else None
+
+
+def issue_logout_retry(
+    response: JSONResponse, request: Request, secret: bytes, token: str, browser: str
+) -> None:
+    session_hash = digest(token)
+    target = digest(session_hash)
+    attempt = request.cookies.get(LOGIN_ATTEMPT, "")
+    if not re.fullmatch(r"[a-f0-9]{32}", attempt):
+        attempt = ""
+    deadline = ceil(request.app.state.clock()) + MAX_DELEGATION_SECONDS
+    reference = f"{session_hash}.{browser}.{attempt}.{deadline}"
+    response.headers[TARGET_HEADER] = target
+    response.set_cookie(
+        LOGOUT_RETRY + target,
+        f"{reference}.{retry_signature(secret, reference)}",
+        max_age=MAX_DELEGATION_SECONDS,
+        path=LOGOUT_PATH,
+        secure=request.app.state.settings.production,
+        httponly=True,
+        samesite="strict",
+    )
 
 
 @router.post(
@@ -266,23 +288,7 @@ async def logout(request: Request, service: AuthDependency):
     except Exception:
         response = JSONResponse({"error": ErrorCode.request_failed.value}, 503, headers=NO_STORE)
         if secret and browser and token and SESSION_TOKEN.fullmatch(token):
-            session_hash = digest(token)
-            target = logout_target(token)
-            attempt = request.cookies.get(LOGIN_ATTEMPT, "")
-            if not re.fullmatch(r"[a-f0-9]{32}", attempt):
-                attempt = ""
-            deadline = ceil(request.app.state.clock()) + MAX_DELEGATION_SECONDS
-            reference = f"{session_hash}.{browser}.{attempt}.{deadline}"
-            response.headers[TARGET_HEADER] = target
-            response.set_cookie(
-                LOGOUT_RETRY + target,
-                f"{reference}.{retry_signature(secret, reference)}",
-                max_age=MAX_DELEGATION_SECONDS,
-                path=LOGOUT_PATH,
-                secure=settings.production,
-                httponly=True,
-                samesite="strict",
-            )
+            issue_logout_retry(response, request, secret, token, browser)
     else:
         response = JSONResponse({"ok": True}, headers=NO_STORE)
     session_cookie(response, request, "", 0)
