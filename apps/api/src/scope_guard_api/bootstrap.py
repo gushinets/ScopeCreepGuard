@@ -14,8 +14,7 @@ from scope_guard.database.session import create_database
 from scope_guard.integrations.documents.technical.operations import TechnicalOperations
 from scope_guard.integrations.llm.openai import OpenAIGeneration
 from scope_guard.integrations.llm.rate_limit import GenerationLimiter
-from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
-from scope_guard.services.auth.use_cases import AuthError, AuthService
+from scope_guard.services.auth.use_cases import AuthService
 from scope_guard.services.projects.use_cases import ProjectService
 
 
@@ -35,14 +34,6 @@ def profile_service(request: Request):
     from scope_guard.services.profiles.service import ProfileService
 
     return ProfileService(lambda: ProfilesUnitOfWork(request.app.state.database.new_uow()))
-
-
-async def current_owner(request: Request) -> dict[str, str]:
-    owner = await auth_service(request).owner(request.cookies.get(SESSION_COOKIE_NAME))
-    # A tab can still display A after another tab has switched the shared cookie to B.
-    if request.headers.get("X-SCG-Owner", owner["id"]) != owner["id"]:
-        raise AuthError("errors.authRequired", 401)
-    return owner
 
 
 def project_service(request: Request) -> ProjectService:

@@ -7,12 +7,12 @@ import { featureContext } from '@/shared/ui/feature-context'
 import { withBrowserIdentity } from '@/shared/storage/browser-bootstrap'
 
 const targetHeader = 'X-SCG-Logout-Target'
-export interface AuthUser { id: string; logoutTarget?: string }
+export type AuthUser = components['schemas']['UserResponse'] & { logoutTarget?: string }
 
 /** Retain the tab's selection even if the first logout response is lost. */
-export async function sessionResponse<T extends { user: AuthUser }>(path: string, init: RequestInit): Promise<T> {
+export async function sessionResponse<T extends { user: AuthUser }>(path: string, init: RequestInit): Promise<T & { user: AuthUser }> {
   const response = await apiFetch(path, init)
-  const result: T = await response.json()
+  const result: T & { user: AuthUser } = await response.json()
   const target = response.headers.get(targetHeader)
   if (target) result.user.logoutTarget = target
   return result
@@ -36,6 +36,13 @@ function logoutTarget(state: Session) {
   return state.user?.logoutTarget ?? ('target' in state ? state.target : undefined)
 }
 
+function checkingSession(previous: Session, phase: 'checking' | 'unavailable' | 'suspended', target?: string): Session {
+  if (previous.phase === 'signedOut') {
+    return { ...previous, check: phase === 'checking' ? 'pending' : 'failed' }
+  }
+  return { phase, user: previous.user, target: logoutTarget(previous) ?? target }
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<Session>({ phase: 'checking', user: null })
   const { phase } = state
@@ -53,14 +60,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setState(previous => previous.phase === 'signedOut' && next.phase === 'ready' && !next.user
       ? { phase: 'signedOut', user: null } : next)
   }, [])
-  const adopt = useCallback((identity: AuthUser | null) => replace({ phase: 'ready', user: identity }), [replace])
+  const adopt = useCallback((identity: AuthUser | null, sameSession = false) => {
+    const next = { phase: 'ready', user: identity } as const
+    if (sameSession && !sessionEpoch.requestSignal().aborted) setState(next)
+    else replace(next)
+  }, [replace])
   const refresh = useCallback(() => {
     if (signingOut.current) return Promise.resolve(null)
     if (pending.current) return pending.current
     const run = sessionEpoch.current()
     const stale = () => signingOut.current || run !== sessionEpoch.current()
     const task = withBrowserIdentity(async () => {
-      const result = await sessionResponse('/api/auth/me', { cache: 'no-store' })
+      const result = await sessionResponse<components['schemas']['AuthResponse']>('/api/auth/me', { cache: 'no-store' })
       return result.user
     }).then(identity => {
       if (stale()) return null
@@ -71,8 +82,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         adopt(null)
         return null
       }
-      if (sessionEpoch.requestSignal().aborted || !sameSession) adopt(identity)
-      else setState({ phase: 'ready', user: identity })
+      adopt(identity, sameSession)
       return identity
     }).catch((failure: unknown) => {
       if (stale()) return null
@@ -83,9 +93,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const current = sessionEpoch.target()
         if (target && current && target !== current) sessionEpoch.suspend()
         const phase = sessionEpoch.requestSignal().aborted ? 'suspended' : 'unavailable'
-        setState(previous => previous.phase === 'signedOut'
-          ? { ...previous, check: 'failed' }
-          : { phase, user: previous.user, target: logoutTarget(previous) ?? target })
+        setState(previous => checkingSession(previous, phase, target))
       }
       return null
     }).finally(() => { if (pending.current === task) pending.current = null })
@@ -101,9 +109,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       rejected.current ||= refused
       sessionEpoch.suspend()
       pending.current = null
-      setState(previous => previous.phase === 'signedOut'
-        ? { ...previous, check: 'pending' }
-        : { phase: 'checking', user: previous.user, target: logoutTarget(previous) })
+      setState(previous => checkingSession(previous, 'checking'))
       void refresh()
     }
     const restored = (event: PageTransitionEvent) => {

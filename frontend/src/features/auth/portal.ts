@@ -1,5 +1,8 @@
 /** Portal delegation entry and callback; the browser never keeps a fragment or a token. */
 
+import type { components } from '@/shared/api/generated'
+import { publicDestination } from '@/shared/config/navigation'
+
 export const CALLBACK_PATH = '/portal-session/callback'
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/
 const AUTHORIZE_PARAMETERS = ['consumer_id', 'state', 'code_challenge', 'code_challenge_method'] as const
@@ -8,6 +11,10 @@ const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
 export interface PortalCallback {
   code: string
   state: string
+}
+
+export function portalDestination(value: string | null) {
+  return publicDestination(value).split('#', 1)[0]
 }
 
 function signInUrl(value: unknown): URL | null {
@@ -61,7 +68,7 @@ export function takeCallback(
 }
 
 let captured: PortalCallback | null | undefined
-type CallbackResponse = { user: { id: string }; returnTo: string }
+type CallbackResponse = components['schemas']['AuthCallbackResponse']
 let exchange: { key: string; result: Promise<CallbackResponse> } | null = null
 
 /** Read and erase the callback fragment once, before the router or any request starts. */
@@ -84,7 +91,6 @@ export function clearCallback(): void {
 export function exchangeOnce(pair: PortalCallback, send: () => Promise<CallbackResponse>) {
   const key = `${pair.state}.${pair.code}`
   if (exchange?.key === key) return exchange.result
-  const result = send()
-  exchange = { key, result }
-  return result
+  exchange = { key, result: send() }
+  return exchange.result
 }

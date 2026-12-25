@@ -21,7 +21,7 @@ from scope_guard.domain.auth.portal import (
 
 _TOKEN = re.compile(r"(?=.{43,512}\Z)[A-Za-z0-9._~+/-]+=*")
 _RETRY_AFTER = re.compile(r"[1-9][0-9]{0,5}")
-_retry_after: ContextVar[int | None] = ContextVar("portal_retry_after", default=None)
+_retry_after: ContextVar[str] = ContextVar("portal_retry_after", default="")
 
 
 class _RetryAfterTransport(httpx.AsyncBaseTransport):
@@ -31,11 +31,9 @@ class _RetryAfterTransport(httpx.AsyncBaseTransport):
         self._transport = transport
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        _retry_after.set(None)
+        _retry_after.set("")
         response = await self._transport.handle_async_request(request)
-        raw = response.headers.get("retry-after", "")
-        if _RETRY_AFTER.fullmatch(raw):
-            _retry_after.set(int(raw))
+        _retry_after.set(response.headers.get("retry-after", ""))
         return response
 
     async def aclose(self) -> None:
@@ -44,7 +42,7 @@ class _RetryAfterTransport(httpx.AsyncBaseTransport):
 
 @contextmanager
 def _scope_errors() -> Iterator[None]:
-    token = _retry_after.set(None)
+    token = _retry_after.set("")
     try:
         yield
     except sdk.PortalCodeInvalid:
@@ -54,7 +52,8 @@ def _scope_errors() -> Iterator[None]:
     except sdk.PortalSessionRevoked:
         raise PortalSessionRevoked() from None
     except sdk.PortalUnavailable:
-        raise PortalUnavailable(_retry_after.get()) from None
+        raw = _retry_after.get()
+        raise PortalUnavailable(int(raw) if _RETRY_AFTER.fullmatch(raw) else None) from None
     finally:
         _retry_after.reset(token)
 
@@ -84,7 +83,7 @@ class PortalClient:
         transport: httpx.AsyncBaseTransport | None = None,
         production: bool = False,
     ):
-        if not 0 < exchange_timeout <= 30 or not 0 < introspect_timeout <= 30:
+        if max(exchange_timeout, introspect_timeout) > 30:
             raise ValueError("invalid_portal_timeout")
         if transport is None:
             transport = httpx.AsyncHTTPTransport(verify=True, trust_env=False, retries=0)

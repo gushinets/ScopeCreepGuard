@@ -58,6 +58,10 @@ class VerifiedOwner:
     consumer_policy_revision: int
     valid_until: datetime
 
+    @property
+    def identity(self) -> tuple[str, str, UUID]:
+        return self.tenant_id, self.region, self.user_id
+
 
 @dataclass(frozen=True)
 class PortalCredential:
