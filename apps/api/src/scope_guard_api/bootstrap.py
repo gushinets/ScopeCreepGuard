@@ -124,7 +124,7 @@ def lifespan(settings):
         database = create_database(settings)
         app.state.database = database
         try:
-            if settings.llm_workflow or settings.portal_api_url is not None:
+            if settings.llm_workflow or app.state.portal is not None:
                 from scope_guard.database.schema_verification import verify_portal_sessions_schema
 
                 if database is None:
@@ -157,7 +157,7 @@ def configure_app(application, settings):
 
 def portal_client(settings):
     """The only server-side owner of the Portal service credential."""
-    if settings.portal_api_url is None:
+    if settings.portal_authorize_url is None:
         return None
     from scope_guard.integrations.anytoolai.portal import PortalClient
 

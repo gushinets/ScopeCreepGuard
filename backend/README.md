@@ -99,9 +99,12 @@ keys for all directions and rotation slots. For each direction put the new
 key on the receiving side first, switch the sender, verify both directions, and
 remove the previous slot from the receiver. For browser login settings, see the
 [Portal configuration in the root README](../README.md#настройки-anytoolai-payment-portal).
-Set the inbound key and permissions to enable manifest access. With inbound
-settings, a native API launch also requires an explicit
-`SCOPE_GUARD_PORTAL_INTROSPECT_TIMEOUT`. Compose supplies 2 seconds by default.
+Set the inbound key and permissions to enable manifest access. To run the API
+with only the service integration, supply the settings above, including the
+explicit introspection timeout, and leave the browser authorize and callback
+URLs unset. The manifest can be served without PostgreSQL in this mode.
+The deployment Compose configuration enables browser login and supplies a
+2-second introspection timeout by default.
 
 Portal reads `GET /internal/v1/capability-manifest?tenant_id=anytoolai&region=ru`
 on the SCG Nginx origin. Send its inbound service Bearer and omit browser
@@ -151,6 +154,8 @@ Compare the public catalog list and SCG detail before and after the change,
 check that the old product remains readable, and verify both service
 directions and key overlap before retiring the old keys.
 
+The contract script's F03 case checks the runbook text. Confirm F03 by reviewing
+the recorded outcome of each applicable check and the reason for each skip.
 Record source revisions, working-tree changes, image IDs and revision labels,
 status codes and sanitized outcomes. Keep credentials, cookies and raw
 delegations out of evidence. SCG covers C02–C05, C07–C12 and its receiving

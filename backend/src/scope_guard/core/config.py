@@ -88,7 +88,7 @@ class Settings(PortalEnvironment):
 
     @model_validator(mode="after")
     def validate_portal(self):
-        if self.portal_api_url is None:
+        if self.portal_authorize_url is None:
             return self
         # The Portal redirects only to this fixed callback, so it must be the
         # product's own page on an origin that already admits browser requests.
