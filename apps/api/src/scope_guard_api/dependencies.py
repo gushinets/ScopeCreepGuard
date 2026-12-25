@@ -1,18 +1,34 @@
-from fastapi import Request
+from typing import Annotated
+
+from fastapi import Depends, Request
+from scope_guard.domain.auth.validation import AuthError
+from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
+from scope_guard.services.auth.use_cases import AuthService
 
 from scope_guard_api import bootstrap
 
 
-def auth_service(request: Request):
+def auth_service(request: Request) -> AuthService:
     return bootstrap.auth_service(request)
+
+
+AuthDependency = Annotated[AuthService, Depends(auth_service)]
 
 
 def profile_service(request: Request):
     return bootstrap.profile_service(request)
 
 
-async def current_owner(request: Request) -> dict[str, str]:
-    return await bootstrap.current_owner(request)
+async def session_owner(request: Request, service: AuthService) -> dict[str, str]:
+    return await service.owner(request.cookies.get(SESSION_COOKIE_NAME))
+
+
+async def current_owner(request: Request, service: AuthDependency) -> dict[str, str]:
+    owner = await session_owner(request, service)
+    # A tab can still display A after another tab has switched the shared cookie to B.
+    if request.headers.get("X-SCG-Owner", owner["id"]) != owner["id"]:
+        raise AuthError("errors.authRequired", 401)
+    return owner
 
 
 def project_service(request: Request):

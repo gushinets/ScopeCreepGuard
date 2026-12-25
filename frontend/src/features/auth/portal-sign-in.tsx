@@ -4,10 +4,9 @@ import { useTranslations } from 'use-intl'
 import { apiJson, ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
 import type { components } from '@/shared/api/generated'
-import { publicDestination } from '@/shared/config/navigation'
 import { Button } from '@/shared/ui/button'
 import { AuthShell } from './auth-shell'
-import { authorizePage, entryPage } from './portal'
+import { authorizePage, entryPage, portalDestination } from './portal'
 import { useSession } from './session'
 
 type Status = 'idle' | 'waiting' | 'failed'
@@ -25,7 +24,7 @@ export function PortalSignIn({ leave = leaveForPortal }: { leave?: (url: string)
   const [status, setStatus] = useState<Status>('idle')
   const [error, setError] = useState<ErrorCode | ''>('')
   const action = useRef<HTMLButtonElement>(null)
-  const [returnTo] = publicDestination(params.get('returnTo')).split('#', 1)
+  const returnTo = portalDestination(params.get('returnTo'))
   useEffect(() => {
     if (status === 'failed' || (status === 'idle' && navigationState?.fromPortalCallback)) {
       action.current?.focus()

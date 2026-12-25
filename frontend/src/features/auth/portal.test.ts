@@ -80,10 +80,13 @@ it('captures the pair once and never reads the erased fragment again', () => {
 })
 
 it('sends exactly one exchange per pair, even after a remount', async () => {
-  const send = vi.fn().mockResolvedValue({ user: { id: 'owner' } })
+  const answer = { user: { id: 'owner' }, returnTo: '/history' }
+  const send = vi.fn().mockResolvedValue(answer)
   const value = pair('once')
-  await expect(exchangeOnce(value, send)).resolves.toEqual({ user: { id: 'owner' } })
-  await expect(exchangeOnce(value, send)).resolves.toEqual({ user: { id: 'owner' } })
+  const exchange = exchangeOnce(value, send)
+  expect(exchangeOnce(value, send)).toBe(exchange)
+  await expect(exchange).resolves.toEqual(answer)
+  await expect(exchangeOnce(value, send)).resolves.toEqual(answer)
   expect(send).toHaveBeenCalledTimes(1)
 })
 

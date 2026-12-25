@@ -10,9 +10,13 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import httpx
+import payments_portal_sdk as sdk
 import pytest
+from portal_double import pkce_challenge
 
 from scope_guard.domain.auth.portal import (
+    AuthorizationAttempt,
+    DelegatedGrant,
     PortalCodeInvalid,
     PortalCredential,
     PortalError,
@@ -137,10 +141,43 @@ def introspect(client):
     return client.introspect(PortalCredential(TOKEN))
 
 
-def test_exchange_proves_the_delegation_and_returns_only_a_verified_owner():
+def test_begin_delegates_to_the_sdk_without_http(monkeypatch):
+    observed = []
+    begin = sdk.PortalClient.begin
+
+    def observe(client):
+        attempted = begin(client)
+        observed.append(attempted)
+        return attempted
+
+    monkeypatch.setattr(sdk.PortalClient, "begin", observe)
+    double = Double()
+    client = build(double)
+    try:
+        attempt = client.begin()
+    finally:
+        asyncio.run(client.aclose())
+    (expected,) = observed
+    assert type(attempt) is AuthorizationAttempt
+    assert attempt == AuthorizationAttempt(
+        expected.state, expected.code_verifier, expected.code_challenge, expected.authorize_url
+    )
+    assert double.requests == []
+
+
+def test_exchange_proves_the_delegation_and_returns_only_a_verified_owner(monkeypatch):
+    exchanged = []
+    sdk_exchange = sdk.PortalClient.exchange
+
+    async def observe(client, code, code_verifier):
+        exchanged.append((code, code_verifier))
+        return await sdk_exchange(client, code, code_verifier)
+
+    monkeypatch.setattr(sdk.PortalClient, "exchange", observe)
     grant, double = call(
         exchange, answer(exchange_body()), answer(introspection_body(consumer_policy_revision=4))
     )
+    assert exchanged == [(CODE, VERIFIER)]
     issued, inspected = double.requests
     assert len(double.requests) == 2
     assert issued.method == inspected.method == "POST"
@@ -150,6 +187,7 @@ def test_exchange_proves_the_delegation_and_returns_only_a_verified_owner():
     assert issued.headers["authorization"] == f"Bearer {SERVICE_KEY}"
     assert inspected.headers["authorization"] == f"Bearer {SERVICE_KEY}"
     assert "origin" not in issued.headers and "origin" not in inspected.headers
+    assert "cookie" not in issued.headers and "cookie" not in inspected.headers
     assert json.loads(issued.content) == {"code": CODE, "code_verifier": VERIFIER}
     assert json.loads(inspected.content) == {"access_token": TOKEN}
     assert issued.extensions["timeout"] == {
@@ -164,12 +202,49 @@ def test_exchange_proves_the_delegation_and_returns_only_a_verified_owner():
         "write": 2.0,
         "pool": 2.0,
     }
-    assert grant.credential.value == TOKEN
+    assert type(grant) is DelegatedGrant
+    assert grant.credential == PortalCredential(TOKEN)
     assert TOKEN not in repr(grant.credential)
     assert grant.owner == VerifiedOwner(
         TENANT, REGION, UUID(USER_ID), 4, datetime(2026, 11, 9, 4, 29, 55, tzinfo=UTC)
     )
     assert TOKEN not in repr(grant)
+
+
+def test_introspection_delegates_the_saved_credential_to_the_sdk(monkeypatch):
+    inspected = []
+    sdk_introspect = sdk.PortalClient.introspect
+
+    async def observe(client, credential):
+        inspected.append(credential)
+        return await sdk_introspect(client, credential)
+
+    monkeypatch.setattr(sdk.PortalClient, "introspect", observe)
+    double = Double(
+        answer(exchange_body()),
+        answer(introspection_body(consumer_policy_revision=4)),
+        answer(introspection_body(consumer_policy_revision=5)),
+    )
+
+    async def scenario():
+        client = build(double)
+        try:
+            grant = await exchange(client)
+            inspected.clear()
+            return await client.introspect(grant.credential)
+        finally:
+            await client.aclose()
+
+    owner = asyncio.run(scenario())
+    assert inspected == [sdk.PortalCredential(TOKEN)]
+    assert [request.url.path.rsplit("/", 1)[-1] for request in double.requests] == [
+        "exchange",
+        "introspect",
+        "introspect",
+    ]
+    assert owner == VerifiedOwner(
+        TENANT, REGION, UUID(USER_ID), 5, datetime(2026, 11, 9, 4, 29, 55, tzinfo=UTC)
+    )
 
 
 def test_exchange_keeps_the_earliest_deadline_of_both_answers():
@@ -203,9 +278,23 @@ def test_exchange_preserves_opaque_bearers_with_trailing_padding(token):
         (422, "backend_session_request_invalid", PortalUnavailable),
     ],
 )
-def test_exchange_distinguishes_identity_refusals_from_service_refusals(status, code, expected):
+def test_exchange_distinguishes_identity_refusals_from_service_refusals(
+    status, code, expected, monkeypatch
+):
+    observed = []
+    sdk_exchange = sdk.PortalClient.exchange
+
+    async def observe(client, *args):
+        try:
+            return await sdk_exchange(client, *args)
+        except sdk.PortalError as error:
+            observed.append(type(error))
+            raise
+
+    monkeypatch.setattr(sdk.PortalClient, "exchange", observe)
     error, double = refused(exchange, refusal(status, code))
     assert type(error) is expected
+    assert observed == [getattr(sdk, expected.__name__)]
     assert len(double.requests) == 1
 
 
@@ -283,6 +372,45 @@ def test_dependency_failures_honor_retry_after(response, retry_after):
     assert len(double.requests) == 1
 
 
+@pytest.mark.parametrize(
+    "last,retry_after",
+    [
+        (answer(b"{}", 503), None),
+        (answer(b"{}", 503, headers={"Retry-After": "7"}), 7),
+        (httpx.ReadTimeout("no response"), None),
+    ],
+)
+def test_exchange_only_forwards_retry_after_from_the_failed_call(last, retry_after):
+    issued = answer(exchange_body(), headers={"Retry-After": "19"})
+    error, double = refused(exchange, issued, last)
+    assert type(error) is PortalUnavailable
+    assert error.retry_after == retry_after
+    assert [request.url.path.rsplit("/", 1)[-1] for request in double.requests] == [
+        "exchange",
+        "introspect",
+    ]
+
+
+@pytest.mark.parametrize(
+    "values,expected",
+    [
+        (["1"], 1),
+        (["999999"], 999999),
+        (["0"], None),
+        (["01"], None),
+        (["1000000"], None),
+        (["-1"], None),
+        (["Wed, 21 Oct 2015 07:28:00 GMT"], None),
+        (["1", "17"], None),
+    ],
+)
+def test_retry_after_accepts_only_one_bounded_delta(values, expected):
+    response = httpx.Response(503, headers=[("Retry-After", value) for value in values])
+    error, _ = refused(introspect, response)
+    assert type(error) is PortalUnavailable
+    assert error.retry_after == expected
+
+
 def test_a_redirect_is_never_followed_with_the_service_bearer():
     redirect = httpx.Response(307, headers={"location": "https://elsewhere.example/introspect"})
     error, double = refused(introspect, redirect)
@@ -290,11 +418,16 @@ def test_a_redirect_is_never_followed_with_the_service_bearer():
     assert len(double.requests) == 1
 
 
-def test_unusable_credentials_never_reach_the_portal():
+def test_unusable_credentials_never_reach_the_portal(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("unusable local bearer reached SDK")
+
+    monkeypatch.setattr(sdk.PortalClient, "introspect", unexpected)
     error, double = refused(
         lambda client: client.introspect(PortalCredential("short")), answer(introspection_body())
     )
     assert type(error) is PortalSessionRevoked
+    assert double.requests == []
     error, double = refused(lambda client: client.exchange("c" * 42, VERIFIER))
     assert type(error) is PortalCodeInvalid
     error, double = refused(lambda client: client.exchange(CODE, "v" * 42))
@@ -392,6 +525,43 @@ class ResponseStream(httpx.AsyncByteStream):
         self.closed = True
 
 
+def test_portal_transport_keeps_sdk_network_defaults(monkeypatch):
+    configured = []
+    transports = []
+    sdk_init = sdk.PortalClient.__init__
+    transport_init = httpx.AsyncHTTPTransport.__init__
+    client_init = httpx.AsyncClient.__init__
+
+    def observe_sdk(client, **options):
+        configured.append(options["transport"])
+        sdk_init(client, **options)
+
+    def observe_transport(transport, *, verify=True, trust_env=True, retries=0, **options):
+        transports.append((verify, trust_env, retries))
+        transport_init(transport, verify=verify, trust_env=trust_env, retries=retries, **options)
+
+    def observe_httpx(client, *, follow_redirects=False, trust_env=True, **options):
+        assert not follow_redirects
+        assert not trust_env
+        client_init(client, follow_redirects=follow_redirects, trust_env=trust_env, **options)
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setattr(sdk.PortalClient, "__init__", observe_sdk)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", observe_transport)
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", observe_httpx)
+    client = portal.PortalClient(
+        api_url="https://portal.example",
+        authorize_url="https://portal.example/ru/backend/authorize",
+        service_key=SERVICE_KEY,
+        consumer_id=CONSUMER,
+        tenant_id=TENANT,
+        region=REGION,
+    )
+    asyncio.run(client.aclose())
+    assert len(configured) == 1 and isinstance(configured[0], httpx.AsyncBaseTransport)
+    assert transports == [(True, False, 0)]
+
+
 @pytest.mark.parametrize("status,expected_chunks", [(200, 3), (401, 3), (503, 0)])
 def test_portal_limits_reads_and_always_closes_responses(status, expected_chunks):
     stream = ResponseStream()
@@ -467,15 +637,17 @@ def test_no_refusal_or_success_carries_a_secret(caplog):
 
 
 def test_pkce_challenge_matches_the_published_example():
-    assert portal.pkce_challenge(VERIFIER) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert pkce_challenge(VERIFIER) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 
 
 def test_authorization_carries_exactly_the_four_parameters_without_a_callback():
-    attempt = portal.begin_authorization("https://portal.example/ru/backend/authorize", CONSUMER)
+    client = build(Double())
+    attempt = client.begin()
+    asyncio.run(client.aclose())
     assert re.fullmatch(r"[A-Za-z0-9_-]{43}", attempt.state)
     assert re.fullmatch(r"[A-Za-z0-9_-]{43}", attempt.code_challenge)
     assert re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", attempt.code_verifier)
-    assert portal.pkce_challenge(attempt.code_verifier) == attempt.code_challenge
+    assert pkce_challenge(attempt.code_verifier) == attempt.code_challenge
     assert attempt.code_verifier not in repr(attempt)
     url = urlsplit(attempt.authorize_url)
     assert (url.scheme, url.netloc, url.path, url.fragment) == (
@@ -493,8 +665,9 @@ def test_authorization_carries_exactly_the_four_parameters_without_a_callback():
 
 
 def test_every_login_attempt_is_new():
-    first = portal.begin_authorization("https://portal.example/en/backend/authorize", CONSUMER)
-    second = portal.begin_authorization("https://portal.example/en/backend/authorize", CONSUMER)
+    client = build(Double(), authorize_url="https://portal.example/en/backend/authorize")
+    first, second = client.begin(), client.begin()
+    asyncio.run(client.aclose())
     assert (first.state, first.code_verifier) != (second.state, second.code_verifier)
 
 
@@ -527,9 +700,21 @@ def test_client_begin_returns_the_configured_authorize_page():
     assert attempt.authorize_url.startswith("https://portal.example/ru/backend/authorize?")
 
 
-def test_a_local_stand_may_use_plain_http_on_loopback():
-    assert portal.api_origin("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
-    assert portal.api_origin("https://portal.example/") == "https://portal.example"
+@pytest.mark.parametrize("api_url", ["http://127.0.0.1:8080", "https://portal.example/"])
+def test_a_local_stand_may_use_plain_http_on_loopback(api_url):
+    double = Double(answer(introspection_body()))
+
+    async def scenario():
+        client = build(double, api_url=api_url)
+        try:
+            return await introspect(client)
+        finally:
+            await client.aclose()
+
+    assert isinstance(asyncio.run(scenario()), VerifiedOwner)
+    assert str(double.requests[0].url) == (
+        api_url.rstrip("/") + "/internal/v1/backend-sessions/introspect"
+    )
 
 
 def test_portal_response_cannot_attach_cookies_to_the_next_request():
