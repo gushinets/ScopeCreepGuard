@@ -2,8 +2,12 @@
 
 import argparse
 import json
+import os
 import subprocess
+from contextlib import chdir
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE_REVISION = "c25616d083a73618fb163900f76904bd30fce0d4"
@@ -77,11 +81,15 @@ def verify_docs(checkout):
         assert f"| {field} | `{value}` |" in documentation
 
 
+@patch.dict(os.environ, clear=True, PYTHON_DOTENV_DISABLED="1", LITELLM_LOCAL_MODEL_COST_MAP="True")
 def fetch_scg():
     from fastapi.testclient import TestClient
-    from scope_guard_api.main import create_app
 
     from scope_guard.core.config import Settings
+
+    # Importing main also creates a default app whose Settings reads .env from the cwd.
+    with TemporaryDirectory() as directory, chdir(directory):
+        from scope_guard_api.main import create_app
 
     incoming = "test-incoming-" + "i" * 32
     config = Settings(

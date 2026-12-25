@@ -44,6 +44,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     : phase === 'unavailable' || phase === 'suspended' ? ERROR_CODES.authServiceUnavailable : ''
   const pending = useRef<Promise<AuthUser | null> | null>(null)
   const signingOut = useRef(false)
+  const sessionEvents = useRef<AbortController | null>(null)
   const rejected = useRef(false)
   const replace = useCallback((next: Session) => {
     sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
@@ -114,14 +115,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         recheck(true)
       }
     }
-    window.addEventListener('focus', focus)
-    window.addEventListener('pageshow', restored)
-    window.addEventListener('scg:session-expired', expired)
-    return () => {
-      window.removeEventListener('focus', focus)
-      window.removeEventListener('pageshow', restored)
-      window.removeEventListener('scg:session-expired', expired)
-    }
+    const controller = new AbortController()
+    sessionEvents.current = controller
+    const { signal } = controller
+    window.addEventListener('focus', focus, { signal })
+    window.addEventListener('pageshow', restored, { signal })
+    window.addEventListener('scg:session-expired', expired, { signal })
+    return () => controller.abort()
   }, [refresh, logoutFailed])
   async function logout() {
     if (signingOut.current || phase === 'signedOut') return
@@ -142,6 +142,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } catch (failure) {
       const response = failure instanceof ApiClientError ? failure : null
       if (response?.status !== 400 && response?.status !== 401) {
+        // Focus can return before React cleans up the previous session's listeners.
+        sessionEvents.current?.abort()
         return replace({ phase: 'logoutFailed', user: null, target: target ?? response?.headers.get(targetHeader) ?? undefined })
       }
       replace({ phase: 'checking', user: null })
