@@ -506,6 +506,8 @@ REVISION_VALIDATORS[LLM_ALIAS_REVISION] = verify_alias_schema
 
 
 def verify_runtime_schema(connection: Connection) -> None:
+    if connection.exec_driver_sql("SELECT to_regclass('public.alembic_version')").scalar() is None:
+        raise SchemaCompatibilityError([SchemaDifference("missing_alembic_revision")])
     revisions = connection.exec_driver_sql("SELECT version_num FROM public.alembic_version")
     if revisions.scalars().all() != [LLM_COMMAND_REVISION]:
         raise SchemaCompatibilityError([SchemaDifference("expected_" + LLM_COMMAND_REVISION)])

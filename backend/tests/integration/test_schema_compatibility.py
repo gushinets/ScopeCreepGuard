@@ -135,6 +135,7 @@ def test_b08_command_alias_catalog_and_scope_constraints(joined_agreement):
     [
         ("0012_portal_sessions", None),
         ("0013_llm_command_aliases", None),
+        ("head", "DROP TABLE public.alembic_version"),
         ("head", "DROP TABLE llm_command_aliases"),
         ("head", "ALTER TABLE llm_operations DISABLE TRIGGER maintain_llm_command_key"),
     ],
@@ -145,10 +146,11 @@ def test_b08_api_and_worker_refuse_incomplete_command_schema(
     engine = create_engine(normalize_url(disposable_url))
     with engine.begin() as connection:
         migrate(connection, target=target)
-        previous = current_revision(connection)
         if damage:
             connection.execute(text(damage))
+        previous = current_revision(connection)
         alias_table = connection.scalar(text("SELECT to_regclass('public.llm_command_aliases')"))
+    expected_error = "missing_alembic_revision" if previous is None else None
     settings = Settings(
         _env_file=None,
         database_url=disposable_url,
@@ -156,7 +158,7 @@ def test_b08_api_and_worker_refuse_incomplete_command_schema(
         llm_workflow=True,
     )
     app = create_app(settings)
-    with pytest.raises(SchemaCompatibilityError), TestClient(app):
+    with pytest.raises(SchemaCompatibilityError, match=expected_error), TestClient(app):
         pytest.fail("API accepted an incompatible schema")
     spec = importlib.util.spec_from_file_location(
         "command_schema_worker", Path(__file__).parents[3] / "apps/worker/main.py"
@@ -170,7 +172,7 @@ def test_b08_api_and_worker_refuse_incomplete_command_schema(
         database = Database(normalize_url(disposable_url))
         monkeypatch.setattr(module, "create_database", lambda _: database)
         try:
-            with pytest.raises(SchemaCompatibilityError):
+            with pytest.raises(SchemaCompatibilityError, match=expected_error):
                 await module.main()
         finally:
             await database.close()
