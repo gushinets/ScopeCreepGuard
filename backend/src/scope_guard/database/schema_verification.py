@@ -262,8 +262,8 @@ def _verify_llm_schema_v5(connection: Connection) -> None:
 
 PORTAL_REVISION = "0012_portal_sessions"
 PORTAL_TABLES = ("portal_login_attempts", "portal_sessions", "portal_policy_revisions")
-LLM_COMMAND_REVISION = "0013_llm_command_aliases"
-LLM_COMMAND_TABLE = "llm_command_aliases"
+LLM_ALIAS_REVISION = "0013_llm_command_aliases"
+LLM_COMMAND_REVISION = "0014_llm_command_keys"
 
 PROFILE_TABLES = TABLES + (
     "draft_revisions",
@@ -289,7 +289,7 @@ def inspect_profile_schema(
     email_confirmation=False,
     password_recovery=False,
     portal_sessions=False,
-    llm_command_aliases=False,
+    command_tables=(),
 ) -> dict:
     """Whole managed catalog, including all behavior and immutable guard definitions."""
     actual = inspect_schema(
@@ -299,7 +299,7 @@ def inspect_profile_schema(
         + (("email_confirmation_attempts",) if email_confirmation else ())
         + (("email_jobs", "recovery_limits") if password_recovery else ())
         + (PORTAL_TABLES if portal_sessions else ())
-        + ((LLM_COMMAND_TABLE,) if llm_command_aliases else ()),
+        + command_tables,
     )
     actual["functions"] = [
         dict(row)
@@ -321,7 +321,7 @@ def verify_profile_schema(
     email_confirmation=False,
     password_recovery=False,
     portal_sessions=False,
-    llm_command_aliases=False,
+    command_revision=None,
 ) -> None:
     verify_managed_schema(connection)
     expected = json.loads(
@@ -341,9 +341,16 @@ def verify_profile_schema(
         )
         .read_text(encoding="utf-8")
     )
-    if llm_command_aliases:
-        catalog = Path(__file__).with_name(f"{LLM_COMMAND_REVISION}_schema.json")
-        expected["tables"].update(json.loads(catalog.read_text(encoding="utf-8")))
+    command_tables = ()
+    if command_revision:
+        catalog = Path(__file__).with_name(f"{command_revision}_schema.json")
+        commands = json.loads(catalog.read_text(encoding="utf-8"))
+        if command_revision == LLM_ALIAS_REVISION:
+            commands = {"tables": commands, "functions": []}
+        command_tables = tuple(commands["tables"].keys() - expected["tables"].keys())
+        expected["tables"].update(commands["tables"])
+        expected["functions"].extend(commands["functions"])
+        expected["functions"].sort(key=lambda function: function["name"])
     if nonblocking:
         for constraint in expected["tables"]["llm_operations"]["constraints"]:
             if constraint["name"] == "llm_operations_kind_check":
@@ -358,7 +365,7 @@ def verify_profile_schema(
             email_confirmation=email_confirmation,
             password_recovery=password_recovery,
             portal_sessions=portal_sessions,
-            llm_command_aliases=llm_command_aliases,
+            command_tables=command_tables,
         ),
         expected,
     )
@@ -377,7 +384,7 @@ def verify_profile_schema(
             - ({"email_confirmation_attempts"} if email_confirmation else set())
             - ({"email_jobs", "recovery_limits"} if password_recovery else set())
             - (set(PORTAL_TABLES) if portal_sessions else set())
-            - ({LLM_COMMAND_TABLE} if llm_command_aliases else set())
+            - set(command_tables)
             - {"alembic_version"}
         )
     )
@@ -392,6 +399,8 @@ def verify_llm_schema(connection: Connection) -> None:
     )
     if revisions == [LLM_COMMAND_REVISION]:
         verify_runtime_schema(connection)
+    elif revisions == [LLM_ALIAS_REVISION]:
+        verify_alias_schema(connection)
     elif revisions == [PORTAL_REVISION]:
         verify_portal_sessions_schema(connection)
     elif revisions == ["0011_password_recovery"]:
@@ -414,6 +423,8 @@ def verify_nonblocking_schema(connection):
     revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
     if revision == LLM_COMMAND_REVISION:
         verify_runtime_schema(connection)
+    elif revision == LLM_ALIAS_REVISION:
+        verify_alias_schema(connection)
     elif revision == PORTAL_REVISION:
         verify_portal_sessions_schema(connection)
     elif revision == "0011_password_recovery":
@@ -487,11 +498,18 @@ def verify_portal_sessions_schema(connection: Connection) -> None:
 REVISION_VALIDATORS[PORTAL_REVISION] = verify_portal_sessions_schema
 
 
+def verify_alias_schema(connection: Connection) -> None:
+    verify_profile_schema(connection, portal_sessions=True, command_revision=LLM_ALIAS_REVISION)
+
+
+REVISION_VALIDATORS[LLM_ALIAS_REVISION] = verify_alias_schema
+
+
 def verify_runtime_schema(connection: Connection) -> None:
     revisions = connection.exec_driver_sql("SELECT version_num FROM public.alembic_version")
     if revisions.scalars().all() != [LLM_COMMAND_REVISION]:
         raise SchemaCompatibilityError([SchemaDifference("expected_" + LLM_COMMAND_REVISION)])
-    verify_profile_schema(connection, portal_sessions=True, llm_command_aliases=True)
+    verify_profile_schema(connection, portal_sessions=True, command_revision=LLM_COMMAND_REVISION)
 
 
 REVISION_VALIDATORS[LLM_COMMAND_REVISION] = verify_runtime_schema

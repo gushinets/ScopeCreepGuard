@@ -21,7 +21,8 @@ from scope_guard.domain.llm.runtime import digest
 pytestmark = pytest.mark.integration
 
 
-def test_b07_command_outcomes_survive_upgrade_from_portal_sessions(disposable_url):
+@pytest.fixture
+def historical_commands(disposable_url):
     engine = create_engine(normalize_url(disposable_url))
     with engine.begin() as connection:
         migrate(connection, target="0012_portal_sessions")
@@ -90,6 +91,17 @@ def test_b07_command_outcomes_survive_upgrade_from_portal_sessions(disposable_ur
                     ),
                     {"op": oid, "stage": stage, "hash": digest({})},
                 )
+    try:
+        yield engine, owner, project, draft, commands
+    finally:
+        engine.dispose()
+
+
+def test_b07_command_outcomes_survive_upgrade_from_portal_sessions(
+    disposable_url, historical_commands
+):
+    engine, owner, _, draft, commands = historical_commands
+    with engine.begin() as connection:
         before = tuple(
             connection.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY t.id").all()
             for table in ("llm_operations", "llm_steps")
@@ -118,7 +130,39 @@ def test_b07_command_outcomes_survive_upgrade_from_portal_sessions(disposable_ur
                 assert replay.json()["error"] == read["error"]["code"]
             if state == "succeeded":
                 assert replay.json() == read["result"] == {"applied": False}
-    engine.dispose()
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_b08_upgrade_reserves_existing_keys_or_rejects_ambiguity(historical_commands, collision):
+    engine, owner, project, _, commands = historical_commands
+    operation = commands["queued"][0]
+    key = commands["succeeded"][1]["operationId"] if collision else str(uuid4())
+    with engine.begin() as connection:
+        migrate(connection, target="0013_llm_command_aliases")
+        connection.execute(
+            text("UPDATE llm_operations SET kind='agreement' WHERE id=:id"), {"id": operation}
+        )
+        connection.execute(
+            text("INSERT INTO llm_command_aliases VALUES (:owner,:project,:key,:id,'alias')"),
+            {"owner": owner, "project": project, "key": key, "id": operation},
+        )
+    if collision:
+        with pytest.raises(IntegrityError) as conflict, engine.begin() as connection:
+            migrate(connection, target="head")
+        assert conflict.value.orig.sqlstate == "23505"
+    with engine.begin() as connection:
+        if collision:
+            assert current_revision(connection) == "0013_llm_command_aliases"
+            assert connection.scalar(text("SELECT to_regclass('public.llm_command_keys')")) is None
+        else:
+            migrate(connection, target="head")
+            reserved = set(
+                connection.scalars(text("SELECT command_key::text FROM llm_command_keys"))
+            )
+            assert reserved == {key, *(body["operationId"] for _, body in commands.values())}
+        assert connection.execute(
+            text("SELECT command_key::text,operation_id,request_hash FROM llm_command_aliases")
+        ).one() == (key, operation, "alias")
 
 
 def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposable_url):

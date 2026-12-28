@@ -37,6 +37,10 @@ the active agreement operation. Admission records the additional key and its
 request hash in `llm_command_aliases` before responding. Each operation accepts
 up to ten additional keys under the project lock. Further joins return HTTP 429.
 All acknowledged keys still replay the same operation and its terminal outcome.
+A shared primary key on `llm_command_keys(owner_id, project_id, command_key)`
+prevents collisions between primary keys and aliases. PostgreSQL triggers
+reserve keys in the transaction that writes either source table. Migration
+`0014_llm_command_keys` imports both sets and aborts on any existing collision.
 A newer revision conflicts with in-flight work. Previously unrecorded keys
 cannot be recovered from similarity to a saved operation.
 

@@ -639,7 +639,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                 == mounts
             )
             head = sql("SELECT version_num FROM alembic_version")
-            assert head == "0013_llm_command_aliases"
+            assert head == "0014_llm_command_keys"
             assert "migration_complete" in logs()
             # Migration may have been rerun as a no-op by later component commands.
             assert "migration_start" in logs()

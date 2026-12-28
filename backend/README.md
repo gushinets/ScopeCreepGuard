@@ -48,7 +48,7 @@ server-side client lives in `scope_guard.integrations.anytoolai`; the domain
 module `scope_guard.domain.auth.portal` stays free of transport and persistence
 types. `AuthService` binds one short-lived attempt to a browser, redeems it once
 and introspects the delegation on every protected request. Startup requires
-revision `0013_llm_command_aliases` and its complete catalog; run the existing
+revision `0014_llm_command_keys` and its complete catalog. Run the existing
 migration gate before starting the API.
 
 There is no email process, SMTP adapter or local credential store. Historical

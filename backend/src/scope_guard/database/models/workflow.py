@@ -60,12 +60,13 @@ _manifest["tables"].update(
     json.loads(
         Path(__file__)
         .parents[1]
-        .joinpath("0013_llm_command_aliases_schema.json")
+        .joinpath("0014_llm_command_keys_schema.json")
         .read_text(encoding="utf-8")
-    )
+    )["tables"]
 )
 PRIMARY_KEYS = {
     "llm_command_aliases": ("owner_id", "project_id", "command_key"),
+    "llm_command_keys": ("owner_id", "project_id", "command_key"),
     "profile_preferences": ("profile_id",),
     "marketing_metrics": ("report_date",),
     "portal_policy_revisions": ("consumer_id", "user_id"),

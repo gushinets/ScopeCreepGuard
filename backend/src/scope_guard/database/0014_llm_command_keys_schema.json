@@ -1,0 +1,508 @@
+{
+  "tables": {
+    "llm_command_aliases": {
+      "kind": "r",
+      "rls": false,
+      "force_rls": false,
+      "columns": [
+        {
+          "name": "command_key",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "operation_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "owner_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "project_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "request_hash",
+          "type": "text",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ],
+      "constraints": [
+        {
+          "name": "llm_command_aliases_command_key_fk",
+          "type": "f",
+          "definition": "FOREIGN KEY (owner_id, project_id, command_key) REFERENCES llm_command_keys(owner_id, project_id, command_key) ON UPDATE RESTRICT ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED",
+          "validated": true,
+          "deferrable": true,
+          "deferred": true
+        },
+        {
+          "name": "llm_command_aliases_owner_id_project_id_operation_id_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (owner_id, project_id, operation_id) REFERENCES llm_operations(owner_id, project_id, id) ON DELETE RESTRICT",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_command_aliases_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (owner_id, project_id, command_key)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "llm_command_aliases_pkey",
+          "definition": "CREATE UNIQUE INDEX llm_command_aliases_pkey ON public.llm_command_aliases USING btree (owner_id, project_id, command_key)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        }
+      ],
+      "triggers": [
+        {
+          "name": "maintain_llm_command_key",
+          "definition": "CREATE TRIGGER maintain_llm_command_key AFTER INSERT OR DELETE OR UPDATE OF owner_id, project_id, command_key ON public.llm_command_aliases FOR EACH ROW EXECUTE FUNCTION maintain_llm_command_key()",
+          "enabled": "O"
+        }
+      ]
+    },
+    "llm_command_keys": {
+      "kind": "r",
+      "rls": false,
+      "force_rls": false,
+      "columns": [
+        {
+          "name": "command_key",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "owner_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "project_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ],
+      "constraints": [
+        {
+          "name": "llm_command_keys_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (owner_id, project_id, command_key)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "llm_command_keys_pkey",
+          "definition": "CREATE UNIQUE INDEX llm_command_keys_pkey ON public.llm_command_keys USING btree (owner_id, project_id, command_key)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        }
+      ],
+      "triggers": []
+    },
+    "llm_operations": {
+      "kind": "r",
+      "rls": false,
+      "force_rls": false,
+      "columns": [
+        {
+          "name": "analysis_run_id",
+          "type": "uuid",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "command_key",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "deadline_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "draft_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "epoch",
+          "type": "bigint",
+          "not_null": true,
+          "default": "0",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "error",
+          "type": "jsonb",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "finished_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "frozen_input",
+          "type": "jsonb",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "id",
+          "type": "uuid",
+          "not_null": true,
+          "default": "gen_random_uuid()",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "input_hash",
+          "type": "text",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "kind",
+          "type": "text",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "lease_expires_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "owner_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "physical_calls",
+          "type": "integer",
+          "not_null": true,
+          "default": "0",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "policy",
+          "type": "jsonb",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "project_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "request_hash",
+          "type": "text",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "reserved",
+          "type": "numeric(20,10)",
+          "not_null": true,
+          "default": "0",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "result",
+          "type": "jsonb",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "source_revision",
+          "type": "bigint",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "spent",
+          "type": "numeric(20,10)",
+          "not_null": true,
+          "default": "0",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "not_null": true,
+          "default": "'queued'::text",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "worker_id",
+          "type": "text",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ],
+      "constraints": [
+        {
+          "name": "llm_operations_analysis_run_id_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (analysis_run_id) REFERENCES analysis_runs(id) ON DELETE RESTRICT",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_check",
+          "type": "c",
+          "definition": "CHECK (((status <> 'succeeded'::text) OR ((result IS NOT NULL) AND (finished_at IS NOT NULL))))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_command_key_fk",
+          "type": "f",
+          "definition": "FOREIGN KEY (owner_id, project_id, command_key) REFERENCES llm_command_keys(owner_id, project_id, command_key) ON UPDATE RESTRICT ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED",
+          "validated": true,
+          "deferrable": true,
+          "deferred": true
+        },
+        {
+          "name": "llm_operations_draft_id_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (draft_id) REFERENCES drafts(id) ON DELETE RESTRICT",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_kind_check",
+          "type": "c",
+          "definition": "CHECK ((kind = ANY (ARRAY['check'::text, 'regenerate'::text, 'translate'::text, 'estimate'::text, 'agreement'::text, 'diagnostic'::text])))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_owner_id_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE RESTRICT",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_owner_id_project_id_command_key_key",
+          "type": "u",
+          "definition": "UNIQUE (owner_id, project_id, command_key)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_physical_calls_check",
+          "type": "c",
+          "definition": "CHECK ((physical_calls >= 0))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (id)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_project_id_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_reserved_check",
+          "type": "c",
+          "definition": "CHECK ((reserved >= (0)::numeric))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_scope_id_key",
+          "type": "u",
+          "definition": "UNIQUE (owner_id, project_id, id)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_source_revision_check",
+          "type": "c",
+          "definition": "CHECK ((source_revision > 0))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_spent_check",
+          "type": "c",
+          "definition": "CHECK ((spent >= (0)::numeric))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "llm_operations_status_check",
+          "type": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text])))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "llm_operations_owner_id_project_id_command_key_key",
+          "definition": "CREATE UNIQUE INDEX llm_operations_owner_id_project_id_command_key_key ON public.llm_operations USING btree (owner_id, project_id, command_key)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "llm_operations_pkey",
+          "definition": "CREATE UNIQUE INDEX llm_operations_pkey ON public.llm_operations USING btree (id)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "llm_operations_queue",
+          "definition": "CREATE INDEX llm_operations_queue ON public.llm_operations USING btree (status, lease_expires_at, created_at)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "llm_operations_scope_id_key",
+          "definition": "CREATE UNIQUE INDEX llm_operations_scope_id_key ON public.llm_operations USING btree (owner_id, project_id, id)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        }
+      ],
+      "triggers": [
+        {
+          "name": "maintain_llm_command_key",
+          "definition": "CREATE TRIGGER maintain_llm_command_key AFTER INSERT OR DELETE OR UPDATE OF owner_id, project_id, command_key ON public.llm_operations FOR EACH ROW EXECUTE FUNCTION maintain_llm_command_key()",
+          "enabled": "O"
+        }
+      ]
+    }
+  },
+  "functions": [
+    {
+      "name": "maintain_llm_command_key",
+      "source": "\n    BEGIN\n      IF TG_OP = 'UPDATE' AND (OLD.owner_id, OLD.project_id, OLD.command_key)\n                           = (NEW.owner_id, NEW.project_id, NEW.command_key) THEN\n        RETURN NULL;\n      END IF;\n      IF TG_OP <> 'INSERT' THEN\n        DELETE FROM public.llm_command_keys\n          WHERE owner_id = OLD.owner_id AND project_id = OLD.project_id\n            AND command_key = OLD.command_key;\n      END IF;\n      IF TG_OP <> 'DELETE' THEN\n        INSERT INTO public.llm_command_keys VALUES (NEW.owner_id, NEW.project_id, NEW.command_key);\n      END IF;\n      RETURN NULL;\n    END\n    "
+    }
+  ]
+}
