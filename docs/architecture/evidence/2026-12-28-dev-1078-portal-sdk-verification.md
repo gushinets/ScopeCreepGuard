@@ -23,9 +23,13 @@
 
 Проверка 2.24.0 выполнена на обеих версиях. Полный Compose smoke прошёл с обеими ролями worker и закрытым тестовым объектным хранилищем. Отдельная живая пара проверяет реальный протокол авторизации и не использует платные операции.
 
+При повторной сверке 28 декабря сценарии I01–I12 и браузерные строки v1/A08, A10 и A12 прошли на двух отдельных стендах с Portal `4801feb6`. Для HTTP использован архив `02cace6`, для SDK — рабочее дерево `5b930a5`, где с `2424c1a` изменился только этот отчёт. Scope API и web запускались из исходников. Portal API использовал образ `sha256:be543fff0b2dea7ba1ece6747412350962d82fcb24953f85c43da8ce4527ad61` для HTTP и `sha256:66c0f5f720f2e2bbf5532217a021195b569dac6b0b8c180605b710aa3d8d420e` для SDK. В обоих случаях смонтирован чистый архив Portal `4801feb6`, у образов нет метки ревизии. Повтор F06 описан [отдельно](#подтверждение-f06).
+
+На SDK повторно прошли 27 целевых проверок настроек клиента, TLS, `Retry-After` и чтения ответов. Проверка параллельных отказов использовала отдельную тестовую PostgreSQL.
+
 Для коммита PR `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` прошли backend, compose-minimum, containers, rebase и frontend. Задание `containers` собрало образы из merge-коммита `efdcebfe48af08f1b959654b804aa3a7bed5e8a5` и записало этот SHA в `org.opencontainers.image.revision`. [Application Checks](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52281759468), [журнал сборки](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52281759468/job/161683505592).
 
-### Образы
+### Образы первой проверки
 
 | Ревизия и роль | ID или digest | Метка ревизии |
 |---|---|---|
@@ -46,19 +50,19 @@
 |---|---|---|
 | A01 | Пройдено | Сверены backend и uv.lock, SHA-256 скачанного wheel совпал, HTTPX 0.28.1. |
 | A02 | Пройдено | uv 0.11.19 sync --no-cache --locked в git archive, uv pip check и изолированный импорт. |
-| A03 | Пройдено | Свежий API-образ из чистой копии, SOURCE_REVISION соответствует HEAD, python -I импортирует SDK 0.1.0. |
-| A04 | Пройдено | Задания backend и containers на 2424c1a завершились успешно, включая pin wheel и runtime. |
+| A03 | Пройдено | API-образ из чистой копии `2424c1a` получил её метку `SOURCE_REVISION`. Изолированный импорт через `python -I` в runtime подтвердил SDK 0.1.0. |
+| A04 | Пройдено | На `5b930a5` оба задания использовали merge-коммит `b782c2e36b962735953a737cfa3c465a4539cdd2` и закреплённый wheel 0.1.0. [Backend](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52295060365/job/161727757734) прошёл 1 375 тестов, [containers](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52295060365/job/161727758046) прошёл полный Compose smoke. |
 | B01 | Пройдено | test_begin_delegates_to_the_sdk_without_http. |
 | B02 | Пройдено | test_exchange_proves_the_delegation_and_returns_only_a_verified_owner; наблюдение SDK, X и T, поля и срок. |
 | B03 | Пройдено | test_introspection_delegates_the_saved_credential_to_the_sdk. |
 | B04 | Пройдено | test_only_the_anytoolai_adapter_imports_the_public_sdk, сравнение PortalPort, wire.py и current_owner. |
-| B05 | Пройдено | test_portal_bootstrap_passes_configured_sdk_arguments и проверки таймаутов и localhost в test_config и test_portal_identity. |
+| B05 | Пройдено | `test_portal_bootstrap_passes_configured_sdk_arguments` проверяет передачу настроек с бюджетами `4/1`, `30/1` и `4/30` для локального HTTP и production HTTPS. `test_portal_timeouts_are_bounded` отклоняет `31` для каждого бюджета. |
 | B06 | Пройдено | test_application_shutdown_awaits_the_sdk_transport. |
 | C01 | Пройдено | Четыре сопоставления ошибок, отсутствие SDK context/cause, отказ short до SDK и HTTP-статусы. |
-| C02 | Пройдено | test_exchange_only_forwards_retry_after_from_the_failed_call, все три ветки. |
-| C03 | Пройдено | test_concurrent_introspection_failures_keep_their_own_retry_after с PostgreSQL. |
-| C04 | Пройдено | test_retry_after_accepts_only_one_bounded_delta, включая повторный заголовок. |
-| C05 | Пройдено | Проверки транспорта, TLS, потоков и 16 384 декодированных байт в test_portal_identity и test_portal_client. |
+| C02 | Пройдено | `test_exchange_only_forwards_retry_after_from_the_failed_call` проверяет один X и один T. После X с `Retry-After: 19` отказы T без заголовка, с `7` и до получения ответа дают соответственно пустое значение, `7` и пустое значение. |
+| C03 | Пройдено | `test_concurrent_introspection_failures_keep_their_own_retry_after` с PostgreSQL возвращает обоим параллельным запросам и следующему запросу `503 errors.portalUnavailable`. Заголовок `Retry-After: 17` получает только запрос, которому Portal вернул `429`. После восстановления обе сессии снова получают `200`. |
+| C04 | Пройдено | `test_retry_after_accepts_only_one_bounded_delta` принимает `1` и `999999`, отклоняет `0`, `01`, `1000000`, `-1`, HTTP-дату и дублированный заголовок. |
+| C05 | Пройдено | Проверки в `test_portal_identity` и `test_portal_client` подтверждают TLS, отключение proxy окружения, повторов и перенаправлений. Для `200`, `401` и `503` прочитано 3, 3 и 0 фрагментов, потоки закрыты. Порог после распаковки составляет 16 384 байта. |
 | C06 | Пройдено | test_callback_fails_closed_on_every_portal_refusal и test_lost_answers_fail_closed_without_a_retry. |
 | D01 | Пройдено | B10, B11, B14 из матрицы v1. Оба backend-прогона прошли. |
 | D02 | Пройдено | v1/D10 и E04. PostgreSQL, порядок фиксации ревизии и закрытие по сроку. |
@@ -72,18 +76,29 @@
 | E03 | Открыто | Чистая установка SHA-закреплённого wheel выполнена, инструкция подготовлена. Передача и подтверждение ожидаются. |
 | E04 | Отчёт собран | Хронология, удалённое дублирование, обязанности Scope и ограничения SDK сведены в раздел для DEV-1066. |
 | E05 | Пройдено | Сверено правило паузы из DEV-1077 и сохранение HTTP-базы PR #71. Автоматического fallback на повтор X нет. |
-| I01 | Пройдено на обеих версиях | Exchange и introspect по одному 200 на callback, UUID и ранний срок, каталог пуст, запрос манифеста отсутствует. |
-| I02 | Пройдено на обеих версиях | Readiness обоих API, один authorizeUrl, consumer, tenant, region и направления служебных ключей. |
-| I03 | Пройдено на обеих версиях | Выдача кода, фиксированный callback, очищенный фрагмент, POST только code и state. |
-| I04 | Пройдено на обеих версиях | Каталог 200, no-store, пустой и полный до и после регистрации. |
-| I05 | Пройдено на обеих версиях | Отдельный разрешённый consumer получает 401, затем Scope обменивает тот же код. |
-| I06 | Пройдено на обеих версиях | Регистрация браузером и Mailpit, новый локальный владелец без email и хеша пароля. |
-| I07 | Пройдено на обеих версиях | Браузер существующего пользователя возвращается к прежнему профилю без дубля. |
-| I08 | Пройдено на обеих версиях | У /me и двух чтений проектов по одной интроспекции и ни одного exchange. |
-| I09 | Пройдено на обеих версиях | Локальный logout, Max-Age=0, 401 для старой cookie и отменённой попытки. |
-| I10 | Пройдено на обеих версиях | Реальный ранний срок истёк, 401 до introspect. |
-| I11 | Пройдено на обеих версиях | Настоящий Portal отозвал A, B сохранил доступ, повторный вход A вернул тот же профиль. |
-| I12 | Пройдено на обеих версиях | Остановлен только Portal API, 503 и сохранённая сессия; после запуска 200 с прежним владельцем. |
+| I01 | Пройдено на обеих версиях | На отдельном callback счётчики Portal выросли на один `200` для X и один `200` для T. Scope сохранил тот же UUID, ревизию `1` и ранний срок делегации. При чтении пустого полного каталога на адресах продуктов не было соединений от Portal. |
+| I02 | Пройдено на обеих версиях | Readiness Portal и Scope вернула `200`. Ответ на старт с `localhost` содержал только `authorizeUrl` для `scope-creep-guard`. Проверены адрес API, контур `anytoolai/ru` и направления ключей. Web-процессы запущены без служебных ключей. |
+| I03 | Пройдено на обеих версиях | Callback в настройках трёх участников совпал. Portal вернул `200` с кодом и сроком. Браузер вернулся на `http://localhost:3000/portal-session/callback` и очистил фрагмент до POST. Scope получил только `code` и `state` и вернул `200` с `user.id` и `returnTo`. |
+| I04 | Пройдено на обеих версиях | `GET /api/catalog/products` до и после регистрации вернул `200`, `Cache-Control: no-store`, пустой список и `completeness=complete`. |
+| I05 | Пройдено на обеих версиях | [Обмен кода вторым потребителем и последующая интроспекция](#подтверждение-i05-и-i11). |
+| I06 | Пройдено на обеих версиях | После регистрации и подтверждения через Mailpit callback вернул `200` с новым локальным `user.id`. В БД один профиль для подтверждённого владельца, email и хеш пароля пусты. `/api/auth/me` вернул `200` только с локальным `user.id`. |
+| I07 | Пройдено на обеих версиях | В отдельном браузере вход подтверждённого пользователя вернул `200` с прежним локальным `user.id` и разрешённым `returnTo`. Число пользователей и профилей осталось прежним. |
+| I08 | Пройдено на обеих версиях | `/api/auth/me` вернул `200` с локальным `user.id`, оба чтения `/api/v2/projects` — `200` с пустым списком. На каждый запрос пришлись один T с `200` и ноль X. Ответы Scope не содержали токен Portal. |
+| I09 | Пройдено на обеих версиях | При активной попытке `POST /api/auth/logout` вернул `200` и `ok=true`, очистил cookie с `Max-Age=0` и не вызвал X или T. Старая cookie получила `401 errors.authRequired`, отменённый callback — `401 errors.portalLoginInvalid`. |
+| I10 | Пройдено на обеих версиях | Дождались раннего срока делегации. Та же cookie получила на `/api/auth/me` `401 errors.authRequired`. Счётчик T не изменился. Истечение во время уже запущенной интроспекции покрывает D02. |
+| I11 | Пройдено на обеих версиях | [Проверка старой cookie A до повторного входа](#подтверждение-i05-и-i11). |
+| I12 | Пройдено на обеих версиях | После остановки только Portal API `/api/auth/me` вернул `503 errors.portalUnavailable`. Запись этой сессии сохранилась. После запуска того же API прежняя cookie получила `200` с тем же `user.id`, один T с `200` и ноль X. |
+
+#### Подтверждение I05 и I11
+
+В I05 для `scg-control` зарегистрировали отдельный ключ и разрешение `backend-session:exchange`. Контрольный запрос использовал код из текущего callback и verifier, сохранённый сервером для той же попытки. Scope продолжил тот же callback после контрольного отказа. Оба клиента проверяют `consumer_id` в ответе интроспекции. Дополнительный запрос проверял идентификатор потребителя у делегации, которую Scope сохранил после успешного callback.
+
+В I11 Portal завершил родительскую сессию A с `200` и `status=logged_out`. Проверки старой cookie и старой делегации выполнили до нового входа A. Служебные ключи, значения cookie, коды и verifier в результаты не включены.
+
+| Ревизия Scope | I05 · контрольный `exchange` | I05 · вход Scope и интроспекция | I11 · прежний сеанс A | I11 · B и повторный вход A |
+|---|---|---|---|---|
+| HTTP `02cace6b97f4c9a1fd573c1ac06d58b8bd3f5b19` | Тот же код и PKCE verifier до истечения срока кода. Portal вернул `401 backend_session_code_invalid` без токена. | Callback вернул `200` с `user.id`. По одному `200` для X и T. Дополнительная интроспекция сохранённой делегации вернула `200` с `consumer_id=scope-creep-guard`. | `/api/auth/me` с исходной cookie вернул `401 errors.authRequired`. Portal вернул `401 backend_parent_authority_invalid` для прежней делегации. | B получил `200`. Повторный вход A вернул исходного владельца. Число пользователей и профилей не изменилось. |
+| SDK `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` | Тот же код и PKCE verifier до истечения срока кода. Portal вернул `401 backend_session_code_invalid` без токена. | Callback вернул `200` с `user.id`. По одному `200` для X и T. Дополнительная интроспекция сохранённой делегации вернула `200` с `consumer_id=scope-creep-guard`. | `/api/auth/me` с исходной cookie вернул `401 errors.authRequired`. Portal вернул `401 backend_parent_authority_invalid` для прежней делегации. | B получил `200`. Повторный вход A вернул исходного владельца. Число пользователей и профилей не изменилось. |
 
 ### DEV-1057 v1
 
@@ -153,8 +168,8 @@
 | E03 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_every_protected_request_introspects_and_isolates_owners; I08 live separately |
 | E04 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_owner_verification_refusals_deadlines_and_dependency_failures; I10 live before-T leg separately |
 | E05 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_every_protected_request_introspects_and_isolates_owners, changed UUID |
-| E06 | Пройдено · pytest | Пройдено · pytest | portal_journey: parent revocation, B succeeds, A recovers existing data; I11 live separately |
-| E07 | Пройдено · pytest | Пройдено · pytest | portal_sessions: temporarily unavailable, 429 and malformed refusal, same cookie; I12 live outage separately |
+| E06 | Пройдено · pytest | Пройдено · pytest | `portal_journey` проверяет отзыв на двойнике, сохранение доступа B и восстановление данных A. [I11 на настоящем Portal](#подтверждение-i05-и-i11) отдельно подтверждает отказ для прежней cookie A до нового входа. |
+| E07 | Пройдено · pytest | Пройдено · pytest | `portal_sessions` проверяет временный отказ, `429` и некорректный ответ двойника. В I12 настоящий Portal проверен отдельно с той же cookie до сбоя и после восстановления. |
 | E08 | Пройдено · pytest | Пройдено · pytest | portal_journey: missing Portal, project/analysis admission and no operations |
 | E09 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: initial /me 503, no guest actions, retry busy and 401 goes to sign-in |
 | E10 | Пройдено · Vitest | Пройдено · Vitest | workspace-outage: background 503 preserves unsaved project form |
@@ -189,7 +204,7 @@
 | G14 | Пройдено · pytest | Пройдено · pytest | portal_journey: second device gets identical PDF, stable users/profiles, separate sessions |
 | G15 | Пройдено · pytest | Пройдено · pytest | test_completed_check_archive_and_agreement_are_independent: archive, retained history, restoration and restored active list |
 | G16 | Пройдено · pytest | Пройдено · pytest | portal_journey: workflow boundary branches, status 426/428/503 and healthy me |
-| G17 | Пройдено · pytest | Пройдено · pytest | test_remaining_workflows: historical auth fixture, evaluations, foreign history and owner-filtered JSONL |
+| G17 | Пройдено · pytest | Пройдено · pytest | `test_history_evaluation_export_and_owner_isolation` в [test_remaining_workflows.py](../../../backend/tests/integration/test_remaining_workflows.py) задаёт владельца на старой схеме, проверяет отказ на чужую историю и выгрузку только своих оценок в JSONL. |
 | H01 | Пройдено · Vitest | Пройдено · Vitest | persistent-navigation: unavailable draft falls back, server failure shown |
 | H02 | Пройдено · Vitest | Пройдено · Vitest | persistent-navigation: URL, failed and superseded navigation |
 | H03 | Пройдено · Vitest | Пройдено · Vitest | persistent-store and autosave-recovery.test: edits survive and are scoped by draft/owner |
@@ -220,6 +235,8 @@
 |---|---|---|---|
 | HTTP `02cace6b97f4c9a1fd573c1ac06d58b8bd3f5b19` | `PUT /api/v2/drafts/{id}` вернул `503`. | Браузер показал предупреждение о несохранённом черновике. После отмены текст остался, запросов `POST /api/auth/logout` было `0`. | После подтверждения `POST /api/auth/logout` вернул `200`. |
 | SDK `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` | `PUT /api/v2/drafts/{id}` вернул `503`. | Браузер показал предупреждение о несохранённом черновике. После отмены текст остался, запросов `POST /api/auth/logout` было `0`. | После подтверждения `POST /api/auth/logout` вернул `200`. |
+
+При повторной сверке F06 на SDK прошёл. В общем повторе на HTTP сценарий завершился таймаутом ожидания. Отдельный повтор на `02cace6` прошёл по всем трём колонкам таблицы. В нём использован образ Portal API `sha256:c3ec8f3a62f5be3ee4cd349b3d9fb347d1e1d655968a374556087b5d8c8d6784` без метки ревизии со смонтированным архивом Portal `4801feb6`.
 
 ## Итог по критериям
 
