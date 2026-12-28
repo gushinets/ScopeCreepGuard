@@ -70,7 +70,7 @@
 | D04 | Пройдено | v1/B17, E12, E13, F03. Прошли server и frontend проверки на обеих версиях. |
 | D05 | Пройдено | Эталон RFC 7636 и независимый тестовый S256; сохранённое поведение PortalDouble. |
 | D06 | Пройдено | Ruff, проверка формата, mypy на Linux и win32 успешно в CI; SDK импортируется публично. |
-| D07 | Пройдено | v1/B05, B06, B09. Отказ неправильного тела и origin до сети, no-store. |
+| D07 | Пройдено | [Проверка с PostgreSQL и положительными контролями](#подтверждение-d07) для v1/B05, B06 и B09. |
 | E01 | Отчёт собран | Порядок всех 120 ID сверен. По каждой исходной строке записаны результаты HTTP и SDK. |
 | E02 | Отчёт собран | В отчёте исходный и итоговый SHA, Portal SHA, версии инструментов, wheel, порты и метки образов. |
 | E03 | Открыто | Чистая установка SHA-закреплённого wheel выполнена, инструкция подготовлена. Передача и подтверждение ожидаются. |
@@ -85,7 +85,7 @@
 | I07 | Пройдено на обеих версиях | В отдельном браузере вход подтверждённого пользователя вернул `200` с прежним локальным `user.id` и разрешённым `returnTo`. Число пользователей и профилей осталось прежним. |
 | I08 | Пройдено на обеих версиях | `/api/auth/me` вернул `200` с локальным `user.id`, оба чтения `/api/v2/projects` — `200` с пустым списком. На каждый запрос пришлись один T с `200` и ноль X. Ответы Scope не содержали токен Portal. |
 | I09 | Пройдено на обеих версиях | При активной попытке `POST /api/auth/logout` вернул `200` и `ok=true`, очистил cookie с `Max-Age=0` и не вызвал X или T. Старая cookie получила `401 errors.authRequired`, отменённый callback — `401 errors.portalLoginInvalid`. |
-| I10 | Пройдено на обеих версиях | Дождались раннего срока делегации. Та же cookie получила на `/api/auth/me` `401 errors.authRequired`. Счётчик T не изменился. Истечение во время уже запущенной интроспекции покрывает D02. |
+| I10 | Пройдено на обеих версиях | [Старую cookie проверили после раннего срока делегации](#подтверждение-i10). Scope вернул `401 errors.authRequired` и удалил строку сессии без интроспекции. Истечение во время уже запущенной интроспекции покрывает D02. |
 | I11 | Пройдено на обеих версиях | [Проверка старой cookie A до повторного входа](#подтверждение-i05-и-i11). |
 | I12 | Пройдено на обеих версиях | После остановки только Portal API `/api/auth/me` вернул `503 errors.portalUnavailable`. Запись этой сессии сохранилась. После запуска того же API прежняя cookie получила `200` с тем же `user.id`, один T с `200` и ноль X. |
 
@@ -99,6 +99,27 @@
 |---|---|---|---|---|
 | HTTP `02cace6b97f4c9a1fd573c1ac06d58b8bd3f5b19` | Тот же код и PKCE verifier до истечения срока кода. Portal вернул `401 backend_session_code_invalid` без токена. | Callback вернул `200` с `user.id`. По одному `200` для X и T. Дополнительная интроспекция сохранённой делегации вернула `200` с `consumer_id=scope-creep-guard`. | `/api/auth/me` с исходной cookie вернул `401 errors.authRequired`. Portal вернул `401 backend_parent_authority_invalid` для прежней делегации. | B получил `200`. Повторный вход A вернул исходного владельца. Число пользователей и профилей не изменилось. |
 | SDK `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` | Тот же код и PKCE verifier до истечения срока кода. Portal вернул `401 backend_session_code_invalid` без токена. | Callback вернул `200` с `user.id`. По одному `200` для X и T. Дополнительная интроспекция сохранённой делегации вернула `200` с `consumer_id=scope-creep-guard`. | `/api/auth/me` с исходной cookie вернул `401 errors.authRequired`. Portal вернул `401 backend_parent_authority_invalid` для прежней делегации. | B получил `200`. Повторный вход A вернул исходного владельца. Число пользователей и профилей не изменилось. |
+
+#### Подтверждение I10
+
+Перед выдачей кода срок родительской сессии тестового пользователя в Portal ограничили 22 секундами от текущего времени. Scope при успешном входе записал локальный срок на 5 секунд раньше срока родителя с учётом настройки clock skew. После фактического истечения предъявили исходную cookie. По счётчикам Portal учли все запросы T независимо от статуса ответа.
+
+| Scope | Строки сессии по прежней cookie перед запросом | Ответ Scope | Строки после запроса | Новые запросы T |
+|---|---:|---|---:|---:|
+| HTTP `02cace6b97f4c9a1fd573c1ac06d58b8bd3f5b19` | 1 | `401 errors.authRequired` | 0 | 0 |
+| SDK `81d365ea2f6a3b361b6eae2aaf743584041dcbf3` | 1 | `401 errors.authRequired` | 0 | 0 |
+
+В повторе I10 Scope запускали из исходников. На SDK между `2424c1a` и `81d365e` менялся только отчёт. На обеих сторонах использовали чистый архив Portal `4801feb6`. ID образа Portal API для HTTP — `sha256:03431104bd32b74c6f94697ad099115d7a4ce21020e4db6cb406dc494ea9b461`, для SDK — `sha256:77739fdf267d529c1c51bef9ef2ff5ec27c6730e9e4bf69108d3bb354e8bd793`. Меток ревизии на этих образах нет.
+
+#### Подтверждение D07
+
+В [PostgreSQL-тестах входа](../../../backend/tests/integration/test_portal_sessions.py) приложение проходит `lifespan` с настоящей тестовой БД. Наблюдатели вызывают исходные `begin` и `exchange` SDK и считают обращения к ним. HTTP-ответы Portal задаёт двойник. Для сравнения те же запросы и проверки прогнали на архиве `02cace6` с наблюдателями методов прежнего HTTP-клиента. Оба теста прошли на HTTP и на SDK.
+
+| Сценарий | Фактический результат на обеих версиях |
+|---|---|
+| v1/B05 | Подмена callback и остальные недопустимые тела `/api/auth/start` дали `400 errors.requestBodyInvalid` с `Cache-Control: no-store`. Вызовов `begin` и `exchange` было 0, строк попыток и сессий — 0. Валидный старт вызвал `begin`. |
+| v1/B06 | Запрещённый Origin на `/start`, `/callback` и `/logout` дал `403 errors.requestFailed` даже с неразбираемым JSON. Ответы содержали `no-store`. Счётчики вызовов, попыток и сессий не изменились. |
+| v1/B09 | Неполные тела, неверный тип и лишнее поле при действующей попытке дали `400 errors.requestBodyInvalid` с `no-store`. В БД осталась одна незавершённая попытка без сессии, `exchange` не вызывался. Корректная пара из той же попытки дала `200` и ровно один вызов `exchange`. |
 
 ### DEV-1057 v1
 
@@ -122,11 +143,11 @@
 | B02 | Пройдено · pytest | Пройдено · pytest | portal_identity: test_authorization_carries_exactly_the_four_parameters_without_a_callback |
 | B03 | Пройдено · Vitest | Пройдено · Vitest | portal.test: rejects missing, added, repeated, plain, short and empty parameters |
 | B04 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_start_binds_one_browser_attempt_and_returns_the_authorize_page |
-| B05 | Пройдено · pytest | Пройдено · pytest | auth: test_entry_validation_precedes_every_dependency, start cases |
-| B06 | Пройдено · pytest | Пройдено · pytest | auth: test_auth_rejects_foreign_origins_before_parsing |
+| B05 | Пройдено · pytest | Пройдено · pytest | [D07](#подтверждение-d07) проверяет неверные тела старта на PostgreSQL и подтверждает чувствительность счётчика валидным стартом. |
+| B06 | Пройдено · pytest | Пройдено · pytest | [D07](#подтверждение-d07) проверяет запрещённый Origin до разбора тела с PostgreSQL, включая `/callback` и `/logout` при незавершённой попытке. |
 | B07 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | I03 · fixed callback and cleared fragment before POST |
 | B08 | Пройдено · Vitest | Пройдено · Vitest | portal.test / portal-callback: unusable fragments erased and no exchange |
-| B09 | Пройдено · pytest | Пройдено · pytest | auth: test_entry_validation_precedes_every_dependency, callback cases |
+| B09 | Пройдено · pytest | Пройдено · pytest | [D07](#подтверждение-d07) проверяет неверные тела на действующей попытке и подтверждает её пригодность успешным callback. |
 | B10 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_callback_refuses_wrong_state_replay_foreign_browser_and_races, state/browser/invalid length |
 | B11 | Пройдено · pytest | Пройдено · pytest | portal_sessions: same test, replay and two concurrent callbacks |
 | B12 | Пройдено · pytest | Пройдено · pytest | portal_sessions: same test, two attempts for one browser |
@@ -166,7 +187,7 @@
 | E01 | Пройдено · pytest | Пройдено · pytest | portal_sessions: opaque and production secure cookies, deadline in first callback |
 | E02 | Пройдено · pytest | Пройдено · pytest | portal_sessions: protected reads without cookie, malformed and stale JWT; late refusal race |
 | E03 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_every_protected_request_introspects_and_isolates_owners; I08 live separately |
-| E04 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_owner_verification_refusals_deadlines_and_dependency_failures; I10 live before-T leg separately |
+| E04 | Пройдено · pytest | Пройдено · pytest | `test_owner_verification_refusals_deadlines_and_dependency_failures` проверяет истечение во время интроспекции с двойником. [I10 на настоящем Portal](#подтверждение-i10) подтверждает удаление истёкшей строки без T. |
 | E05 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_every_protected_request_introspects_and_isolates_owners, changed UUID |
 | E06 | Пройдено · pytest | Пройдено · pytest | `portal_journey` проверяет отзыв на двойнике, сохранение доступа B и восстановление данных A. [I11 на настоящем Portal](#подтверждение-i05-и-i11) отдельно подтверждает отказ для прежней cookie A до нового входа. |
 | E07 | Пройдено · pytest | Пройдено · pytest | `portal_sessions` проверяет временный отказ, `429` и некорректный ответ двойника. В I12 настоящий Portal проверен отдельно с той же cookie до сбоя и после восстановления. |
