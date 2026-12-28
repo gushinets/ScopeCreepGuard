@@ -69,6 +69,25 @@ def authorize_params(response: httpx.Response) -> dict[str, str]:
     return params
 
 
+@pytest.fixture
+def sdk_calls(monkeypatch):
+    calls = []
+    begin = sdk.PortalClient.begin
+    exchange = sdk.PortalClient.exchange
+
+    def observe_begin(client):
+        calls.append("begin")
+        return begin(client)
+
+    async def observe_exchange(client, code, code_verifier):
+        calls.append("exchange")
+        return await exchange(client, code, code_verifier)
+
+    monkeypatch.setattr(sdk.PortalClient, "begin", observe_begin)
+    monkeypatch.setattr(sdk.PortalClient, "exchange", observe_exchange)
+    return calls
+
+
 @pytest.mark.parametrize("llm_workflow", [False, True])
 def test_configured_portal_refuses_the_previous_schema_at_startup(disposable_url, llm_workflow):
     prepare_alembic(disposable_url, target="0011_password_recovery")
@@ -171,11 +190,48 @@ def test_start_binds_one_browser_attempt_and_returns_the_authorize_page(disposab
     asyncio.run(exercise())
 
 
-def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(disposable_url):
+def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(
+    disposable_url, sdk_calls
+):
     prepare_alembic(disposable_url, target="head")
 
     async def exercise():
         async with portal_app(disposable_url) as (stand, client):
+            for body in (
+                {"callbackUrl": "https://evil.test/portal-session/callback"},
+                {"returnTo": "/", "redirectUri": "https://evil.test"},
+                {"returnTo": "/", "state": "s" * 43},
+                {"consumerId": "other-consumer"},
+            ):
+                response = await client.post("/api/auth/start", json=body)
+                assert response.status_code == 400, body
+                assert response.json() == {"error": "errors.requestBodyInvalid"}
+                assert response.headers["cache-control"] == "no-store"
+                assert "set-cookie" not in response.headers
+            for raw in ("[]", '"text"', "null", "{", "1"):
+                response = await client.post(
+                    "/api/auth/start", content=raw, headers={"content-type": "application/json"}
+                )
+                assert response.status_code == 400, raw
+                assert response.json() == {"error": "errors.requestBodyInvalid"}
+                assert response.headers["cache-control"] == "no-store"
+            assert sdk_calls == []
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 0
+            assert await stand.scalar(SESSIONS) == 0
+
+            foreign = await client.post(
+                "/api/auth/start",
+                content="{",
+                headers={"origin": "https://evil.test", "content-type": "application/json"},
+            )
+            assert foreign.status_code == 403
+            assert foreign.json() == {"error": "errors.requestFailed"}
+            assert foreign.headers["cache-control"] == "no-store"
+            assert "set-cookie" not in foreign.headers
+            assert sdk_calls == []
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 0
+            assert await stand.scalar(SESSIONS) == 0
+
             for value, expected in (
                 ("/projects/1", "/projects/1"),
                 ("/", "/"),
@@ -196,6 +252,7 @@ def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(dispos
                 )
                 assert attempt["return_to"] == expected, value
             assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 12
+            assert sdk_calls == ["begin"] * 12
 
             account = stand.double.account()
             started = await stand.start(client, {"returnTo": "https://evil.test/steal"})
@@ -206,27 +263,7 @@ def test_start_keeps_only_a_local_return_to_and_refuses_client_parameters(dispos
 
             resumed = await stand.login(client, account, "/drafts?draftPage=2")
             assert resumed.json()["returnTo"] == "/drafts?draftPage=2"
-
-            for body in (
-                {"callbackUrl": "https://evil.test/portal-session/callback"},
-                {"returnTo": "/", "redirectUri": "https://evil.test"},
-                {"returnTo": "/", "state": "s" * 43},
-                {"consumerId": "other-consumer"},
-            ):
-                response = await client.post("/api/auth/start", json=body)
-                assert response.status_code == 400, body
-                assert response.json() == {"error": "errors.requestBodyInvalid"}
-                assert response.headers["cache-control"] == "no-store"
-            for raw in ("[]", '"text"', "null", "{", "1"):
-                response = await client.post(
-                    "/api/auth/start", content=raw, headers={"content-type": "application/json"}
-                )
-                assert response.status_code == 400, raw
-            foreign = await client.post(
-                "/api/auth/start", json={}, headers={"origin": "https://evil.test"}
-            )
-            assert foreign.status_code == 403
-            assert foreign.json() == {"error": "errors.requestFailed"}
+            assert sdk_calls[12:] == ["begin", "exchange", "begin", "exchange"]
             assert await stand.scalar(PENDING) == 0
 
     asyncio.run(exercise())
@@ -546,7 +583,7 @@ def test_expiry_during_profile_write_preserves_only_existing_policy(
     asyncio.run(exercise())
 
 
-def test_callback_refuses_wrong_state_replay_foreign_browser_and_races(disposable_url):
+def test_callback_refuses_wrong_state_replay_foreign_browser_and_races(disposable_url, sdk_calls):
     prepare_alembic(disposable_url, target="head")
 
     async def exercise():
@@ -554,6 +591,7 @@ def test_callback_refuses_wrong_state_replay_foreign_browser_and_races(disposabl
             account = stand.double.account()
             started = await stand.start(client)
             code, state = stand.double.authorize(started.json()["authorizeUrl"], account)
+            assert sdk_calls == ["begin"]
 
             for body in (
                 {},
@@ -566,6 +604,27 @@ def test_callback_refuses_wrong_state_replay_foreign_browser_and_races(disposabl
                 assert response.status_code == 400, body
                 assert response.json() == {"error": "errors.requestBodyInvalid"}
                 assert response.headers["cache-control"] == "no-store"
+                assert "set-cookie" not in response.headers
+            assert sdk_calls == ["begin"]
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 1
+            assert await stand.scalar(PENDING) == 1
+            assert await stand.scalar(SESSIONS) == 0
+
+            for path in ("/api/auth/callback", "/api/auth/logout"):
+                foreign = await client.post(
+                    path,
+                    content="{",
+                    headers={"origin": "https://evil.test", "content-type": "application/json"},
+                )
+                assert foreign.status_code == 403
+                assert foreign.json() == {"error": "errors.requestFailed"}
+                assert foreign.headers["cache-control"] == "no-store"
+                assert "set-cookie" not in foreign.headers
+            assert sdk_calls == ["begin"]
+            assert await stand.scalar("SELECT count(*) FROM portal_login_attempts") == 1
+            assert await stand.scalar(PENDING) == 1
+            assert await stand.scalar(SESSIONS) == 0
+
             for value in ("x" * 42, "x" * 44, "not base64url!"):
                 response = await client.post(
                     "/api/auth/callback", json={"code": value, "state": "s" * 43}
@@ -593,6 +652,7 @@ def test_callback_refuses_wrong_state_replay_foreign_browser_and_races(disposabl
 
             first = await client.post("/api/auth/callback", json={"code": code, "state": state})
             assert first.status_code == 200
+            assert sdk_calls == ["begin", "exchange"]
             assert stand.double.paths() == [EXCHANGE_PATH, INTROSPECT_PATH]
             replay = await client.post("/api/auth/callback", json={"code": code, "state": state})
             assert replay.status_code == 401

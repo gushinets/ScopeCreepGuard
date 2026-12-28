@@ -4,7 +4,6 @@ import asyncio
 import json
 
 import httpx
-import payments_portal_sdk as sdk
 import pytest
 from pydantic import SecretStr, ValidationError
 from scope_guard_api.contracts import AuthStartResponse
@@ -44,16 +43,11 @@ def test_removed_local_credential_routes_are_gone():
 
 
 @pytest.fixture(params=[False, True], ids=["unconfigured", "configured"])
-def entry_settings(request, monkeypatch):
-    def unexpected(*args):
-        pytest.fail("invalid request reached the SDK")
-
-    monkeypatch.setattr(sdk.PortalClient, "begin", unexpected)
-    monkeypatch.setattr(sdk.PortalClient, "exchange", unexpected)
+def entry_settings(request):
     return PORTAL if request.param else {}
 
 
-def test_entry_validation_precedes_every_dependency(entry_settings):
+def test_auth_entries_reject_invalid_request_bodies(entry_settings):
     for body in (
         {"callbackUrl": "https://evil.test/portal-session/callback"},
         {"returnTo": "/", "redirectUri": "https://evil.test"},
