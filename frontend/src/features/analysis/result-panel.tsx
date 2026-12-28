@@ -130,7 +130,6 @@ function ResultState() {
     return () => setResultStep(null)
   }, [tab, setResultStep])
   const languageName = (code: string) => new Intl.DisplayNames([locale], { type: 'language' }).of(code) ?? code
-  const [showChangeOrder, setShowChangeOrder] = useState(!!currentDraftId && !!draftDocument?.changeOrder)
   const [documentLanguage, setDocumentLanguage] = useState(result?.clientLanguage ?? '')
   useEffect(() => { setDocumentLanguage(result?.clientLanguage ?? '') }, [result?.clientLanguage])
   const languageError = documentLanguage && !supportedClientLanguage(documentLanguage) ? t('errors.clientLanguageUnsupported') : ''
@@ -154,13 +153,10 @@ function ResultState() {
 
   async function openChangeOrder() {
     if (!selectedProject) return
-    if (draftDocument?.changeOrder) { setShowChangeOrder(true); return }
     setGenerating(true)
     setEstimateError('')
-    try {
-      await prepareAgreement()
-      setShowChangeOrder(true)
-    } catch { setEstimateError(t('result.changeOrderError')) }
+    try { await prepareAgreement() }
+    catch { setEstimateError(t('result.changeOrderError')) }
     finally { setGenerating(false) }
   }
 
@@ -227,7 +223,7 @@ function ResultState() {
       <OnboardingSlot step={6} />
       <div className="result-content">
       {needsEstimate && <Button type="button" variant="outline" className="self-start" disabled={generating || !!workflow?.archived} onClick={() => void refreshEstimate()}>{generating ? t('result.generatingChangeOrder') : t('result.refreshEstimate')}</Button>}
-      {showChangeOrder && user && draftDocument?.changeOrder ? (
+      {user && draftDocument?.changeOrder ? (
         <ChangeOrder result={material} projectName={selectedProject.name} projectId={selectedProject.id} historyId={currentHistoryEntryId ?? draftSessionId} userId={user.id} draft={draftDocument.changeOrder} onDraftChange={updateChangeOrder} disabled={generating || !!workflow?.archived || false} draftId={currentDraftId} savedUnchanged={!isDraftDirty} durableWorkflow onDownloadPdf={downloadAgreementPdf} />
       ) : (
         <Button type="button" variant="outline" className="h-9 self-start" onClick={() => void openChangeOrder()} disabled={generating || !!workflow?.archived}>
