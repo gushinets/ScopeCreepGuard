@@ -87,7 +87,7 @@ function ErrorState({ onRetry }: { onRetry: () => void }) {
         <h3 className="mt-4 text-base font-semibold text-foreground">
           {t('result.errorTitle')}
         </h3>
-        <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground text-pretty">
+        <p role="alert" className="mt-1.5 text-sm leading-relaxed text-muted-foreground text-pretty">
           {analysisError ? t(analysisError) : t('result.errorDescription')}
         </p>
         <Button type="button" onClick={onRetry} className="mt-4 h-9">

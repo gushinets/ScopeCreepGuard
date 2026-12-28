@@ -33,7 +33,9 @@ export function useAnalysisOperations(editor: DraftEditor, commands: WorkflowOpe
         if (BigInt(current.confirmed.revision) <= BigInt(saved.revision)) current.markConflict(new WorkflowApiError(ERROR_CODES.draftConflict, 409))
       } else applied = editor.applyOperationResponse(current, edits, response.draft, saved.revision)
       if (applied) { void onboarding.send('check_submitted') }
-      if (applied && response.historyEntryId) editor.setHistoryId(response.historyEntryId)
+      if (applied && response.historyEntryId && editor.controller.current?.local.requestText === saved.requestText) {
+        editor.setHistoryId(response.historyEntryId)
+      }
       setPhase(null)
       if (response.historyEntryId) await refreshProjects()
     } catch (failure) {

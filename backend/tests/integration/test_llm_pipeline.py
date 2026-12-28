@@ -2,12 +2,16 @@
 
 import asyncio
 import json
+from concurrent.futures import CancelledError
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from fixtures.llm_ledger import APPROVED
 from fixtures.llm_review import labels as document_labels
+from integration.test_llm_api import COMMAND_VARIANTS
+from integration.test_llm_api import llm_http as llm_http
+from integration.test_llm_worker import check_restart_publication
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 
@@ -31,6 +35,81 @@ REQUESTS = {
     "es": "¿Podéis añadir el proveedor Arrow y enviar avisos de nuevos precios "
     "por correo electrónico?",
 }
+
+
+@pytest.mark.parametrize("action,variant", COMMAND_VARIANTS)
+def test_d02_publication_rollback(llm_http, monkeypatch, action, variant):
+    check_restart_publication(llm_http, monkeypatch, action, variant, "rolled_back")
+
+
+@pytest.mark.parametrize(
+    "faults,expected,attempts",
+    [
+        (["unavailable", "invalid"], None, [(1, 1, 1), (2, 1, 2), (3, 2, 1)]),
+        (["interrupted"], None, [(1, 1, 1), (2, 1, 2)]),
+        (
+            ["unavailable", "interrupted"],
+            "errors.transportAttemptsExhausted",
+            [(1, 1, 1), (2, 1, 2)],
+        ),
+        (
+            ["invalid", "invalid", "invalid"],
+            "errors.semanticAttemptsExhausted",
+            [(1, 1, 1), (2, 2, 1), (3, 3, 1)],
+        ),
+    ],
+)
+def test_e01_e03_estimate_technical_attempts_survive_restart(
+    llm_http, monkeypatch, faults, expected, attempts
+):
+    test = llm_http
+    draft = test.prepare("estimate")
+    url = f"/api/v2/drafts/{draft['id']}/estimate"
+    command = test.command(draft, "estimate")
+    accepted = test.client.post(url, json=command)
+    assert accepted.status_code == 202, accepted.text
+    oid = UUID(accepted.json()["operationId"])
+    test.control.calls.clear()
+    test.control.responses.extend(faults)
+    original_checkpoint = LlmSQLStore.checkpoint
+
+    async def checkpoint(store, request, response):
+        await original_checkpoint(store, request, response)
+        if request.semantic_attempt == 3:
+            raise asyncio.CancelledError
+
+    if "interrupted" in faults or len(faults) == 3:
+        with monkeypatch.context() as patch:
+            if len(faults) == 3:
+                patch.setattr(LlmSQLStore, "checkpoint", checkpoint)
+            with pytest.raises(CancelledError):
+                test.client.portal.call(test.worker().process_one)
+    assert test.client.portal.call(test.worker().process_one)
+    replay = test.client.post(url, json=command)
+    if expected:
+        assert replay.status_code == 502 and replay.json()["error"] == expected, replay.text
+    else:
+        assert replay.status_code == 200, replay.text
+        assert int(replay.json()["draft"]["revision"]) == int(draft["revision"]) + 1
+    with test.engine.connect() as connection:
+        calls = connection.execute(
+            text(
+                "SELECT physical_index,semantic_attempt,transport_attempt FROM provider_calls "
+                "WHERE operation_id=:id ORDER BY physical_index"
+            ),
+            {"id": oid},
+        ).all()
+    assert calls == attempts
+    assert len(test.control.calls) == len(calls)
+    for request, (_, semantic, _) in zip(test.control.calls, calls, strict=True):
+        assert request.binding.operation_id == oid and request.semantic_attempt == semantic
+    if faults[0] == "interrupted":
+        assert test.control.calls[0].messages == test.control.calls[1].messages
+    if expected:
+        assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == draft
+    assert len(test.client.portal.call(test.store.steps, oid)) == 1
+
+
 PROSE = {
     "en": "These additions are outside the agreed scope and require a separate estimate "
     "and approval.",

@@ -2,20 +2,24 @@
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
+from integration.test_llm_api import llm_http as llm_http
 from integration.test_llm_pipeline import output
 from scope_guard_api.draft_input import parse_editor
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.llm import LlmSQLStore
 from scope_guard.database.repositories.workflow import WorkflowUnitOfWork
 from scope_guard.database.session import Database, normalize_url
 from scope_guard.domain.drafts.workflow import WorkflowError
-from scope_guard.domain.llm.runtime import ProviderResponse
+from scope_guard.domain.llm.runtime import ProviderResponse, digest
 from scope_guard.integrations.documents.preparation import prepare_document
 from scope_guard.integrations.llm.detection import select
 from scope_guard.integrations.llm.gateway import ProviderGateway
@@ -25,6 +29,227 @@ from scope_guard.services.llm.operations import LlmOperations
 from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_b01_joined_key_is_durable_before_the_response(llm_http, monkeypatch, running):
+    test = llm_http
+    draft = test.prepare("agreement")
+    url = f"/api/v2/drafts/{draft['id']}/agreement"
+    a, b = [test.command(draft, "agreement") for _ in range(2)]
+    admissions = []
+
+    def allow(owner, now):
+        admissions.append(owner)
+        return True
+
+    monkeypatch.setattr(test.app.state.generation_limiter, "allow", allow)
+    if running:
+        original = test.client.post(url, json=a)
+        assert original.status_code == 202
+        test.client.portal.call(test.store.claim, "original")
+    else:
+        # B is already in HTTP admission when A commits as the first writer.
+        started, released = asyncio.Event(), asyncio.Event()
+        original_prior = LlmSQLStore.prior
+        key_b = UUID(b["operationId"])
+
+        async def hold(self, owner, project, key, request_hash):
+            found = await original_prior(self, owner, project, key, request_hash)
+            if key == key_b and found is None:
+                started.set()
+                await asyncio.wait_for(released.wait(), 10)
+            return found
+
+        monkeypatch.setattr(LlmSQLStore, "prior", hold)
+    if running:
+        snapshot = test.snapshot()
+        joined = test.post_lost(url, b)
+    else:
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(test.post_lost, url, b)
+            try:
+                test.client.portal.call(lambda: asyncio.wait_for(started.wait(), 10))
+                original = test.client.post(url, json=a)
+                snapshot = test.snapshot()
+            finally:
+                test.client.portal.call(released.set)
+            joined = waiting.result(timeout=15)
+    assert joined.status_code == 202 and original.status_code == 202
+    assert joined.json()["operationId"] == original.json()["operationId"]
+    assert joined.headers["idempotency-key"] == b["operationId"]
+    assert joined.json()["status"] == ("running" if running else "queued")
+    with test.engine.connect() as connection:
+        alias = connection.execute(
+            text(
+                "SELECT operation_id,request_hash FROM llm_command_aliases WHERE command_key=:key"
+            ),
+            {"key": UUID(b["operationId"])},
+        ).one()
+        assert str(alias.operation_id) == original.json()["operationId"]
+        assert alias.request_hash == digest({**b, "draftId": draft["id"], "kind": "agreement"})
+    assert test.client.post(url, json=b).json() == joined.json()
+    assert test.client.post(url, json=a).json() == joined.json()
+    assert test.snapshot() == snapshot
+    assert admissions == [str(test.control.owner)]
+
+
+@pytest.mark.parametrize("winner", ["agreement", "regenerate"])
+def test_b05_one_key_cannot_be_primary_and_alias(llm_http, monkeypatch, winner):
+    test = llm_http
+    draft = test.prepare("agreement")
+    base = f"/api/v2/drafts/{draft['id']}"
+    parent = test.client.post(base + "/agreement", json=test.command(draft, "agreement"))
+    assert parent.status_code == 202
+    command = test.command(draft, winner)
+    loser = "agreement" if winner == "regenerate" else "regenerate"
+    original = LlmSQLStore.prior
+    missed, release = asyncio.Event(), asyncio.Event()
+    pause = True
+
+    async def prior(self, *args):
+        nonlocal pause
+        found = await original(self, *args)
+        if pause:
+            pause = False
+            assert found is None
+            missed.set()
+            await asyncio.wait_for(release.wait(), 10)
+        return found
+
+    monkeypatch.setattr(LlmSQLStore, "prior", prior)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(test.client.post, f"{base}/{loser}", json=command)
+        try:
+            test.client.portal.call(lambda: asyncio.wait_for(missed.wait(), 10))
+            won = test.client.post(f"{base}/{winner}", json=command)
+            assert won.status_code == 202
+        finally:
+            test.client.portal.call(release.set)
+        rejected = pending.result(timeout=20)
+    assert rejected.status_code == 409 and rejected.json()["error"] == "errors.operationMismatch"
+    assert (won.json()["operationId"] == parent.json()["operationId"]) == (winner == "agreement")
+    assert test.client.post(f"{base}/{winner}", json=command).json() == won.json()
+    while test.client.portal.call(test.worker().process_one):
+        pass
+    test.control.owner = test.owners[1]
+    other = test.prepare("agreement")
+    reply = test.client.post(
+        f"/api/v2/drafts/{other['id']}/{winner}",
+        json={
+            **command,
+            "expectedRevision": other["revision"],
+        },
+    )
+    assert reply.status_code == 202 and reply.json()["operationId"] != won.json()["operationId"]
+
+
+def test_b06_alias_commit_failure_and_revision_boundary(llm_http, monkeypatch):
+    test = llm_http
+    draft = test.prepare("agreement")
+    base = f"/api/v2/drafts/{draft['id']}"
+    url = base + "/agreement"
+    a = test.client.post(url, json=test.command(draft, "agreement"))
+    b = test.command(draft, "agreement")
+    assert a.status_code == 202
+
+    async def fail(_work):
+        raise OperationalError("before alias commit", None, OSError())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowUnitOfWork, "commit", fail)
+        assert test.client.post(url, json=b).status_code == 500
+    with test.engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM llm_command_aliases")) == 0
+    linked = test.client.post(url, json=b)
+    assert linked.status_code == 202 and linked.json() == a.json()
+    edit = test.client.put(
+        base,
+        json={
+            "operationId": str(uuid4()),
+            "expectedRevision": draft["revision"],
+            "patch": {"reply.text": "Manually edited reply"},
+        },
+    )
+    assert edit.status_code == 200
+    newest = edit.json()["draft"]
+    rejected = test.client.post(url, json=test.command(newest, "agreement"))
+    assert rejected.status_code == 409 and rejected.json()["error"] == "errors.draftConflict"
+    with test.engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM llm_command_aliases")) == 1
+
+
+@pytest.mark.parametrize("action", ["agreement", "translate"])
+@pytest.mark.parametrize("limited", [False, True])
+def test_e04_multistage_commands_use_one_budget(llm_http, action, limited):
+    test = llm_http
+    draft = test.prepare(
+        action, with_agreement=action == "translate", repriced=action == "agreement"
+    )
+    if action == "translate":
+        test.control.language = "es"
+    url = f"/api/v2/drafts/{draft['id']}/{action}"
+    draft_endpoint = url.rsplit("/", 1)[0]
+    saved = test.client.get(draft_endpoint).json()["draft"]
+    command = test.command(draft, action)
+    before = len([row for row in test.operation_rows() if row["kind"] != "diagnostic"])
+    accepted = test.client.post(url, json=command)
+    assert accepted.status_code == 202, accepted.text
+    oid = UUID(accepted.json()["operationId"])
+    operation = test.client.portal.call(test.store.get, test.control.owner, oid)
+    limit = operation["policy"]["maxCalls"]
+    assert limit == (6 if action == "agreement" else 8)
+    dispatched = {}
+
+    async def on_request(request):
+        with test.engine.connect() as connection:
+            call = connection.execute(
+                text(
+                    "SELECT c.physical_index,o.spent+o.reserved AS total FROM provider_calls c "
+                    "JOIN llm_operations o ON o.id=c.operation_id WHERE c.operation_id=:id "
+                    "AND c.step_id=:step AND c.status='in_flight'"
+                ),
+                {"id": oid, "step": request.binding.step_id},
+            ).one()
+        assert call.total <= Decimal(operation["policy"]["maxCost"])
+        dispatched[call.physical_index] = request.binding.step_id
+        if not limited:
+            return "unavailable" if len(dispatched) == 1 else None
+        # The estimate succeeds on send five. Translation stages may run in either order.
+        if request.semantic_attempt <= 2:
+            attempts = list(dispatched.values()).count(request.binding.step_id)
+            return "unavailable" if attempts % 2 else "invalid"
+        return None
+
+    test.control.on_request = on_request
+    initial = len(test.control.calls)
+    assert test.client.portal.call(test.worker().process_one)
+    replay = test.client.post(url, json=command)
+    with test.engine.connect() as connection:
+        calls = connection.execute(
+            text(
+                "SELECT physical_index,step_id FROM provider_calls "
+                "WHERE operation_id=:id ORDER BY physical_index"
+            ),
+            {"id": oid},
+        ).all()
+    assert len(test.control.calls) - initial == len(calls) == (limit if limited else 3)
+    assert calls == [(index, dispatched[index]) for index in range(1, len(calls) + 1)]
+    assert len(set(dispatched.values())) == 2
+    final = test.client.portal.call(test.store.get, test.control.owner, oid)
+    assert final["physical_calls"] == len(calls)
+    assert final["spent"] + final["reserved"] <= Decimal(operation["policy"]["maxCost"])
+    assert len(test.client.portal.call(test.store.steps, oid)) == 2
+    assert len([row for row in test.operation_rows() if row["kind"] != "diagnostic"]) == before + 1
+    current = test.client.get(draft_endpoint).json()["draft"]
+    if limited:
+        assert (
+            replay.status_code == 502 and replay.json()["error"] == "errors.operationBudgetExceeded"
+        ), replay.text
+        assert current == saved
+    else:
+        assert replay.status_code == 200, replay.text
+        assert int(current["revision"]) == int(draft["revision"]) + 1
 
 
 @pytest.mark.parametrize("pricing_changed", [False, True])
@@ -162,8 +387,10 @@ def test_main_agreement_diagnostics_and_concurrency(disposable_url, pricing_chan
         assert (await workflow.draft(owner, draft_id))["draftDocument"] == draft["draftDocument"]
         fail_agreement = False
         agreement, body = await admit("agreement", draft)
-        duplicate, _ = await admit("agreement", draft)
+        duplicate, second_key = await admit("agreement", draft)
         assert duplicate["operationId"] == agreement["operationId"]
+        # B01: a response lost after admission can be replayed from another session.
+        assert await operations.admit(owner, draft_id, "agreement", second_key) == duplicate
         await worker.process_one()
         status = await operations.status(owner, UUID(agreement["operationId"]))
         assert status["status"] == "succeeded", status
@@ -173,6 +400,9 @@ def test_main_agreement_diagnostics_and_concurrency(disposable_url, pricing_chan
             == "This change order is a draft and is not legal advice."
         )
         assert (await operations.admit(owner, draft_id, "agreement", body))[
+            "operationId"
+        ] == agreement["operationId"]
+        assert (await operations.admit(owner, draft_id, "agreement", second_key))[
             "operationId"
         ] == agreement["operationId"]
         order = draft["draftDocument"]["changeOrder"]

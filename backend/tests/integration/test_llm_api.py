@@ -1,7 +1,12 @@
 """Admission/polling contract and legacy restrictions on owned disposable PostgreSQL."""
 
+import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from scope_guard_api.dependencies import current_owner
@@ -10,9 +15,719 @@ from sqlalchemy import create_engine, text
 
 from scope_guard.core.config import Settings
 from scope_guard.database.migrations import migrate
+from scope_guard.database.repositories.llm import LlmSQLStore
+from scope_guard.database.repositories.workflow import WorkflowUnitOfWork
 from scope_guard.database.session import normalize_url
+from scope_guard.domain.analysis.domain import DraftProofBinding
+from scope_guard.domain.llm.runtime import ProviderResponse
+from scope_guard.integrations.auth.draft_proofs import DraftProofs
+from scope_guard.integrations.llm.gateway import ProviderGateway
+from scope_guard.integrations.llm.stages import StructuredStageRunner
+from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
+
+COMMANDS = ("analyses", "regenerate", "translate", "estimate", "agreement")
+COMMAND_VARIANTS = [
+    *((action, False) for action in COMMANDS),
+    ("translate", True),
+    ("agreement", True),
+]
+
+
+@pytest.fixture
+def llm_http(disposable_url):
+    from integration.test_llm_pipeline import output
+
+    engine = create_engine(normalize_url(disposable_url))
+    with engine.begin() as connection:
+        migrate(connection, target="0005_llm_workflow")
+        owners = connection.scalars(
+            text(
+                "INSERT INTO users(email,password_hash) VALUES "
+                "('commands@example.test','hash'),('other@example.test','hash') RETURNING id"
+            )
+        ).all()
+        migrate(connection, target="head")
+    app = create_app(
+        Settings(
+            _env_file=None,
+            database_url=disposable_url,
+            auth_secret="disposable-secret-at-least-32-characters",
+            openai_api_key="synthetic",
+            openai_model="gpt-5.4-nano",
+            workflow_v2=True,
+            llm_workflow=True,
+            llm_input_rate_bound=".000001",
+            llm_output_rate_bound=".000002",
+        )
+    )
+    control = SimpleNamespace(
+        owner=owners[0],
+        calls=[],
+        reject=False,
+        language="en",
+        repriced=False,
+        responses=[],
+        on_request=None,
+    )
+
+    class Refused(Exception):
+        status_code = 400
+
+    class Unavailable(Exception):
+        status_code = 503
+
+    class Adapter:
+        async def request(self, request, timeout):
+            control.calls.append(request)
+            if control.reject:
+                raise Refused("controlled provider refusal")
+            fault = await control.on_request(request) if control.on_request else None
+            if control.responses:
+                fault = control.responses.pop(0)
+            if fault == "unavailable":
+                raise Unavailable("controlled transport retry")
+            if fault == "interrupted":
+                raise asyncio.CancelledError
+            if fault == "invalid":
+                return ProviderResponse("{}", input_tokens=100, output_tokens=25)
+            value = output(request.schema_name, "en", control.language)
+            if request.schema_name == "estimate_v1" and not control.repriced:
+                value["additionalCost"] = "240.00"
+            if request.schema_name == "reply_v1":
+                value["text"] += " Please confirm the separate proposal in writing."
+            payload = json.loads(
+                next(msg["content"] for msg in request.messages if msg["role"] == "user")
+            )
+            if "commercialTerms" in request.schema.get("properties", {}):
+                value["commercialTerms"] = payload["commercialTerms"]
+                terms = payload["commercialTerms"]
+                if terms["amount"] is not None:
+                    prose = f"Estos cambios cuestan {terms['amount']} {terms['currency']}."
+                    if request.schema_name == "replies_v1":
+                        value.update(dict.fromkeys(("warm", "neutral", "firm"), prose))
+                    else:
+                        value["rationale"] = prose
+            if "labels" not in request.schema.get("properties", {}):
+                value.pop("labels", None)
+            return ProviderResponse(json.dumps(value), input_tokens=100, output_tokens=25)
+
+    app.dependency_overrides[current_owner] = lambda: {"id": str(control.owner)}
+    project_body = {
+        "name": "Commands",
+        "industry": "Development",
+        "scope": "Arrow and email alerts are excluded.",
+        "startDate": "2026-10-01",
+        "pricingModel": "hourly",
+        "currency": "USD",
+        "hourlyRate": "30.00",
+    }
+    with TestClient(app) as client:
+        database = app.state.database
+        store = LlmSQLStore(database.new_uow)
+
+        def worker(semantic_review_enabled=False):
+            worker_store = LlmSQLStore(
+                database.new_uow, semantic_review_enabled=semantic_review_enabled
+            )
+            return LlmWorker(
+                lambda: WorkflowUnitOfWork(database.new_uow()),
+                worker_store,
+                StructuredStageRunner(
+                    ProviderGateway(worker_store, Adapter()),
+                    worker_store,
+                    semantic_review_enabled=semantic_review_enabled,
+                ),
+                semantic_review_enabled=semantic_review_enabled,
+            )
+
+        def create_draft():
+            created = client.post(
+                "/api/v2/projects",
+                json={**project_body, "operationId": str(uuid4())},
+            )
+            assert created.status_code in (200, 201), created.text
+            project = created.json()["project"]
+            draft = client.get(f"/api/v2/projects/{project['id']}/draft").json()["draft"]
+            return save(draft, requestText="Add Arrow and email alerts.")
+
+        def save(draft, *, patch=None, **changes):
+            response = client.put(
+                f"/api/v2/drafts/{draft['id']}",
+                json={
+                    "operationId": str(uuid4()),
+                    "expectedRevision": draft["revision"],
+                    **({"patch": patch} if patch else {"changes": changes}),
+                },
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["draft"]
+
+        def command(draft, action, **extra):
+            return {
+                "operationId": str(uuid4()),
+                "expectedRevision": draft["revision"],
+                **({"locale": "en"} if action == "analyses" else {}),
+                **({"language": "es"} if action == "translate" else {}),
+                **extra,
+            }
+
+        def prepare(action, *, with_agreement=False, repriced=False):
+            draft = create_draft()
+            if action != "analyses":
+                accepted = client.post(
+                    f"/api/v2/drafts/{draft['id']}/analyses", json=command(draft, "analyses")
+                )
+                assert accepted.status_code == 202, accepted.text
+                assert client.portal.call(worker().process_one)
+                status = client.get(accepted.headers["location"]).json()
+                assert status["status"] == "succeeded", status
+                draft = status["result"]["draft"]
+                if action == "estimate" or with_agreement:
+                    accepted = client.post(
+                        f"/api/v2/drafts/{draft['id']}/agreement", json=command(draft, "agreement")
+                    )
+                    assert accepted.status_code == 202, accepted.text
+                    assert client.portal.call(worker().process_one)
+                    status = client.get(accepted.headers["location"]).json()
+                    assert status["status"] == "succeeded", status
+                    draft = status["result"]["draft"]
+                if action == "regenerate":
+                    draft = save(
+                        draft,
+                        patch={
+                            "reply.tone": "warm",
+                            "reply.text": draft["draftDocument"]["reply"]["generated"]["warm"],
+                        },
+                    )
+                if action == "estimate":
+                    draft = save(
+                        draft,
+                        patch={
+                            "changeOrder.additionalCost": "175.35",
+                            "changeOrder.currency": "USD",
+                            "changeOrder.noAdditionalCharge": False,
+                            "changeOrder.note": "Keep this manual note.",
+                        },
+                    )
+                if repriced:
+                    updated = client.patch(
+                        f"/api/v2/projects/{draft['projectId']}",
+                        json={
+                            **project_body,
+                            "operationId": str(uuid4()),
+                            "expectedRevision": draft["revision"],
+                            "hourlyRate": "60.00",
+                        },
+                    )
+                    assert updated.status_code == 200, updated.text
+                    control.repriced = True
+                    draft = client.get(f"/api/v2/drafts/{draft['id']}").json()["draft"]
+            return draft
+
+        def operation_rows():
+            with engine.connect() as connection:
+                return (
+                    connection.execute(text("SELECT * FROM llm_operations ORDER BY id"))
+                    .mappings()
+                    .all()
+                )
+
+        def post_lost(url, command):
+            captured = []
+
+            async def disconnect(response):
+                await response.aread()
+                captured.append(response)
+                raise httpx.ReadError("response lost after commit")
+
+            async def post():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    event_hooks={"response": [disconnect]},
+                ) as sender:
+                    with pytest.raises(httpx.ReadError, match="response lost after commit"):
+                        await sender.post(url, json=command)
+
+            client.portal.call(post)
+            return captured[0]
+
+        def snapshot():
+            with engine.connect() as connection:
+                return {
+                    table: connection.exec_driver_sql(
+                        f"SELECT to_jsonb(t) FROM {table} t ORDER BY t.id"
+                    )
+                    .scalars()
+                    .all()
+                    for table in (
+                        "llm_operations",
+                        "llm_steps",
+                        "provider_calls",
+                        "analysis_runs",
+                        "history_entries",
+                        "draft_revisions",
+                        "activity_events",
+                        "drafts",
+                    )
+                }
+
+        yield SimpleNamespace(
+            post_lost=post_lost,
+            snapshot=snapshot,
+            app=app,
+            client=client,
+            control=control,
+            owners=owners,
+            engine=engine,
+            command=command,
+            prepare=prepare,
+            save=save,
+            operation_rows=operation_rows,
+            worker=worker,
+            store=store,
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize("action,variant", COMMAND_VARIANTS)
+@pytest.mark.parametrize("failed", [False, True])
+def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, action, variant, failed):
+    test = llm_http
+    draft = test.prepare(
+        action,
+        with_agreement=action == "translate" and variant,
+        repriced=action == "agreement" and variant,
+    )
+    control_draft = test.prepare("analyses")
+    url = f"/api/v2/drafts/{draft['id']}/{action}"
+    command = test.command(draft, action)
+    if action == "analyses":
+        command["documentLanguage"] = "en"
+    original_prior = LlmSQLStore.prior
+    arrived = 0
+    barrier = asyncio.Event()
+
+    async def prior(self, owner, project, key, request_hash):
+        nonlocal arrived
+        found = await original_prior(self, owner, project, key, request_hash)
+        if found is None and arrived < 2:
+            arrived += 1
+            if arrived == 2:
+                barrier.set()
+            await asyncio.wait_for(barrier.wait(), 10)
+        return found
+
+    monkeypatch.setattr(LlmSQLStore, "prior", prior)
+    admitted = []
+
+    def allow(owner, now):
+        admitted.append(owner)
+        return len(admitted) == 1
+
+    monkeypatch.setattr(test.app.state.generation_limiter, "allow", allow)
+    if action == "translate":
+        test.control.language = "es"
+    baseline = len(test.operation_rows())
+    with ThreadPoolExecutor(2) as pool:
+        first, replay = [
+            future.result(timeout=30)
+            for future in (
+                pool.submit(test.post_lost, url, command),
+                pool.submit(test.client.post, url, json=command),
+            )
+        ]
+    assert first.status_code == replay.status_code == 202, (first.text, replay.text)
+    assert first.json() == replay.json()
+    location = first.headers["location"]
+    for response in (first, replay):
+        assert response.headers["location"] == location == response.json()["statusUrl"]
+        assert response.headers["idempotency-key"] == command["operationId"]
+        assert response.headers["retry-after"] == "2"
+        assert response.headers["cache-control"] == "private, no-store"
+    assert first.json()["deadlineAt"]
+    oid = first.json()["operationId"]
+    assert oid != command["operationId"]
+    assert len(test.operation_rows()) == baseline + 1
+    assert admitted == [str(test.control.owner)]
+    steps = test.client.portal.call(test.store.steps, UUID(oid))
+    expected_stages = {
+        "analyses": ["analysis", "replies"],
+        "regenerate": ["reply"],
+        "translate": ["change_order", "replies"] if variant else ["replies"],
+        "estimate": ["estimate"],
+        "agreement": ["change_order", "estimate"] if variant else ["change_order"],
+    }
+    assert [step["stage_key"] for step in steps] == expected_stages[action]
+    assert {step["status"] for step in steps} == {"pending"}
+    for _ in range(2):
+        read = test.client.get(location)
+        assert read.status_code == 200 and read.json()["status"] == "queued"
+        assert read.json()["result"] is None
+
+    async def redeliver():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=test.app), base_url="http://testserver"
+        ) as client:
+            return await client.post(url, json=command)
+
+    queued = test.snapshot()
+    retry = test.client.portal.call(redeliver)
+    assert retry.status_code == 202 and retry.json() == first.json()
+    assert test.snapshot() == queued
+    claimed = test.client.portal.call(test.store.claim, "controlled")
+    active = test.snapshot()
+    running = test.client.portal.call(redeliver)
+    assert running.status_code == 202 and running.json()["status"] == "running"
+    assert running.headers["location"] == location
+    for _ in range(2):
+        status = test.client.get(location).json()
+        assert status["status"] == "running" and status["result"] is None
+    assert test.snapshot() == active
+    repeat_control = test.client.post(
+        f"/api/v2/drafts/{control_draft['id']}/analyses",
+        json=test.command(
+            control_draft,
+            "analyses",
+        ),
+    )
+    assert (
+        repeat_control.status_code == 429
+        and repeat_control.json()["error"] == "errors.analysisRateLimited"
+    )
+    assert admitted == [str(test.control.owner)] * 2
+    with test.engine.connect() as connection:
+        assert (
+            connection.scalar(
+                text("SELECT count(*) FROM provider_calls WHERE operation_id=:id"),
+                {"id": UUID(oid)},
+            )
+            == 0
+        )
+    assert test.client.portal.call(test.store.steps, UUID(oid)) == steps
+    test.client.portal.call(test.store.abandon, claimed["id"], claimed["epoch"])
+    test.control.reject = failed
+    assert test.client.portal.call(test.worker().process_one)
+    read = test.client.get(location)
+    assert read.status_code == 200
+    status = read.json()
+    if failed:
+        saved = test.snapshot()
+        assert test.post_lost(url, command).status_code == 502
+        terminal = test.client.portal.call(redeliver)
+        assert terminal.status_code == 502, terminal.text
+        assert terminal.json() == {"error": "errors.providerTransportFailed", "operationId": oid}
+        assert status["status"] == "failed" and status["result"] is None
+        assert status["error"]["status"] == 502
+        assert status["error"]["code"] == terminal.json()["error"]
+    else:
+        assert status["status"] == "succeeded", status
+        edited = test.save(status["result"]["draft"], requestText="Retain this later manual edit.")
+        saved = test.snapshot()
+        replay = test.client.portal.call(redeliver)
+        assert replay.status_code == 200 and replay.json() == status["result"]
+        assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == edited
+    assert test.snapshot() == saved
+    before = list(test.control.calls)
+    changes = [{"expectedRevision": str(int(draft["revision"]) + 1)}]
+    if action == "analyses":
+        changes += [{"locale": "ru"}, {"documentLanguage": "es"}]
+    if action == "translate":
+        changes += [{"language": "ru"}]
+    for change in changes:
+        mismatch = test.client.post(url, json={**command, **change})
+        assert (
+            mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+        )
+    other = "estimate" if action == "regenerate" else "regenerate"
+    mismatch = test.client.post(
+        f"/api/v2/drafts/{draft['id']}/{other}",
+        json={
+            "operationId": command["operationId"],
+            "expectedRevision": draft["revision"],
+        },
+    )
+    assert mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+    assert test.snapshot() == saved and test.control.calls == before
+    assert len(admitted) == 2
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_b02_b03_b04_agreement_keys_replay_terminal_outcome(llm_http, failed):
+    test = llm_http
+    draft = test.prepare("agreement")
+    base = f"/api/v2/drafts/{draft['id']}"
+    url = base + "/agreement"
+    a, b = [test.command(draft, "agreement") for _ in range(2)]
+    first = test.client.post(url, json=a)
+    second = test.client.post(url, json=b)
+    assert first.status_code == second.status_code == 202
+    assert first.json() == second.json()
+    for body in (a, b):
+        mismatch = test.client.post(base + "/regenerate", json=body)
+        assert (
+            mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+        )
+    test.control.reject = failed
+    assert test.client.portal.call(test.worker().process_one)
+    status = test.client.get(first.headers["location"]).json()
+    current = draft if failed else status["result"]["draft"]
+    if not failed:
+        edit = test.client.put(
+            base,
+            json={
+                "operationId": str(uuid4()),
+                "expectedRevision": current["revision"],
+                "patch": {"changeOrder.note": "A later manual note."},
+            },
+        )
+        assert edit.status_code == 200, edit.text
+        current = edit.json()["draft"]
+    before = (test.snapshot(), list(test.control.calls))
+    for body in (b, a):
+        response = test.client.post(url, json=body)
+        assert response.headers["idempotency-key"] == body["operationId"]
+        assert response.headers["location"] == first.headers["location"]
+        if failed:
+            assert response.status_code == 502
+            assert response.json() == {
+                "error": "errors.providerTransportFailed",
+                "operationId": first.json()["operationId"],
+            }
+        else:
+            assert response.status_code == 200 and response.json() == status["result"]
+        mismatch = test.client.post(url, json={**body, "expectedRevision": "1"})
+        assert (
+            mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+        )
+    assert (test.snapshot(), test.control.calls) == before
+    test.control.reject = False
+    fresh = test.client.post(url, json=test.command(current, "agreement"))
+    assert fresh.status_code == (202 if failed else 200), fresh.text
+    assert fresh.headers["location"] != first.headers["location"]
+    assert test.control.calls == before[1]
+    if not failed:
+        after = test.snapshot()
+        for table in ("draft_revisions", "history_entries", "provider_calls"):
+            assert after[table] == before[0][table]
+        assert [o for o in after["llm_operations"] if o["kind"] == "diagnostic"] == [
+            o for o in before[0]["llm_operations"] if o["kind"] == "diagnostic"
+        ]
+        assert (
+            fresh.json()["draft"]["draftDocument"]["changeOrder"]["note"] == "A later manual note."
+        )
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_a06_b04_second_prior_detects_mismatch(llm_http, monkeypatch, alias):
+    test = llm_http
+    action = "agreement" if alias else "analyses"
+    draft = test.prepare(action)
+    base = f"/api/v2/drafts/{draft['id']}"
+    command = test.command(draft, action)
+    if alias:
+        parent = test.client.post(base + "/agreement", json=test.command(draft, action))
+        assert parent.status_code == 202
+    original = LlmSQLStore.prior
+    looked_up, proceed = asyncio.Event(), asyncio.Event()
+    pause = True
+
+    async def prior(self, *args):
+        nonlocal pause
+        found = await original(self, *args)
+        if pause:
+            pause = False
+            assert found is None
+            looked_up.set()
+            await asyncio.wait_for(proceed.wait(), 20)
+        return found
+
+    monkeypatch.setattr(LlmSQLStore, "prior", prior)
+    wrong = command if alias else {**command, "locale": "ru"}
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            test.client.post, base + ("/regenerate" if alias else "/analyses"), json=wrong
+        )
+        try:
+            test.client.portal.call(lambda: asyncio.wait_for(looked_up.wait(), 10))
+            accepted = test.client.post(f"{base}/{action}", json=command)
+            assert accepted.status_code == 202
+            if not alias:
+                assert test.client.portal.call(test.worker().process_one)
+            else:
+                assert accepted.json() == parent.json()
+            before = test.snapshot()
+        finally:
+            test.client.portal.call(proceed.set)
+        result = future.result(timeout=30)
+    assert result.status_code == 409 and result.json()["error"] == "errors.operationMismatch"
+    assert test.snapshot() == before
+
+
+LEGACY = {
+    "analyses": "/api/analyze",
+    "regenerate": "/api/replies/regenerate",
+    "translate": "/api/client-materials/language",
+    "estimate": "/api/change-orders/estimate",
+}
+
+
+def legacy_command(test, draft, action):
+    return {
+        **test.command(draft, action),
+        "draftId": draft["id"],
+        "projectId": draft["projectId"],
+        "request": draft["requestText"],
+        "tone": draft["draftDocument"]["reply"]["tone"],
+        "clientLanguage": "es",
+    }
+
+
+@pytest.mark.parametrize("action", LEGACY)
+def test_a09_legacy_key_pins_command_parameters(llm_http, action):
+    test = llm_http
+    draft = test.prepare(action)
+    command = legacy_command(test, draft, action)
+    url = LEGACY[action]
+    original = test.client.post(url, json=command)
+    assert original.status_code == 202, original.text
+    before = test.snapshot()
+    changes = [
+        {"projectId": str(uuid4())},
+        {"request": "Different request"},
+        {"expectedRevision": "9"},
+    ]
+    if action == "regenerate":
+        changes += [{"tone": "warm" if command["tone"] != "warm" else "firm"}]
+    if action == "analyses":
+        changes += [{"documentLanguage": "ru"}]
+        mismatch = test.client.post(url, json=command, headers={"Cookie": "locale=en"})
+        assert (
+            mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+        )
+    if action == "translate":
+        changes += [{"clientLanguage": "ru"}]
+    for changed in changes:
+        mismatch = test.client.post(url, json={**command, **changed})
+        assert (
+            mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+        )
+    mismatch = test.client.post(
+        f"/api/v2/drafts/{draft['id']}/{action}",
+        json=test.command(draft, action, operationId=command["operationId"]),
+    )
+    assert mismatch.status_code == 409 and mismatch.json()["error"] == "errors.operationMismatch"
+    if action == "regenerate":
+        stale = test.client.post(url, json={**command, **changes[-1], "operationId": str(uuid4())})
+        assert stale.status_code == 409 and stale.json()["error"] == "errors.draftConflict"
+    assert test.snapshot() == before
+
+
+@pytest.mark.parametrize("action", ["translate", "estimate"])
+def test_a11_key_scope_and_foreign_operation(llm_http, action):
+    test = llm_http
+    key = str(uuid4())
+    accepted = []
+    for owner in (test.owners[0], test.owners[0], test.owners[1]):
+        test.control.owner = owner
+        draft = test.prepare(action)
+        url = f"/api/v2/drafts/{draft['id']}/{action}"
+        command = test.command(draft, action, operationId=key)
+        result = test.client.post(url, json=command)
+        assert result.status_code == 202, result.text
+        accepted.append((url, command, result.headers["location"]))
+        # Do not let a previous queued operation take the next fixture's analysis claim.
+        if action == "translate":
+            test.control.language = "es"
+        assert test.client.portal.call(test.worker().process_one)
+        test.control.language = "en"
+    assert len({location for _, _, location in accepted}) == 3
+    original = test.snapshot()
+    for url, command, location in accepted[:2]:
+        post = test.client.post(url, json=command)
+        get = test.client.get(location)
+        assert post.status_code == 404 and post.json()["error"] == "errors.draftNotFound"
+        assert get.status_code == 404 and get.json()["error"] == "errors.analysisNotFound"
+    assert test.snapshot() == original
+
+
+def test_a07_operation_key_and_request_boundary(llm_http):
+    test = llm_http
+    draft = test.prepare("analyses")
+    command = test.command(draft, "analyses")
+    url = f"/api/v2/drafts/{draft['id']}/analyses"
+    key = command["operationId"]
+    for bad in (
+        {name: value for name, value in command.items() if name != "operationId"},
+        {**command, "operationId": "invalid"},
+        {**command, "tone": "warm"},
+        {**command, "expectedRevision": "0"},
+    ):
+        response = test.client.post(url, json=bad, headers={"Idempotency-Key": key})
+        assert (
+            response.status_code == 400 and response.json()["error"] == "errors.requestBodyInvalid"
+        )
+    response = test.client.post(url, json=command, headers={"Idempotency-Key": str(uuid4())})
+    assert response.status_code == 400 and response.json()["error"] == "errors.operationMismatch"
+    for supplied, status, code in (
+        ("invalid", 428, "errors.operationRequired"),
+        (key, 426, "errors.clientUpgradeRequired"),
+    ):
+        response = test.client.post("/api/analyze", json=command | {"operationId": supplied})
+        assert response.status_code == status and response.json()["error"] == code
+    assert not test.operation_rows()
+
+
+@pytest.mark.parametrize(
+    "action,result_key",
+    [
+        ("analyses", "result"),
+        ("regenerate", "reply"),
+        ("translate", "materials"),
+        ("estimate", "result"),
+    ],
+)
+def test_a08_legacy_redelivery_returns_original_format(llm_http, action, result_key):
+    test = llm_http
+    test.client.cookies.set("locale", "en")
+    draft = test.prepare(action)
+    if action == "translate":
+        test.control.language = "es"
+    body = legacy_command(test, draft, action)
+    headers = {"Idempotency-Key": body.pop("operationId")}
+    url = LEGACY[action]
+    original = test.client.post(url, json=body, headers=headers)
+    assert original.status_code == 202, original.text
+    overrides = [{"analysis": {"tampered": True}}, {"proof": "fake"}, {"previousReply": "fake"}]
+    for override in overrides:
+        queued = test.client.post(url, json={**body, **override}, headers=headers)
+        assert queued.status_code == 202 and queued.json() == original.json()
+    assert test.client.portal.call(test.worker().process_one)
+    read = test.client.get(original.headers["location"]).json()
+    assert read["status"] == "succeeded"
+    assert read["operationId"] == original.json()["operationId"]
+    if action == "analyses":
+        proof = DraftProofs(
+            test.app.state.settings.auth_secret.get_secret_value(), test.app.state.clock
+        )
+        binding = DraftProofBinding(
+            str(test.control.owner), draft["projectId"], draft["requestText"], "en"
+        )
+        proof.verify(read["result"].pop("proof"), binding)
+        assert read["result"]["projectSnapshot"]["name"] == "Commands"
+    for override in overrides:
+        replay = test.client.post(
+            url,
+            json={**body, **override, "operationId": headers["Idempotency-Key"]},
+            headers=headers,
+        )
+        assert replay.status_code == 200 and result_key in replay.json(), replay.text
+        result = replay.json()
+        if action == "analyses":
+            proof.verify(result.pop("proof"), binding)
+        assert read["result"] == result
 
 
 def test_admission_status_is_read_only_and_legacy_requires_stable_owned_context(disposable_url):

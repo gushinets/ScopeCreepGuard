@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { routes } from '@/app/router'
@@ -7,8 +7,204 @@ import { SessionProvider } from '@/features/auth'
 import en from '@/shared/i18n/messages/en.json'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import { workflowFixture } from './workflow-fixture'
+import { useAnalysis } from '@/features/analysis'
+import { useDrafts } from '@/features/drafts'
 
-afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); localStorage.clear(); sessionStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+const editorActions = {
+  analyses: [en.check.checkScope, en.errors.requestFailed],
+  regenerate: [en.reply.regenerate, en.reply.regenerateError],
+  translate: [en.result.applyClientLanguage, en.result.clientLanguageError],
+  estimate: [en.result.refreshEstimate, en.result.changeOrderError],
+  agreement: [en.result.prepareAgreement, en.result.changeOrderError],
+}
+
+function EditorIdentity() {
+  const { currentDraftId } = useDrafts()
+  const { currentHistoryEntryId } = useAnalysis()
+  return <output data-testid="identity">{currentDraftId}/{currentHistoryEntryId}</output>
+}
+
+async function openEditor(id = 'd1') {
+  const router = createMemoryRouter(routes.map(route => route.children ? {
+    ...route, children: route.children.map(child => child.path === '/'
+      ? { ...child, element: <>{child.element}<EditorIdentity /></> } : child),
+  } : route), { initialEntries: ['/?draft=' + id] })
+  const view = render(<LocalizationProvider><SessionProvider><RouterProvider router={router} /></SessionProvider></LocalizationProvider>)
+  await screen.findByDisplayValue(id === 'd1' ? 'Add a page' : 'Other draft')
+  expect(screen.getByTestId('identity').textContent).toBe(id + '/')
+  return { router, unmount: view.unmount }
+}
+
+function clickAction(action: string, label: string) {
+  if (action !== 'analyses') {
+    const name = action === 'regenerate' || action === 'translate' ? en.result.tabReply : en.result.tabAgreement
+    fireEvent.click(screen.getByRole('tab', { name }))
+  }
+  if (action === 'translate') fireEvent.change(screen.getByLabelText(en.result.documentLanguage), { target: { value: 'en' } })
+  fireEvent.click(screen.getByRole('button', { name: label }))
+}
+
+for (const [action, [label, failure]] of Object.entries(editorActions)) {
+  it.each(['lost POST', 'unreadable storage', 'full storage'])('C01/C08 ' + action + ' recovers from %s', async fault => {
+    const { fetcher, state, draft } = workflowFixture()
+    if (action === 'agreement') draft.draftDocument.changeOrder = null
+    document.cookie = 'locale=en; Path=/'
+    window.history.replaceState({}, '', '/')
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const path = '/api/v2/drafts/d1/' + action
+    const posts: Record<string, unknown>[] = []
+    const stored: unknown[] = []
+    const fallback = fetcher.getMockImplementation()!
+    const result = () => Response.json({ draft, applied: true, analysisRun: draft.analysisRun })
+    fetcher.mockImplementation(async (input, init) => {
+      if (String(input) !== path) return fallback(input, init)
+      const body = JSON.parse(String(init?.body))
+      stored.push(JSON.parse(sessionStorage.getItem('scg:llm-commands:u1') ?? '[]'))
+      posts.push(body)
+      if (fault === 'lost POST' && posts.length === 1) {
+        draft.revision = '4'
+        throw new TypeError('First response lost')
+      }
+      draft.revision = '4'
+      const saved = result()
+      draft.revision = '5'
+      draft.draftDocument.reply.text = 'Later confirmed edit'
+      return saved
+    })
+    const editor = await openEditor()
+    const run = () => clickAction(action, label)
+    if (fault === 'lost POST') {
+      run()
+      expect((await screen.findByRole('alert')).textContent).toContain(failure)
+      expect(posts).toHaveLength(1)
+      editor.unmount()
+      state.calls.length = 0
+      const reopened = await openEditor()
+      expect(posts).toHaveLength(2)
+      expect(posts[1]).toEqual(posts[0])
+      expect(posts[1].expectedRevision).toBe('3')
+      expect(state.calls.some(call => call.method === 'GET' && call.path === '/api/v2/drafts/d1')).toBe(true)
+      fireEvent.click(screen.getByRole('tab', { name: en.result.tabReply }))
+      expect(screen.getByDisplayValue('Later confirmed edit')).toBeTruthy()
+      reopened.unmount()
+      await openEditor()
+      expect(posts).toHaveLength(2)
+    } else {
+      const get = Storage.prototype.getItem, set = Storage.prototype.setItem
+      const error = new DOMException('Unavailable', fault === 'full storage' ? 'QuotaExceededError' : 'SecurityError')
+      const stub = fault === 'full storage'
+        ? vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+          if (this === sessionStorage) throw error
+          set.call(this, key, value)
+        })
+        : vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+          if (this === sessionStorage) throw error
+          return get.call(this, key)
+        })
+      run()
+      expect((await screen.findByRole('alert')).textContent).toContain(failure)
+      expect(screen.getByDisplayValue('Add a page')).toBeTruthy()
+      expect(fetcher.mock.calls.filter(([url]) => url === path)).toHaveLength(0)
+      stub.mockRestore()
+      run()
+      await waitFor(() => expect(posts).toHaveLength(1))
+    }
+    const { operationId, ...parameters } = posts[0]
+    expect(operationId).toMatch(/^[a-f0-9-]{36}$/)
+    expect(parameters.expectedRevision).toBe('3')
+    const signature = JSON.stringify(['POST', 'drafts/d1/' + action, parameters])
+    expect(stored).toEqual(posts.map(body => [[signature, body]]))
+  })
+}
+
+it.each(['unauthorized', 'logout'])('C06 isolates an interrupted agreement after %s', async fault => {
+  const { fetcher, state, draft, project } = workflowFixture()
+  draft.draftDocument.changeOrder = null
+  state.projects.push({ ...project, id: 'p2' })
+  state.drafts.set('d2', { ...structuredClone(draft), id: 'd2', projectId: 'p2', requestText: 'Other draft' })
+  document.cookie = 'locale=en; Path=/'
+  window.history.replaceState({}, '', '/?draft=d1')
+  const fallback = fetcher.getMockImplementation()!
+  const path = '/api/v2/drafts/d1/agreement'
+  const operationId = '11111111-1111-4111-8111-111111111111'
+  const statusUrl = '/api/v2/llm-operations/' + operationId
+  const posts: string[] = []
+  let release!: (response: Response) => void
+  const polling = new Promise<Response>(resolve => { release = resolve })
+  let reads = 0
+  fetcher.mockImplementation(async (input, init) => {
+    if (String(input) === statusUrl) {
+      reads++
+      return polling
+    }
+    if (String(input) !== path) return fallback(input, init)
+    posts.push(String(init?.body))
+    if (posts.length > 1) return Response.json({ draft })
+    if (fault === 'unauthorized') return Response.json({ error: 'errors.authRequired' }, { status: 401 })
+    return Response.json({ operationId, statusUrl, deadlineAt: new Date(Date.now() + 180000).toISOString() }, { status: 202 })
+  })
+  const original = await openEditor()
+  clickAction('agreement', en.result.prepareAgreement)
+  await waitFor(() => expect(posts).toHaveLength(1))
+  if (fault === 'logout') {
+    await waitFor(() => expect(reads).toBe(1))
+    fireEvent.click(screen.getByRole('button', { name: en.nav.logout }))
+  }
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  original.unmount()
+  state.owner = 'u2'
+  const other = await openEditor()
+  await act(async () => {
+    const lateDraft = { ...draft, requestText: 'Late result from u1' }
+    release(Response.json({ status: 'succeeded', result: { draft: lateDraft } }))
+    await polling
+  })
+  expect(screen.getByDisplayValue(draft.requestText)).toBeTruthy()
+  expect(screen.queryByDisplayValue('Late result from u1')).toBeNull()
+  expect(posts).toHaveLength(1)
+  expect(reads).toBe(fault === 'logout' ? 1 : 0)
+  other.unmount()
+  state.owner = 'u1'
+  const otherDraft = await openEditor('d2')
+  expect(posts).toHaveLength(1)
+  otherDraft.unmount()
+  window.history.replaceState({}, '', '/?draft=d1')
+  await openEditor()
+  expect(posts).toEqual([posts[0], posts[0]])
+})
+
+for (const action of ['analyses', 'regenerate'] as const) {
+  it.each([false, true])('C07 preserves manual text and draft identity during ' + action + ', switch draft %s', async switchDraft => {
+    const { fetcher, state, project, draft } = workflowFixture()
+    state.projects.push({ ...project, id: 'p2' })
+    state.drafts.set('d2', { ...structuredClone(draft), id: 'd2', projectId: 'p2', requestText: 'Other draft' })
+    document.cookie = 'locale=en; Path=/'
+    window.history.replaceState({}, '', '/')
+    const fallback = fetcher.getMockImplementation()!
+    let release!: (response: Response) => void
+    const delayed = new Promise<Response>(resolve => { release = resolve })
+    const path = '/api/v2/drafts/d1/' + action
+    fetcher.mockImplementation(async (input, init) => String(input) === path ? delayed : fallback(input, init))
+    const editor = await openEditor()
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    clickAction(action, editorActions[action][0])
+    await waitFor(() => expect(fetcher.mock.calls.some(([input]) => input === path)).toBe(true))
+    fireEvent.change(screen.getByDisplayValue('Add a page'), { target: { value: 'Мой текст' } })
+    if (switchDraft) {
+      await act(async () => editor.router.navigate('/?draft=d2'))
+      await screen.findByDisplayValue('Other draft')
+    }
+    await act(async () => {
+      release(Response.json({ applied: true, draft: { ...draft, revision: '4' }, historyEntryId: 'old-history' }))
+      await delayed
+    })
+    await waitFor(() => expect(state.drafts.get('d1')?.requestText).toBe('Мой текст'))
+    expect(screen.getByDisplayValue(switchDraft ? 'Other draft' : 'Мой текст')).toBeTruthy()
+    expect(screen.getByTestId('identity').textContent).toBe(switchDraft ? 'd2/' : 'd1/')
+  })
+}
 
 it.each([true, false])('asks before signing out after a failed draft save (confirm %s)', async proceed => {
   const { state } = workflowFixture()

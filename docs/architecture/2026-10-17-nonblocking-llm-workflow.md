@@ -33,7 +33,11 @@ inputs inside the agreement request, without reclassification or another require
 user step. Existing agreements return saved content without regeneration. Main
 History and response remain available after agreement errors. Same-key replay and
 payload mismatch checking remain; simultaneous same-revision clicks coalesce to
-the active agreement command. A newer revision conflicts with in-flight work.
+the active agreement operation. Admission records the additional key and its
+request hash in `llm_command_aliases` before responding. Either key reads the same
+resource ID, including its terminal result or error. A newer revision conflicts
+with in-flight work. Previously unrecorded keys cannot be recovered from similarity
+to a saved operation.
 
 Document publication retains the expected-revision and request fence. Translation
 keeps the structured effort/amount/currency and translates saved prose, including
@@ -55,6 +59,50 @@ project-condition snapshot and unsolicited verification/diagnostic messages.
 Verdict, replies, feedback, language selection and actions remain. RU/EN Prepare
 agreement has isolated loading/error state. The existing editor, Copy, durable PDF
 workflow and free-text schedule remain. Historical source data is retained.
+
+## Future product-unit accounting
+
+The browser keeps each command UUID and its parameters in the current owner's
+tab storage until acknowledgement. The server separately assigns the durable
+`llm_operations.id`, denoted O below. The same operation may have more than one
+user command key. Internal stages and technical provider attempts retain O.
+
+| Action | Future reserve in `LlmOperations.admit` | Future confirmation in the worker transaction | Future terminal release |
+|---|---|---|---|
+| Analysis | Once per new queued O, after key and allowance checks | `publish_check` saves the completed analysis and History even when `applied=false` | After durable failure of O with no published History/result |
+| Regenerate reply | Once per new queued O, after key and allowance checks | `publish_document` saves the revision for the selected tone | After durable failure of O with no published revision |
+| Translate | Once per new queued O, covering reply and optional agreement stages | `publish_document` saves one revision with all translated material | After durable failure of O with no published revision |
+| Recalculate estimate | Once per new queued O, after key and allowance checks | `publish_document` saves the revision and completes the estimate run | After durable failure of O with no published revision or successful estimate run |
+| Prepare agreement | Once per new queued O, covering any internal estimate | `publish_document` saves the agreement revision | After durable failure of O with no published revision |
+
+Place the reserve in the admission transaction before `work.commit()` makes
+new work visible to the worker. Key redelivery, an agreement alias,
+`restore_existing`, an admission refusal and GET status do not reserve a
+product unit. Both publication methods call `work.llm.publish` before
+`work.commit()`. Confirm within that same transaction. HTTP 202, accepting a
+stage, polling and replaying the outcome never confirm a unit.
+[Admission](../../backend/src/scope_guard/services/llm/operations.py)
+[Publication](../../backend/src/scope_guard/services/llm/worker.py)
+
+Release only after the terminal failure has committed and O has no published
+result. The terminal paths are `LlmSQLStore.fail`, deadline expiry in
+`LlmSQLStore.claim`, and the cost-bound failure in `LlmSQLStore.complete`.
+If a provider outcome or commit acknowledgement is unknown, keep the reserve
+while reconciling O. A successful commit recovered by replay keeps its original
+result. A rolled-back commit can be retried by a worker with a new lease epoch
+using accepted stages. An uncertain provider call keeps its cost reservation
+until authoritative accounting arrives, even across a lease change. A late
+response can settle that call's cost without accepting a stage for an expired
+executor or writing another result.
+[Execution and accounting repository](../../backend/src/scope_guard/database/repositories/llm.py)
+
+`LlmSQLStore.reserve` currently records provider cost for a physical call.
+Future product units are keyed to O and are independent of provider cost,
+transport retries, structure corrections, and the post-publication diagnostic
+operation. The tests in `test_llm_api.py`, `test_llm_worker.py`,
+`test_llm_workflow.py`, `test_llm_pipeline.py`, and
+`test_nonblocking_workflow.py` exercise these boundaries with disposable
+PostgreSQL and a controlled adapter.
 
 ## Diagnostics lifecycle and accounting
 

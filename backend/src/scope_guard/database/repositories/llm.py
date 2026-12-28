@@ -29,6 +29,34 @@ async def one(work, sql, parameters=None):
     return dict(row) if row else None
 
 
+async def prior_command(work, owner, project, command):
+    parameters = {"owner": owner, "project": project, "key": command}
+    row = await one(
+        work,
+        "SELECT * FROM llm_operations WHERE owner_id=:owner AND "
+        "project_id=:project AND command_key=:key",
+        parameters,
+    )
+    if row:
+        return row
+    # Historical workflow revisions still support their original primary keys.
+    if not await work.session.scalar(
+        text("SELECT to_regclass('public.llm_command_aliases') IS NOT NULL")
+    ):
+        return None
+    row = await one(
+        work,
+        "SELECT o.*, a.request_hash AS alias_request_hash FROM llm_command_aliases a "
+        "JOIN llm_operations o ON o.id=a.operation_id AND o.owner_id=a.owner_id "
+        "AND o.project_id=a.project_id WHERE a.owner_id=:owner AND "
+        "a.project_id=:project AND a.command_key=:key",
+        parameters,
+    )
+    if row:
+        row["request_hash"] = row.pop("alias_request_hash")
+    return row
+
+
 class LlmSQLStore:
     def __init__(self, factory, *, semantic_review_enabled=False):
         self.factory = factory
@@ -51,12 +79,7 @@ class LlmSQLStore:
 
     async def prior(self, owner, project, command, request_hash):
         async with self.factory() as work:
-            row = await one(
-                work,
-                "SELECT * FROM llm_operations WHERE owner_id=:owner AND "
-                "project_id=:project AND command_key=:key",
-                {"owner": owner, "project": project, "key": command},
-            )
+            row = await prior_command(work, owner, project, command)
         if row and row["request_hash"] != request_hash:
             raise WorkflowError("operationMismatch", 409)
         return row
@@ -117,7 +140,7 @@ class LlmSQLStore:
                 work,
                 f"SELECT * FROM llm_operations WHERE {kind_filter} AND (status='queued' OR "
                 "(status='running' AND lease_expires_at<=now())) ORDER BY created_at,id "
-                "LIMIT 1 FOR UPDATE SKIP LOCKED",
+                "LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED",
             )
             if row:
                 await work.session.execute(
@@ -156,7 +179,7 @@ class LlmSQLStore:
         row = await one(
             work,
             "SELECT * FROM llm_operations WHERE id=:id AND epoch=:epoch AND "
-            "status='running' AND lease_expires_at>now() AND deadline_at>now() FOR UPDATE",
+            "status='running' AND lease_expires_at>now() AND deadline_at>now() FOR NO KEY UPDATE",
             {"id": binding.operation_id, "epoch": binding.epoch},
         )
         if not row:
@@ -298,7 +321,7 @@ class LlmSQLStore:
                 return
             operation = await one(
                 work,
-                "SELECT * FROM llm_operations WHERE id=:id FOR UPDATE",
+                "SELECT * FROM llm_operations WHERE id=:id FOR NO KEY UPDATE",
                 {"id": call["operation_id"]},
             )
             call = await one(
@@ -595,7 +618,7 @@ class LlmSQLStore:
                             "AND e.operation_id=o.command_key AND e.event_type IN "
                             "('check.failed','estimate.failed',"
                             "'translation.failed','reply.failed')) "
-                            "ORDER BY o.id FOR UPDATE OF o"
+                            "ORDER BY o.id FOR NO KEY UPDATE OF o"
                         )
                     )
                 )
@@ -613,10 +636,12 @@ class LlmTransactionRepository:
         self.session = session
 
     async def fence(self, operation):
+        # Alias admission holds the project lock and may take an FK key-share lock.
         row = await one(
             self,
             "SELECT * FROM llm_operations WHERE id=:id AND epoch=:epoch "
-            "AND status='running' AND lease_expires_at>now() AND deadline_at>now() FOR UPDATE",
+            "AND status='running' AND lease_expires_at>now() AND deadline_at>now() "
+            "FOR NO KEY UPDATE",
             {"id": operation["id"], "epoch": operation["epoch"]},
         )
         if not row:
@@ -755,11 +780,21 @@ class LlmTransactionRepository:
             )
 
     async def prior(self, owner, project, command):
-        return await one(
-            self,
-            "SELECT * FROM llm_operations WHERE owner_id=:owner AND "
-            "project_id=:project AND command_key=:key",
-            {"owner": owner, "project": project, "key": command},
+        return await prior_command(self, owner, project, command)
+
+    async def attach_command(self, operation, command, request_hash):
+        await self.session.execute(
+            text(
+                "INSERT INTO llm_command_aliases(owner_id,project_id,command_key,"
+                "operation_id,request_hash) VALUES(:owner,:project,:key,:id,:hash)"
+            ),
+            {
+                "owner": operation["owner_id"],
+                "project": operation["project_id"],
+                "key": command,
+                "id": operation["id"],
+                "hash": request_hash,
+            },
         )
 
     async def insert(self, values, stages):

@@ -4,7 +4,10 @@ import asyncio
 from uuid import UUID, uuid4
 
 import pytest
+from integration.test_llm_api import COMMAND_VARIANTS
+from integration.test_llm_api import llm_http as llm_http
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.llm import LlmSQLStore
@@ -17,6 +20,228 @@ from scope_guard.services.llm.operations import LlmOperations
 from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
+
+
+def test_d06_corrupt_frozen_input_fails_before_dispatch(llm_http):
+    test = llm_http
+    draft = test.prepare("analyses")
+    url = f"/api/v2/drafts/{draft['id']}/analyses"
+    command = test.command(draft, "analyses")
+    accepted = test.client.post(url, json=command)
+    oid = UUID(accepted.json()["operationId"])
+    with test.engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE llm_operations SET frozen_input="
+                "jsonb_set(frozen_input,'{request}','\"changed\"') WHERE id=:id"
+            ),
+            {"id": oid},
+        )
+    assert test.client.portal.call(test.worker().process_one)
+    replay = test.client.post(url, json=command)
+    assert (
+        replay.status_code == 502 and replay.json()["error"] == "errors.workflowVersionUnavailable"
+    )
+    observed = test.client.get(accepted.headers["location"]).json()
+    assert observed["status"] == "failed" and observed["result"] is None
+    assert not test.control.calls
+    assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == draft
+
+
+@pytest.mark.parametrize("action,variant", COMMAND_VARIANTS)
+@pytest.mark.parametrize("fault", ["before_publish", "lost_commit", "late_edit"])
+def test_d01_d03_d05_restart_publication(llm_http, monkeypatch, action, variant, fault):
+    check_restart_publication(llm_http, monkeypatch, action, variant, fault)
+
+
+def check_restart_publication(test, monkeypatch, action, variant, fault):
+    draft = test.prepare(
+        action,
+        with_agreement=action == "translate" and variant,
+        repriced=action == "agreement" and variant,
+    )
+    if action == "translate":
+        test.control.language = "es"
+    url = f"/api/v2/drafts/{draft['id']}/{action}"
+    command = test.command(draft, action)
+    accepted = test.client.post(url, json=command)
+    assert accepted.status_code == 202, accepted.text
+    location = accepted.headers["location"]
+    oid = UUID(accepted.json()["operationId"])
+    worker = test.worker()
+    publish_name = "publish_check" if action == "analyses" else "publish_document"
+    publish = getattr(worker, publish_name)
+
+    def snapshot():
+        rows = test.snapshot()
+        return (
+            rows["drafts"],
+            rows["draft_revisions"],
+            rows["history_entries"],
+            rows["activity_events"],
+            [r for r in rows["analysis_runs"] if r["status"] == "succeeded"],
+            [r for r in rows["llm_operations"] if r["kind"] == "diagnostic"],
+        )
+
+    async def interrupted(*args):
+        if fault == "lost_commit":
+            await publish(*args)
+        raise OperationalError("controlled disconnect", None, OSError())
+
+    before = snapshot()
+    if fault == "rolled_back":
+        original_commit = WorkflowUnitOfWork.commit
+
+        async def rollback(work):
+            operation = await work.llm.session.scalar(
+                text("SELECT status FROM llm_operations WHERE id=:id"), {"id": oid}
+            )
+            if operation == "succeeded":
+                raise OperationalError("before commit", None, OSError())
+            await original_commit(work)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(WorkflowUnitOfWork, "commit", rollback)
+            assert not test.client.portal.call(worker.process_one)
+    else:
+        monkeypatch.setattr(worker, publish_name, interrupted)
+        assert not test.client.portal.call(worker.process_one)
+    steps = test.client.portal.call(test.store.steps, oid)
+    assert steps and all(step["status"] == "accepted" for step in steps)
+    interrupted_row = next(row for row in test.operation_rows() if row["id"] == oid)
+    calls = list(test.control.calls)
+    if fault == "lost_commit":
+        committed = test.snapshot()
+        assert not test.client.portal.call(test.worker().process_one)
+        assert test.snapshot() == committed
+    else:
+        assert snapshot() == before
+        assert interrupted_row["result"] is None
+        if fault == "late_edit":
+            edited = test.save(draft, requestText="A later manual request.")
+        assert test.client.portal.call(test.worker().process_one)
+        recovered = next(row for row in test.operation_rows() if row["id"] == oid)
+        assert recovered["epoch"] > interrupted_row["epoch"]
+        assert [
+            (step["id"], step["accepted_result"])
+            for step in test.client.portal.call(test.store.steps, oid)
+        ] == [(step["id"], step["accepted_result"]) for step in steps]
+    assert test.control.calls == calls
+    published = test.snapshot()
+    read = test.client.get(location)
+    assert read.status_code == 200
+    status = read.json()
+    replay = test.client.post(url, json=command)
+    assert test.snapshot() == published
+    after = snapshot()
+    if fault == "late_edit":
+        assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == edited
+        if action != "analyses":
+            assert status["status"] == "failed"
+            assert replay.json()["operationId"] == str(oid)
+            assert replay.status_code == 409 and replay.json()["error"] == "errors.draftConflict"
+            assert len(after[1]) == len(before[1]) + 1
+            assert after[2] == before[2]
+            assert after[5] == before[5]
+            return
+        assert status["result"]["applied"] is False
+        assert status["result"]["draft"] is None
+    assert len(after[1]) == len(before[1]) + 1
+    assert len(after[2]) == len(before[2]) + (action == "analyses")
+    assert len(after[4]) == len(before[4]) + (action in ("analyses", "estimate"))
+    assert len(after[5]) == len(before[5]) + 1
+    if action == "analyses":
+        entry = next(row for row in after[2] if row["id"] == status["result"]["historyEntryId"])
+        assert str(entry["source_draft_revision"]) == draft["revision"]
+    assert status["status"] == "succeeded", status
+    assert replay.status_code == 200 and replay.json() == status["result"]
+    events = [
+        row["event_type"]
+        for row in after[3]
+        if row["project_id"] == draft["projectId"]
+        and row["operation_id"] == command["operationId"]
+        and not row["event_type"].endswith(".requested")
+    ]
+    assert (
+        events
+        == {
+            "analyses": ["check.completed"],
+            "regenerate": ["reply.regenerated"],
+            "translate": ["translation.completed"],
+            "estimate": ["estimate.completed"],
+            "agreement": [],
+        }[action]
+    )
+    if action == "analyses":
+        assert status["result"]["applied"] == (fault != "late_edit")
+    else:
+        saved = replay.json()["draft"]
+        assert saved["lastAnalysisRunId"] == draft["lastAnalysisRunId"]
+        document = saved["draftDocument"]
+        previous = draft["draftDocument"]
+        order = document["changeOrder"]
+        if action == "regenerate":
+            reply = document["reply"]
+            assert reply["tone"] == "warm"
+            assert reply["text"] == reply["generated"]["warm"] != previous["reply"]["text"]
+            assert reply["generated"] == {**previous["reply"]["generated"], "warm": reply["text"]}
+        elif action == "translate":
+            assert document["reply"]["language"] == "es"
+            if variant:
+                assert order["language"] == "es"
+                for field in ("additionalCost", "currency", "estimatedHours"):
+                    assert order[field] == previous["changeOrder"][field]
+        elif action == "estimate":
+            assert (order["additionalCost"], order["currency"]) == ("175.35", "USD")
+            assert order["note"] == "Keep this manual note."
+        else:
+            assert order["additionalCost"] == ("480.00" if variant else "240.00")
+            assert order["currency"] == "USD"
+
+
+@pytest.mark.parametrize(
+    "action,first", [("analyses", "analysis"), ("translate", "replies"), ("agreement", "estimate")]
+)
+def test_d01_restarts_from_first_accepted_stage(llm_http, monkeypatch, action, first):
+    test = llm_http
+    draft = test.prepare(
+        action, with_agreement=action == "translate", repriced=action == "agreement"
+    )
+    if action == "translate":
+        test.control.language = "es"
+    url = f"/api/v2/drafts/{draft['id']}/{action}"
+    command = test.command(draft, action)
+    accepted = test.client.post(url, json=command)
+    assert accepted.status_code == 202, accepted.text
+    oid = UUID(accepted.json()["operationId"])
+    worker = test.worker()
+    stage = worker.stage
+
+    async def stop_after_first(operation, name, facts):
+        if name != first:
+            await asyncio.Event().wait()
+        await stage(operation, name, facts)
+        raise OperationalError("interrupt after first accepted stage", None, OSError())
+
+    monkeypatch.setattr(worker, "stage", stop_after_first)
+    assert not test.client.portal.call(worker.process_one)
+    partial = {
+        record["stage_key"]: record for record in test.client.portal.call(test.store.steps, oid)
+    }
+    assert partial[first]["status"] == "accepted"
+    assert sum(record["status"] == "accepted" for record in partial.values()) == 1
+    prior_calls = len(test.control.calls)
+    epoch = test.client.portal.call(test.store.get, test.control.owner, oid)["epoch"]
+    assert test.client.portal.call(test.worker().process_one)
+    assert len(test.control.calls) == prior_calls + 1
+    assert test.client.portal.call(test.store.get, test.control.owner, oid)["epoch"] > epoch
+    finished = {
+        record["stage_key"]: record for record in test.client.portal.call(test.store.steps, oid)
+    }
+    assert finished[first]["accepted_result"] == partial[first]["accepted_result"]
+    assert finished[first]["id"] == partial[first]["id"]
+    assert all(record["status"] == "accepted" for record in finished.values())
+    assert test.client.post(url, json=command).status_code == 200
 
 
 @pytest.mark.parametrize("target", ["0007_nonblocking_llm", "head"])
