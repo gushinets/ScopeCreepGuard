@@ -23,7 +23,7 @@
 
 Проверка 2.24.0 выполнена на обеих версиях. Полный Compose smoke прошёл с обеими ролями worker и закрытым тестовым объектным хранилищем. Отдельная живая пара проверяет реальный протокол авторизации и не использует платные операции.
 
-[Application Checks на 2424c1a](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52281759468): backend — success, compose-minimum — success, containers — success, rebase — success, frontend — success.
+Для коммита PR `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` прошли backend, compose-minimum, containers, rebase и frontend. Задание `containers` собрало образы из merge-коммита `efdcebfe48af08f1b959654b804aa3a7bed5e8a5` и записало этот SHA в `org.opencontainers.image.revision`. [Application Checks](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52281759468), [журнал сборки](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52281759468/job/161683505592).
 
 ### Образы
 
@@ -33,9 +33,9 @@
 | HTTP worker | `sha256:3f71b2cfb2bf012ee99d7b17ec8e1b2a5a5f33210f1105d4f60ab213d380772b` | `02cace6` |
 | HTTP frontend | `sha256:057076d2adac6fbb175d5a5281369d0fd3e5c5e2cace7df8166f37dd65cd9f2d` | `02cace6` |
 | SDK API, локальный A03 | `sha256:fddce5569f8f622d5f749fa7a57192ce0128a845a00c9efe6448aef15372932d` | `2424c1a` |
-| SDK API, CI | `sha256:3401999b52b403036542215258c4c49c6862f884e8ad49d28e5cd8439b63471f` | `2424c1a` |
-| SDK worker, CI | `sha256:06251972ee344deaafb60cf639e38b810af9f1b95f3288e850e9fd2ff0271bc8` | `2424c1a` |
-| SDK frontend, CI | `sha256:9654898f89e92037604a6010408cd33ba31ca51cfe373af16a1bad638566df2f` | `2424c1a` |
+| SDK API, CI | `sha256:3401999b52b403036542215258c4c49c6862f884e8ad49d28e5cd8439b63471f` | `efdcebfe48af08f1b959654b804aa3a7bed5e8a5` |
+| SDK worker, CI | `sha256:06251972ee344deaafb60cf639e38b810af9f1b95f3288e850e9fd2ff0271bc8` | `efdcebfe48af08f1b959654b804aa3a7bed5e8a5` |
+| SDK frontend, CI | `sha256:9654898f89e92037604a6010408cd33ba31ca51cfe373af16a1bad638566df2f` | `efdcebfe48af08f1b959654b804aa3a7bed5e8a5` |
 | Portal API, live SDK | `sha256:1ba6c4c3fc4f3ccb4b96636b1f9da60f6ea926978f1ebb4b7f43f0f72f0cf4d4` | Метки нет; смонтирована чистая копия `4801feb6` |
 | Portal API, live HTTP | `sha256:a82aa7dce65d058565dd27367b65b57c13ef309e3c73585f8bdc9a90b9272213` | Метки нет; смонтирована чистая копия `4801feb6` |
 | PostgreSQL fixture для pytest | `sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325` | Метки проекта нет |
@@ -168,7 +168,7 @@
 | F03 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_logout_ends_the_session_and_late_answers_cannot_restore_access |
 | F04 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: signs out a recovered context during Portal outage |
 | F05 | Пройдено · Vitest | Пройдено · Vitest | session.test / portal-routes: no mismatch recheck during logout, late focus result ignored |
-| F06 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | workspace-outage: подтверждение и отмена после 503 сохранения. Для полного результата нужен 503 именно от настоящего Portal. |
+| F06 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | [Фактические наблюдения при остановке Portal](#подтверждение-f06) для обеих ревизий. |
 | F07 | Пройдено · Vitest | Пройдено · Vitest | workspace-outage: cancel discard preserves form, explicit discard exits |
 | F08 | Пройдено · pytest | Пройдено · pytest | portal_sessions: logout_covers_the_original_attempt_across_failures; workspace-outage: browser retries sign-out |
 | F09 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_logout_retry_after_browser_restart_revokes_the_original_session |
@@ -211,6 +211,15 @@
 | I13 | Пройдено · Compose | Пройдено · Compose CI | smoke: clean full stack through proxy with both workers, Portal double and disposable object store |
 | I14 | Пройдено · Compose | Пройдено · Compose CI | smoke: existing volumes, absent external volume and failed migration/startup gates |
 | I15 | Сверено по коду | Сверено по коду | README Portal settings and backup/recovery steps, .env.example, fixed callback in active config, en/ru login and error messages |
+
+### Подтверждение F06
+
+В каждом прогоне после редактирования черновика остановили только API настоящего Payment Portal и пропустили запрос сохранения в Scope. Portal оставался остановленным до завершения выхода.
+
+| Ревизия Scope | Сохранение черновика | Отмена выхода | Подтверждение выхода |
+|---|---|---|---|
+| HTTP `02cace6b97f4c9a1fd573c1ac06d58b8bd3f5b19` | `PUT /api/v2/drafts/{id}` вернул `503`. | Браузер показал предупреждение о несохранённом черновике. После отмены текст остался, запросов `POST /api/auth/logout` было `0`. | После подтверждения `POST /api/auth/logout` вернул `200`. |
+| SDK `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` | `PUT /api/v2/drafts/{id}` вернул `503`. | Браузер показал предупреждение о несохранённом черновике. После отмены текст остался, запросов `POST /api/auth/logout` было `0`. | После подтверждения `POST /api/auth/logout` вернул `200`. |
 
 ## Итог по критериям
 
