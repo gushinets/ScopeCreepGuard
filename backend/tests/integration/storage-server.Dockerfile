@@ -8,5 +8,7 @@ RUN --mount=type=cache,id=scg-minio-20250422-go1242-mod-v1,target=/go/pkg/mod,sh
     go install -p=1 github.com/minio/minio@RELEASE.2025-04-22T22-12-26Z
 
 FROM python:3.12-slim
+RUN useradd --system --create-home minio && install -d -o minio -g minio /data
 COPY --from=builder /go/bin/minio /usr/local/bin/minio
+USER minio
 ENTRYPOINT ["minio"]
