@@ -11,6 +11,7 @@ import { pageView, workspacePath, type View } from '@/shared/config/navigation'
 import type { DraftDocument } from '@/features/drafts/contracts'
 import type { AnalysisResult } from '@/shared/api/models'
 import type { ErrorCode } from '@/shared/api/errors'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 
 /** Composition only: feature hooks own resources, editor algorithms and operations. */
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
@@ -99,28 +100,42 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (active) { start.ready = true; setProjectError('') }
       } catch (failure) {
         if (active) setProjectError(draftErrorCode(failure))
-        return
       } finally { if (active) setLoading(false) }
-
-      const current = start.editor.controller.current
-      if (!active || !current) return
-      const edits = current.editToken
-      const stillCurrent = () => active && start.editor.controller.current === current &&
-        current.editToken === edits && current.status === 'saved'
-      try {
-        const resumed = await commands.resume(`drafts/${current.confirmed.id}/`)
-        if (!resumed.length || !stillCurrent()) return
-        const refreshed = await workflowApi<{ draft: WorkingDraft }>(`drafts/${current.confirmed.id}`)
-        if (stillCurrent() && BigInt(refreshed.draft.revision) > BigInt(current.confirmed.revision)) {
-          start.editor.install(refreshed.draft)
-        }
-      } catch {
-        if (active) console.warn('Could not restore pending commands for the saved draft')
-      }
     }
     void initialize()
     return () => { active = false }
-  }, [resources.reload, commands, user.logoutTarget])
+  }, [resources.reload, user.logoutTarget])
+
+  const draftId = editor.snapshot?.id
+  const session = sessionEpoch.requestSignal()
+  const { controller, install } = editor
+  const { reload } = resources
+  useEffect(() => {
+    const current = controller.current
+    if (!draftId || !current || current.confirmed.id !== draftId || session.aborted) return
+    let active = true
+    const edits = current.editToken
+    const stillCurrent = () => active && !session.aborted && controller.current === current &&
+      current.editToken === edits && current.status === 'saved'
+    const recover = async () => {
+      try {
+        const resumed = await commands.resume<{ historyEntryId?: string }>(`drafts/${draftId}/`)
+        if (!resumed.length || session.aborted) return
+        if (resumed.some(result => result.historyEntryId)) {
+          void reload().catch(() => console.warn('Could not refresh recovered History'))
+        }
+        if (!stillCurrent()) return
+        const refreshed = await workflowApi<{ draft: WorkingDraft }>(`drafts/${draftId}`)
+        if (stillCurrent() && BigInt(refreshed.draft.revision) > BigInt(current.confirmed.revision)) {
+          install(refreshed.draft)
+        }
+      } catch {
+        if (active && !session.aborted) console.warn('Could not restore pending commands for the saved draft')
+      }
+    }
+    void recover()
+    return () => { active = false }
+  }, [commands, controller, draftId, install, reload, session])
 
   // POP navigation and direct URL changes activate the requested resource only after the save barrier.
   useEffect(() => {

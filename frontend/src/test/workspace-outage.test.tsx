@@ -171,6 +171,7 @@ it.each(['alone', 'with a successful reply', 'during a manual edit'])('keeps sav
 
 it.each(['unauthorized', 'logout'])('C06 isolates an interrupted agreement after %s', async fault => {
   const { fetcher, state, draft, project } = workflowFixture()
+  const agreement = draft.draftDocument.changeOrder!
   draft.draftDocument.changeOrder = null
   state.projects.push({ ...project, id: 'p2' })
   state.drafts.set('d2', { ...structuredClone(draft), id: 'd2', projectId: 'p2', requestText: 'Other draft' })
@@ -187,12 +188,16 @@ it.each(['unauthorized', 'logout'])('C06 isolates an interrupted agreement after
   fetcher.mockImplementation(async (input, init) => {
     if (String(input) === statusUrl) {
       reads++
+      if (posts.length > 1) {
+        draft.revision = '4'
+        draft.draftDocument.changeOrder = agreement
+        return Response.json({ status: 'succeeded', result: { draft } })
+      }
       return polling
     }
     if (String(input) !== path) return fallback(input, init)
     posts.push(String(init?.body))
-    if (posts.length > 1) return Response.json({ draft })
-    if (fault === 'unauthorized') return Response.json({ error: 'errors.authRequired' }, { status: 401 })
+    if (fault === 'unauthorized' && posts.length === 1) return Response.json({ error: 'errors.authRequired' }, { status: 401 })
     return Response.json({ operationId, statusUrl, deadlineAt: new Date(Date.now() + 180000).toISOString() }, { status: 202 })
   })
   const original = await openEditor()
@@ -217,12 +222,16 @@ it.each(['unauthorized', 'logout'])('C06 isolates an interrupted agreement after
   expect(reads).toBe(fault === 'logout' ? 1 : 0)
   other.unmount()
   state.owner = 'u1'
-  const otherDraft = await openEditor('d2')
+  await openEditor('d2')
   expect(posts).toHaveLength(1)
-  otherDraft.unmount()
-  window.history.replaceState({}, '', '/?draft=d1')
-  await openEditor()
+  fireEvent.change(screen.getByLabelText(en.check.projectLabel), { target: { value: 'p1' } })
+  await screen.findByDisplayValue('Add a page')
+  await waitFor(() => expect(sessionStorage.getItem('scg:llm-commands:u1')).toBe('[]'))
+  fireEvent.click(screen.getByRole('tab', { name: en.result.tabAgreement }))
+  expect(await screen.findByDisplayValue(agreement.description)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: en.result.prepareAgreement })).toBeNull()
   expect(posts).toEqual([posts[0], posts[0]])
+  expect(reads).toBe(fault === 'logout' ? 2 : 1)
 })
 
 for (const action of ['analyses', 'regenerate'] as const) {
@@ -236,18 +245,30 @@ for (const action of ['analyses', 'regenerate'] as const) {
     let release!: (response: Response) => void
     const delayed = new Promise<Response>(resolve => { release = resolve })
     const path = '/api/v2/drafts/d1/' + action
-    fetcher.mockImplementation(async (input, init) => String(input) === path ? delayed : fallback(input, init))
+    let runs = 0
+    fetcher.mockImplementation(async (input, init) => {
+      if (String(input) !== path) return fallback(input, init)
+      if (++runs === 1 && action === 'analyses') {
+        draft.revision = '4'
+        return Response.json({ applied: true, draft, historyEntryId: 'h1' })
+      }
+      return delayed
+    })
     const editor = await openEditor()
     vi.spyOn(window, 'confirm').mockReturnValue(true)
+    if (action === 'analyses') {
+      clickAction(action, editorActions[action][0])
+      await waitFor(() => expect(screen.getByTestId('identity').textContent).toBe('d1/h1'))
+    }
     clickAction(action, editorActions[action][0])
-    await waitFor(() => expect(fetcher.mock.calls.some(([input]) => input === path)).toBe(true))
+    await waitFor(() => expect(runs).toBe(action === 'analyses' ? 2 : 1))
     fireEvent.change(screen.getByDisplayValue('Add a page'), { target: { value: 'Мой текст' } })
     if (switchDraft) {
       await act(async () => editor.router.navigate('/?draft=d2'))
       await screen.findByDisplayValue('Other draft')
     }
     await act(async () => {
-      release(Response.json({ applied: true, draft: { ...draft, revision: '4' }, historyEntryId: 'old-history' }))
+      release(Response.json({ applied: true, draft: { ...draft, revision: '5' }, historyEntryId: 'h2' }))
       await delayed
     })
     await waitFor(() => expect(state.drafts.get('d1')?.requestText).toBe('Мой текст'))
@@ -255,6 +276,29 @@ for (const action of ['analyses', 'regenerate'] as const) {
     expect(screen.getByTestId('identity').textContent).toBe(switchDraft ? 'd2/' : 'd1/')
   })
 }
+
+it.each([false, true])('D05 shows a recovered, unapplied analysis in History with local edits %s', async edited => {
+  const { fetcher, project, draft } = workflowFixture()
+  document.cookie = 'locale=en; Path=/'
+  const parameters = { expectedRevision: '2', locale: 'en' }
+  const signature = JSON.stringify(['POST', 'drafts/d1/analyses', parameters])
+  const ledger = 'scg:llm-commands:u1'
+  sessionStorage.setItem(ledger, JSON.stringify([[signature, { ...parameters, operationId: crypto.randomUUID() }]]))
+  const fallback = fetcher.getMockImplementation()!
+  let release!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { release = resolve })
+  fetcher.mockImplementation(async (input, init) => String(input).endsWith('/analyses') ? pending : fallback(input, init))
+  await openEditor()
+  if (edited) fireEvent.change(screen.getByDisplayValue('Add a page'), { target: { value: 'Local edit' } })
+  const entry = { id: 'h1', date: '2026-10-19', request: 'Recovered request', verdict: 'out_of_scope' as const, summary: 'Recovered check' }
+  project.history.push(entry)
+  await act(async () => { release(Response.json({ applied: false, draft: null, historyEntryId: entry.id, analysisRun: draft.analysisRun })) })
+  expect(sessionStorage.getItem(ledger)).toBe('[]')
+  expect(screen.getByDisplayValue(edited ? 'Local edit' : 'Add a page')).toBeTruthy()
+  expect(screen.getByTestId('identity').textContent).toBe('d1/')
+  fireEvent.click(screen.getByRole('button', { name: en.nav.history }))
+  expect(await screen.findByText(entry.summary)).toBeTruthy()
+})
 
 it.each([true, false])('asks before signing out after a failed draft save (confirm %s)', async proceed => {
   const { state } = workflowFixture()
