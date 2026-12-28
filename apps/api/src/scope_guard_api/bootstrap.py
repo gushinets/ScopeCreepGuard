@@ -116,12 +116,12 @@ def lifespan(settings):
         app.state.database = database
         try:
             if settings.llm_workflow or app.state.portal is not None:
-                from scope_guard.database.schema_verification import verify_portal_sessions_schema
+                from scope_guard.database.schema_verification import verify_runtime_schema
 
                 if database is None:
                     raise RuntimeError("Portal and LLM workflows require a database")
                 async with database.engine.begin() as connection:
-                    await connection.run_sync(verify_portal_sessions_schema)
+                    await connection.run_sync(verify_runtime_schema)
             yield
         finally:
             await app.state.generator.close()

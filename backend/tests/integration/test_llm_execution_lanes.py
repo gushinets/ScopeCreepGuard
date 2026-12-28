@@ -5,14 +5,17 @@ import importlib.util
 import json
 import multiprocessing
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from integration.test_llm_api import llm_http as llm_http
 from integration.test_llm_pipeline import output
 from pydantic import SecretStr
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.llm import LlmSQLStore
@@ -27,6 +30,74 @@ from scope_guard.services.llm.operations import LlmOperations
 from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_e06_joined_replay_keeps_one_diagnostic_and_manual_edit(llm_http, monkeypatch, enabled):
+    test = llm_http
+    draft = test.prepare("agreement")
+    test.client.portal.call(lambda: test.worker().process_one(lane="diagnostic"))
+    url = f"/api/v2/drafts/{draft['id']}/agreement"
+    commands = [test.command(draft, "agreement") for _ in range(2)]
+    accepted = [test.client.post(url, json=command) for command in commands]
+    assert [response.status_code for response in accepted] == [202, 202]
+    assert accepted[0].json() == accepted[1].json()
+    worker = test.worker(enabled)
+    original = worker.publish_document
+
+    async def lost_acknowledgement(*args):
+        await original(*args)
+        raise OperationalError("commit acknowledgement lost", None, OSError())
+
+    monkeypatch.setattr(worker, "publish_document", lost_acknowledgement)
+    assert not test.client.portal.call(worker.process_one)
+    assert not test.client.portal.call(test.worker(enabled).process_one)
+    replays = [test.client.post(url, json=command) for command in commands]
+    assert [response.status_code for response in replays] == [200, 200]
+    assert replays[0].json() == replays[1].json()
+    parent = next(
+        row for row in test.operation_rows() if str(row["id"]) == accepted[0].json()["operationId"]
+    )
+    children = [
+        row
+        for row in test.operation_rows()
+        if row["frozen_input"].get("parentId") == str(parent["id"])
+    ]
+    assert len(children) == 1
+    (child,) = children
+    assert child["policy"]["maxCalls"] <= parent["policy"]["maxCalls"] - parent["physical_calls"]
+    remaining = Decimal(parent["policy"]["maxCost"]) - parent["spent"] - parent["reserved"]
+    assert Decimal(child["policy"]["maxCost"]) == remaining
+    before_calls = len(test.control.calls)
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(request):
+        assert request.schema_name == "semantic_review_v2"
+        reached.set()
+        await asyncio.wait_for(release.wait(), 10)
+
+    if enabled:
+        test.control.on_request = pause
+    task = test.client.portal.start_task_soon(
+        lambda: test.worker(enabled).process_one(lane="diagnostic")
+    )
+    try:
+        if enabled:
+            test.client.portal.call(lambda: asyncio.wait_for(reached.wait(), 10))
+        edited = test.save(
+            replays[0].json()["draft"], requestText="A manual edit after publication."
+        )
+    finally:
+        test.client.portal.call(release.set)
+    assert task.result(timeout=15)
+    assert len(test.control.calls) - before_calls == int(enabled)
+    with test.engine.connect() as connection:
+        assert connection.scalar(
+            text("SELECT count(*) FROM provider_calls WHERE operation_id=:id"), {"id": child["id"]}
+        ) == int(enabled)
+    assert next(row for row in test.operation_rows() if row["id"] == parent["id"]) == parent
+    assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == edited
+    assert test.client.post(url, json=commands[1]).json() == replays[0].json()
 
 
 @pytest.mark.parametrize("shutdown", ["finish", "cancel"])

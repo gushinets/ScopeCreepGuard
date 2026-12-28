@@ -1,4 +1,4 @@
-"""Supported Core column mappings for the exact 0012 catalog; never runtime DDL.
+"""Supported Core column mappings for the managed catalog; never runtime DDL.
 
 The frozen, migration-tested catalog is the column source of truth. Database
 constraints/triggers remain Alembic-owned and verified independently at startup.
@@ -56,7 +56,16 @@ _manifest = json.loads(
     .joinpath("0012_portal_sessions_schema.json")
     .read_text(encoding="utf-8")
 )
+_manifest["tables"].update(
+    json.loads(
+        Path(__file__)
+        .parents[1]
+        .joinpath("0013_llm_command_aliases_schema.json")
+        .read_text(encoding="utf-8")
+    )
+)
 PRIMARY_KEYS = {
+    "llm_command_aliases": ("owner_id", "project_id", "command_key"),
     "profile_preferences": ("profile_id",),
     "marketing_metrics": ("report_date",),
     "portal_policy_revisions": ("consumer_id", "user_id"),

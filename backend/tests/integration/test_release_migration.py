@@ -1,17 +1,124 @@
 """Release migration invariants against exclusively owned PostgreSQL databases."""
 
+from uuid import uuid4
+
 import pytest
-from sqlalchemy import create_engine
+from fastapi.testclient import TestClient
+from scope_guard_api.dependencies import current_owner
+from scope_guard_api.main import create_app
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
+from scope_guard.core.config import Settings
 from scope_guard.database.migrations import current_head, current_revision, migrate
 from scope_guard.database.schema_verification import (
     SchemaCompatibilityError,
-    verify_portal_sessions_schema,
+    verify_runtime_schema,
 )
 from scope_guard.database.session import normalize_url
+from scope_guard.domain.llm.runtime import digest
 
 pytestmark = pytest.mark.integration
+
+
+def test_b07_command_outcomes_survive_upgrade_from_portal_sessions(disposable_url):
+    engine = create_engine(normalize_url(disposable_url))
+    with engine.begin() as connection:
+        migrate(connection, target="0012_portal_sessions")
+        owner = connection.scalar(
+            text(
+                "INSERT INTO users(email,password_hash) "
+                "VALUES ('old-operations@example.test','synthetic') RETURNING id"
+            )
+        )
+        project = connection.scalar(
+            text(
+                "INSERT INTO projects(user_id,name,industry,scope,updated_at) "
+                "VALUES(:owner,'Preserved','Development','original scope',now()) RETURNING id"
+            ),
+            {"owner": owner},
+        )
+        draft = connection.scalar(
+            text(
+                "INSERT INTO drafts(project_id,draft_document,request_text,"
+                "analysis_is_stale,revision) "
+                "VALUES(:project,'{}','preserved request',true,1) RETURNING id"
+            ),
+            {"project": project},
+        )
+        commands = {}
+        for state in ("queued", "failed", "succeeded"):
+            key = uuid4()
+            body = {
+                "operationId": str(key),
+                "expectedRevision": "1",
+                "locale": "en",
+                "documentLanguage": None,
+            }
+            oid = connection.scalar(
+                text(
+                    "INSERT INTO llm_operations(owner_id,project_id,draft_id,source_revision,kind,"
+                    "command_key,request_hash,frozen_input,input_hash,policy,status,result,error,"
+                    "deadline_at,finished_at) VALUES (:owner,:project,:draft,1,'check',:key,:hash,"
+                    "'{}',:input_hash,'{}',:status,CAST(:result AS jsonb),CAST(:error AS jsonb),"
+                    "now()+interval '1 hour',CASE WHEN :status='queued' THEN NULL ELSE now() END) "
+                    "RETURNING id"
+                ),
+                {
+                    "owner": owner,
+                    "project": project,
+                    "draft": draft,
+                    "key": key,
+                    "hash": digest({**body, "draftId": str(draft), "kind": "check"}),
+                    "input_hash": digest({}),
+                    "status": state,
+                    "result": '{"applied":false}' if state == "succeeded" else None,
+                    "error": '{"code":"errors.providerTransportFailed","status":502}'
+                    if state == "failed"
+                    else None,
+                },
+            )
+            commands[state] = (oid, body)
+            for stage in (
+                ("analysis", "analysis_review_1") if state == "succeeded" else ("analysis",)
+            ):
+                connection.execute(
+                    text(
+                        "INSERT INTO llm_steps(operation_id,stage_key,input_hash,"
+                        "prompt_version,schema_version) "
+                        "VALUES(:op,:stage,:hash,'historical','historical')"
+                    ),
+                    {"op": oid, "stage": stage, "hash": digest({})},
+                )
+        before = tuple(
+            connection.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY t.id").all()
+            for table in ("llm_operations", "llm_steps")
+        )
+    with engine.begin() as connection:
+        migrate(connection, target="head")
+        migrate(connection, target="head")
+        assert connection.scalar(text("SELECT count(*) FROM llm_command_aliases")) == 0
+        assert before == tuple(
+            connection.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY t.id").all()
+            for table in ("llm_operations", "llm_steps")
+        )
+    app = create_app(
+        Settings(_env_file=None, database_url=disposable_url, workflow_v2=True, llm_workflow=True)
+    )
+    app.dependency_overrides[current_owner] = lambda: {"id": str(owner)}
+    with TestClient(app) as client:
+        for state, http_status in (("queued", 202), ("failed", 502), ("succeeded", 200)):
+            oid, body = commands[state]
+            replay = client.post(f"/api/v2/drafts/{draft}/analyses", json=body)
+            assert replay.status_code == http_status, replay.text
+            read = client.get(replay.headers["location"]).json()
+            assert read["operationId"] == str(oid) and read["status"] == state
+            assert read["stages"] == {"analysis": "pending"}
+            if state == "failed":
+                assert replay.json()["error"] == read["error"]["code"]
+            if state == "succeeded":
+                assert replay.json() == read["result"] == {"applied": False}
+    engine.dispose()
 
 
 def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposable_url):
@@ -160,7 +267,7 @@ def test_head_drift_is_detected_before_any_change(disposable_url):
                 "UPDATE alembic_version SET version_num = '0011_password_recovery'"
             )
             with pytest.raises(SchemaCompatibilityError):
-                verify_portal_sessions_schema(connection)
+                verify_runtime_schema(connection)
         for ddl in (
             "ALTER TABLE portal_sessions DROP CONSTRAINT portal_sessions_portal_token_check",
             "CREATE TABLE unexpected_table(id integer)",

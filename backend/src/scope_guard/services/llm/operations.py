@@ -51,15 +51,16 @@ class LlmOperations:
         # Offline detector initialization/calibration can be slow; never hold row locks.
         selection, locale = await self.select_language(owner, draft, kind, body)
         async with self.factory() as work:
+            # Primary admissions and agreement aliases share this key namespace.
             project = await work.workflow.project(owner, UUID(draft["projectId"]), lock=True)
             draft = await work.workflow.draft(owner, identifier, lock=True)
-            if project.get("archivedAt"):
-                raise WorkflowError("projectArchived", 409)
             prior = await work.llm.prior(owner, UUID(project["id"]), command)
             if prior:
                 if prior["request_hash"] != request_hash:
                     raise WorkflowError("operationMismatch", 409)
                 return pending(prior)
+            if project.get("archivedAt"):
+                raise WorkflowError("projectArchived", 409)
             if int(draft["revision"]) != expected(body):
                 raise WorkflowError("draftConflict", 409)
             if "_legacyRequest" in body:
@@ -135,6 +136,8 @@ class LlmOperations:
                 if inflight:
                     if inflight["source_revision"] != int(draft["revision"]):
                         raise WorkflowError("draftConflict", 409)
+                    await work.llm.attach_command(inflight, command, request_hash)
+                    await work.commit()
                     return pending(inflight)
                 frozen["analysis"] = {
                     **frozen["analysis"],

@@ -4,7 +4,7 @@ import asyncio
 import re
 from datetime import timedelta
 from urllib.parse import parse_qsl, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import payments_portal_sdk as sdk
@@ -55,6 +55,91 @@ CARD = {
 }
 
 
+@pytest.mark.parametrize("reason", ["logout", "expired", "revoked", "owner", "unavailable"])
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_a12_portal_authority_is_rechecked_for_admitted_operations(disposable_url, reason, method):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(
+            disposable_url,
+            workflow_v2=True,
+            llm_workflow=True,
+            openai_model="gpt-5.4-nano",
+            llm_input_rate_bound=".000001",
+            llm_output_rate_bound=".000002",
+        ) as (stand, client):
+            account = stand.double.account()
+            signed_in = await stand.login(client, account)
+            assert signed_in.status_code == 200
+            assert stand.double.count(EXCHANGE_PATH) == stand.double.count(INTROSPECT_PATH) == 1
+            owner = signed_in.json()["user"]["id"]
+            project = await client.post(
+                "/api/v2/projects", json={**CARD, "operationId": str(uuid4())}
+            )
+            assert project.status_code == 201, project.text
+            project_id = project.json()["project"]["id"]
+            draft = (await client.get(f"/api/v2/projects/{project_id}/draft")).json()["draft"]
+            url = f"/api/v2/drafts/{draft['id']}"
+            saved = await client.put(
+                url,
+                json={
+                    "operationId": str(uuid4()),
+                    "expectedRevision": draft["revision"],
+                    "changes": {"requestText": "Can you add two more pages?"},
+                },
+            )
+            assert saved.status_code == 200, saved.text
+            command = {
+                "operationId": str(uuid4()),
+                "expectedRevision": saved.json()["draft"]["revision"],
+                "locale": "en",
+            }
+            url += "/analyses"
+            admitted = await client.post(url, json=command)
+            assert admitted.status_code == 202, admitted.text
+            assert stand.double.count(INTROSPECT_PATH) == 5
+            headers = {}
+            if reason == "logout":
+                assert (await client.post("/api/auth/logout")).status_code == 200
+            elif reason == "expired":
+                stand.clock.advance(DELEGATION_TTL.total_seconds() + 1)
+            elif reason == "revoked":
+                stand.double.revoke(account)
+            elif reason == "owner":
+                headers = {"X-SCG-Owner": str(uuid4())}
+            location = admitted.headers["location"]
+            expected = (
+                (503, "errors.portalUnavailable")
+                if reason == "unavailable"
+                else (401, "errors.authRequired")
+            )
+            if reason == "unavailable":
+                stand.double.fail_next(
+                    INTROSPECT_PATH, status=503, code="backend_session_unavailable"
+                )
+            response = (
+                await client.post(url, json=command, headers=headers)
+                if method == "POST"
+                else await client.get(location, headers=headers)
+            )
+            assert response.status_code == expected[0]
+            assert response.json() == {"error": expected[1]}
+            assert stand.double.count(INTROSPECT_PATH) == 5 + (reason not in ("logout", "expired"))
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+            assert await stand.scalar("SELECT count(*) FROM provider_calls") == 0
+            if reason == "revoked":
+                stand.double.restore(account)
+            assert (await stand.login(client, account)).json()["user"]["id"] == owner
+            assert stand.double.count(EXCHANGE_PATH) == 2
+            count = stand.double.count(INTROSPECT_PATH)
+            replay = await client.post(url, json=command)
+            assert stand.double.count(INTROSPECT_PATH) == count + 1
+            assert replay.status_code == 202 and replay.json() == admitted.json()
+
+    asyncio.run(exercise())
+
+
 def authorize_params(response: httpx.Response) -> dict[str, str]:
     url = urlsplit(response.json()["authorizeUrl"])
     assert (url.scheme, url.netloc, url.path) == ("https", "portal.test", "/ru/backend/authorize")
@@ -89,8 +174,11 @@ def sdk_calls(monkeypatch):
 
 
 @pytest.mark.parametrize("llm_workflow", [False, True])
-def test_configured_portal_refuses_the_previous_schema_at_startup(disposable_url, llm_workflow):
-    prepare_alembic(disposable_url, target="0011_password_recovery")
+@pytest.mark.parametrize("previous", ["0011_password_recovery", "0012_portal_sessions"])
+def test_configured_portal_refuses_the_previous_schema_at_startup(
+    disposable_url, llm_workflow, previous
+):
+    prepare_alembic(disposable_url, target=previous)
 
     async def exercise():
         with pytest.raises(SchemaCompatibilityError):
