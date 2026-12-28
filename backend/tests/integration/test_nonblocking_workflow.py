@@ -94,6 +94,33 @@ def test_b01_joined_key_is_durable_before_the_response(llm_http, monkeypatch, ru
     assert admissions == [str(test.control.owner)]
 
 
+def test_agreement_alias_limit_serializes_joins_and_preserves_replay(llm_http):
+    test = llm_http
+    draft = test.prepare("agreement")
+    url = f"/api/v2/drafts/{draft['id']}/agreement"
+    primary = test.command(draft, "agreement")
+    original = test.client.post(url, json=primary)
+    assert original.status_code == 202
+    aliases = [test.command(draft, "agreement") for _ in range(9)]
+    for command in aliases:
+        assert test.client.post(url, json=command).json() == original.json()
+    contenders = [test.command(draft, "agreement") for _ in range(2)]
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(lambda body: test.client.post(url, json=body), contenders))
+    statuses = [response.status_code for response in responses]
+    assert sorted(statuses) == [202, 429]
+    winner = contenders[statuses.index(202)]
+    assert test.client.post(url, json=winner).json() == original.json()
+    assert test.client.post(url, json=aliases[0]).json() == original.json()
+    assert test.client.post(url, json={**winner, "expectedRevision": "9"}).status_code == 409
+    assert test.client.portal.call(test.worker().process_one)
+    result = test.client.post(url, json=primary)
+    assert result.status_code == 200
+    assert test.client.post(url, json=winner).json() == result.json()
+    with test.engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM llm_command_aliases")) == 10
+
+
 @pytest.mark.parametrize("winner", ["agreement", "regenerate"])
 def test_b05_one_key_cannot_be_primary_and_alias(llm_http, monkeypatch, winner):
     test = llm_http

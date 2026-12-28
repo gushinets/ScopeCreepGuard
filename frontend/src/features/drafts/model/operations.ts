@@ -11,8 +11,11 @@ export class WorkflowOperations {
   private storageKey() { return this.owner ? `scg:llm-commands:${this.owner}` : null }
   private durable(path: string) { return /^drafts\/[a-z0-9-]+\/(analyses|regenerate|translate|estimate|agreement)$/i.test(path) }
   private load(key: string) {
-    try { return new Map<string, Record<string, unknown>>(JSON.parse(tabStorage.get(key) ?? '[]')) }
-    catch { throw new WorkflowApiError(ERROR_CODES.requestFailed, 0) }
+    try {
+      const entries = JSON.parse(tabStorage.get(key) ?? '[]')
+      if (!Array.isArray(entries)) throw new Error('Invalid command ledger')
+      return new Map<string, Record<string, unknown>>(entries)
+    } catch { throw new WorkflowApiError(ERROR_CODES.requestFailed, 0) }
   }
   private acknowledge(key: string | null, signature: string, operationId: unknown) {
     if (key && key !== this.storageKey()) return
@@ -29,12 +32,13 @@ export class WorkflowOperations {
   async resume<T>(prefix: string): Promise<T[]> {
     const key = this.storageKey()
     if (!key) return []
-    return Promise.all([...this.load(key)].flatMap(([signature, body]) => {
+    const results = await Promise.allSettled([...this.load(key)].map(async ([signature, body]) => {
       const [method, path] = JSON.parse(signature)
       return method === 'POST' && typeof path === 'string' && this.durable(path) &&
         path.startsWith(prefix) && typeof body?.operationId === 'string'
-        ? [this.dispatch<T>(path, body, method, key, signature)] : []
+        ? [await this.dispatch<T>(path, body, method, key, signature)] : []
     }))
+    return results.flatMap(result => result.status === 'fulfilled' ? result.value : [])
   }
 
   async run<T>(path: string, parameters: Record<string, unknown>, method = 'POST'): Promise<T> {

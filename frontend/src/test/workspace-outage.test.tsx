@@ -119,6 +119,56 @@ for (const [action, [label, failure]] of Object.entries(editorActions)) {
   })
 }
 
+it.each(['unreadable', '{', 'null'])('opens a saved draft and blocks durable sends when the ledger is %s', async fault => {
+  const { state, draft } = workflowFixture()
+  draft.draftDocument.changeOrder = null
+  document.cookie = 'locale=en; Path=/'
+  const ledger = 'scg:llm-commands:u1'
+  if (fault === 'unreadable') {
+    const get = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+      if (key === ledger) throw new DOMException('Unavailable', 'SecurityError')
+      return get.call(this, key)
+    })
+  } else sessionStorage.setItem(ledger, fault)
+  await openEditor()
+  expect(screen.getByDisplayValue('My edited reply')).toBeTruthy()
+  clickAction('agreement', en.result.prepareAgreement)
+  expect((await screen.findByRole('alert')).textContent).toContain(en.result.changeOrderError)
+  expect(state.calls.some(call => call.path.endsWith('/agreement'))).toBe(false)
+  if (fault !== 'unreadable') expect(sessionStorage.getItem(ledger)).toBe(fault)
+})
+
+it.each(['alone', 'with a successful reply', 'during a manual edit'])('keeps saved data available when agreement recovery fails %s', async scenario => {
+  const { fetcher, draft } = workflowFixture()
+  draft.draftDocument.changeOrder = null
+  document.cookie = 'locale=en; Path=/'
+  const ledger = 'scg:llm-commands:u1'
+  const actions = scenario === 'alone' ? ['agreement'] : ['agreement', 'regenerate']
+  const parameters = { expectedRevision: draft.revision }
+  sessionStorage.setItem(ledger, JSON.stringify(actions.map(action => [
+    JSON.stringify(['POST', 'drafts/d1/' + action, parameters]), { ...parameters, operationId: crypto.randomUUID() },
+  ])))
+  const fallback = fetcher.getMockImplementation()!
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  fetcher.mockImplementation(async (input, init) => {
+    if (String(input).endsWith('/agreement')) {
+      if (scenario === 'alone') await pending
+      return Response.json({ operationId: crypto.randomUUID(), error: 'errors.providerTransportFailed' }, { status: 502 })
+    }
+    if (String(input).endsWith('/regenerate')) await pending
+    return fallback(input, init)
+  })
+  await openEditor()
+  const reply = screen.getByDisplayValue('My edited reply')
+  if (scenario === 'during a manual edit') fireEvent.change(reply, { target: { value: 'New local edit' } })
+  await act(async () => { release() })
+  await waitFor(() => expect(sessionStorage.getItem(ledger)).toBe('[]'))
+  if (scenario === 'during a manual edit') expect(screen.getByDisplayValue('New local edit')).toBeTruthy()
+  else expect(await screen.findByDisplayValue(scenario === 'alone' ? 'My edited reply' : 'Regenerated selected reply')).toBeTruthy()
+})
+
 it.each(['unauthorized', 'logout'])('C06 isolates an interrupted agreement after %s', async fault => {
   const { fetcher, state, draft, project } = workflowFixture()
   draft.draftDocument.changeOrder = null

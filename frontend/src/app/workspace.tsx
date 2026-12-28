@@ -96,17 +96,27 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const data = await workflowApi<{ draft: WorkingDraft }>(`projects/${loaded[0].id}/draft`)
           if (active) start.editor.install(data.draft)
         } else start.editor.install(null)
-        const current = start.editor.controller.current
-        if (active && current) {
-          const resumed = await commands.resume(`drafts/${current.confirmed.id}/`)
-          if (active && start.editor.controller.current === current && resumed.length) {
-            const refreshed = await workflowApi<{ draft: WorkingDraft }>(`drafts/${current.confirmed.id}`)
-            if (active && start.editor.controller.current === current && current.status === 'saved') start.editor.install(refreshed.draft)
-          }
-        }
         if (active) { start.ready = true; setProjectError('') }
-      } catch (failure) { if (active) setProjectError(draftErrorCode(failure)) }
-      finally { if (active) setLoading(false) }
+      } catch (failure) {
+        if (active) setProjectError(draftErrorCode(failure))
+        return
+      } finally { if (active) setLoading(false) }
+
+      const current = start.editor.controller.current
+      if (!active || !current) return
+      const edits = current.editToken
+      const stillCurrent = () => active && start.editor.controller.current === current &&
+        current.editToken === edits && current.status === 'saved'
+      try {
+        const resumed = await commands.resume(`drafts/${current.confirmed.id}/`)
+        if (!resumed.length || !stillCurrent()) return
+        const refreshed = await workflowApi<{ draft: WorkingDraft }>(`drafts/${current.confirmed.id}`)
+        if (stillCurrent() && BigInt(refreshed.draft.revision) > BigInt(current.confirmed.revision)) {
+          start.editor.install(refreshed.draft)
+        }
+      } catch {
+        if (active) console.warn('Could not restore pending commands for the saved draft')
+      }
     }
     void initialize()
     return () => { active = false }
