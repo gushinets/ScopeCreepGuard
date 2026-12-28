@@ -1,0 +1,227 @@
+# Проверка DEV-1078 и регрессий DEV-1057 v1
+
+Матрицы: [40 сценариев DEV-1078](https://linear.app/paveldik/issue/DEV-1078/podklyuchit-pilotnyj-python-sdk-portala-k-avtorizacii-scope-creep#comment-63fa3e3f), [120 исходных строк DEV-1057 v1](https://linear.app/paveldik/issue/DEV-1057/pererabotat-avtorizaciyu-scope-creep-guard-posle-podklyucheniya-python#comment-ca8b89bc).
+
+- HTTP: `02cace6b97f4c9a1fd573c1ac06d58b8bd3f5b19` из PR №71.
+- SDK: `2424c1a8b8574cbcda738dc22e7e29554bd78f5a` из PR №74 на базе `865eb8c763b46d8c1743f5a283fe078b5ec41050`. Исходники Scope и Portal без локального diff.
+- Реальный Portal: `4801feb6dfec97883f1aae76bf16b69b83c82989`. Данные каждого запуска изолированы; локальные порты Scope web/API 3000/18001, Portal web/API 13100/18000, БД 15433/15432, тестовая почта 18025.
+- Для v1/A08 разрешены оба тестовых origin. В каждом новом окружении заранее добавлен второй consumer с пустой областью продуктов для I05; во все остальные шаги он не вмешивается. Для I10 сокращён срок отдельной тестовой сессии, затем дождались его фактического истечения.
+- Python 3.12.13, uv 0.11.19, Node 24.22.1, pnpm 10.34.1, npm 11.19.1, Compose 5.3.1 и 2.24.0.
+- Выпуск `payments-portal-sdk==0.1.0`, SHA-256 wheel `267614b1b380f809bdfc0c916226ea56a3b220225e7c44087b1bfb40acca5630`.
+
+## Сводка запусков
+
+| Проверка | HTTP | SDK |
+|---|---:|---:|
+| Backend с PostgreSQL | 1224 | 1375 |
+| Frontend Vitest | 512 | 513 |
+| Ошибки, пропуски в этих наборах | 0 | 0 |
+| OpenAPI и TypeScript контракт | Пройдено | Пройдено |
+| Сценарии I01–I12, подтверждённые в живом запуске | 12 из 12 | 12 из 12 |
+
+Команды: `uv sync --locked --all-packages --all-groups --python 3.12`, `python scripts/test_backend.py --require-integration -q`, `pnpm exec vitest run --maxWorkers=2`, `bash ci/scripts/check-contracts.sh`. Установка пакета отдельно повторена без кеша, с `uv pip check` и импортом через `python -I`. Backend-тесты и Compose smoke используют контролируемые ответы Portal; результаты настоящего Portal указаны по строкам.
+
+Проверка 2.24.0 выполнена на обеих версиях. Полный Compose smoke прошёл с обеими ролями worker и закрытым тестовым объектным хранилищем. Отдельная живая пара проверяет реальный протокол авторизации и не использует платные операции.
+
+[Application Checks на 2424c1a](https://github.com/gushinets/ScopeCreepGuard/actions/runs/52281759468): backend — success, compose-minimum — success, containers — success, rebase — success, frontend — success.
+
+### Образы
+
+| Ревизия и роль | ID или digest | Метка ревизии |
+|---|---|---|
+| HTTP API | `sha256:9c8a1eb512a20c2c3108ab3df57cf58108900c113e82bf48db24eb3565f81599` | `02cace6` |
+| HTTP worker | `sha256:3f71b2cfb2bf012ee99d7b17ec8e1b2a5a5f33210f1105d4f60ab213d380772b` | `02cace6` |
+| HTTP frontend | `sha256:057076d2adac6fbb175d5a5281369d0fd3e5c5e2cace7df8166f37dd65cd9f2d` | `02cace6` |
+| SDK API, локальный A03 | `sha256:fddce5569f8f622d5f749fa7a57192ce0128a845a00c9efe6448aef15372932d` | `2424c1a` |
+| SDK API, CI | `sha256:3401999b52b403036542215258c4c49c6862f884e8ad49d28e5cd8439b63471f` | `2424c1a` |
+| SDK worker, CI | `sha256:06251972ee344deaafb60cf639e38b810af9f1b95f3288e850e9fd2ff0271bc8` | `2424c1a` |
+| SDK frontend, CI | `sha256:9654898f89e92037604a6010408cd33ba31ca51cfe373af16a1bad638566df2f` | `2424c1a` |
+| Portal API, live SDK | `sha256:1ba6c4c3fc4f3ccb4b96636b1f9da60f6ea926978f1ebb4b7f43f0f72f0cf4d4` | Метки нет; смонтирована чистая копия `4801feb6` |
+| Portal API, live HTTP | `sha256:a82aa7dce65d058565dd27367b65b57c13ef309e3c73585f8bdc9a90b9272213` | Метки нет; смонтирована чистая копия `4801feb6` |
+| PostgreSQL fixture для pytest | `sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325` | Метки проекта нет |
+
+### DEV-1078
+
+| ID | Результат | Проверка |
+|---|---|---|
+| A01 | Пройдено | Сверены backend и uv.lock, SHA-256 скачанного wheel совпал, HTTPX 0.28.1. |
+| A02 | Пройдено | uv 0.11.19 sync --no-cache --locked в git archive, uv pip check и изолированный импорт. |
+| A03 | Пройдено | Свежий API-образ из чистой копии, SOURCE_REVISION соответствует HEAD, python -I импортирует SDK 0.1.0. |
+| A04 | Пройдено | Задания backend и containers на 2424c1a завершились успешно, включая pin wheel и runtime. |
+| B01 | Пройдено | test_begin_delegates_to_the_sdk_without_http. |
+| B02 | Пройдено | test_exchange_proves_the_delegation_and_returns_only_a_verified_owner; наблюдение SDK, X и T, поля и срок. |
+| B03 | Пройдено | test_introspection_delegates_the_saved_credential_to_the_sdk. |
+| B04 | Пройдено | test_only_the_anytoolai_adapter_imports_the_public_sdk, сравнение PortalPort, wire.py и current_owner. |
+| B05 | Пройдено | test_portal_bootstrap_passes_configured_sdk_arguments и проверки таймаутов и localhost в test_config и test_portal_identity. |
+| B06 | Пройдено | test_application_shutdown_awaits_the_sdk_transport. |
+| C01 | Пройдено | Четыре сопоставления ошибок, отсутствие SDK context/cause, отказ short до SDK и HTTP-статусы. |
+| C02 | Пройдено | test_exchange_only_forwards_retry_after_from_the_failed_call, все три ветки. |
+| C03 | Пройдено | test_concurrent_introspection_failures_keep_their_own_retry_after с PostgreSQL. |
+| C04 | Пройдено | test_retry_after_accepts_only_one_bounded_delta, включая повторный заголовок. |
+| C05 | Пройдено | Проверки транспорта, TLS, потоков и 16 384 декодированных байт в test_portal_identity и test_portal_client. |
+| C06 | Пройдено | test_callback_fails_closed_on_every_portal_refusal и test_lost_answers_fail_closed_without_a_retry. |
+| D01 | Пройдено | B10, B11, B14 из матрицы v1. Оба backend-прогона прошли. |
+| D02 | Пройдено | v1/D10 и E04. PostgreSQL, порядок фиксации ревизии и закрытие по сроку. |
+| D03 | Пройдено | v1/G10–G12. test_portal_journey с двумя владельцами, API, БД и worker. |
+| D04 | Пройдено | v1/B17, E12, E13, F03. Прошли server и frontend проверки на обеих версиях. |
+| D05 | Пройдено | Эталон RFC 7636 и независимый тестовый S256; сохранённое поведение PortalDouble. |
+| D06 | Пройдено | Ruff, проверка формата, mypy на Linux и win32 успешно в CI; SDK импортируется публично. |
+| D07 | Пройдено | v1/B05, B06, B09. Отказ неправильного тела и origin до сети, no-store. |
+| E01 | Отчёт собран | Порядок всех 120 ID сверен. По каждой исходной строке записаны результаты HTTP и SDK. |
+| E02 | Отчёт собран | В отчёте исходный и итоговый SHA, Portal SHA, версии инструментов, wheel, порты и метки образов. |
+| E03 | Открыто | Чистая установка SHA-закреплённого wheel выполнена, инструкция подготовлена. Передача и подтверждение ожидаются. |
+| E04 | Отчёт собран | Хронология, удалённое дублирование, обязанности Scope и ограничения SDK сведены в раздел для DEV-1066. |
+| E05 | Пройдено | Сверено правило паузы из DEV-1077 и сохранение HTTP-базы PR #71. Автоматического fallback на повтор X нет. |
+| I01 | Пройдено на обеих версиях | Exchange и introspect по одному 200 на callback, UUID и ранний срок, каталог пуст, запрос манифеста отсутствует. |
+| I02 | Пройдено на обеих версиях | Readiness обоих API, один authorizeUrl, consumer, tenant, region и направления служебных ключей. |
+| I03 | Пройдено на обеих версиях | Выдача кода, фиксированный callback, очищенный фрагмент, POST только code и state. |
+| I04 | Пройдено на обеих версиях | Каталог 200, no-store, пустой и полный до и после регистрации. |
+| I05 | Пройдено на обеих версиях | Отдельный разрешённый consumer получает 401, затем Scope обменивает тот же код. |
+| I06 | Пройдено на обеих версиях | Регистрация браузером и Mailpit, новый локальный владелец без email и хеша пароля. |
+| I07 | Пройдено на обеих версиях | Браузер существующего пользователя возвращается к прежнему профилю без дубля. |
+| I08 | Пройдено на обеих версиях | У /me и двух чтений проектов по одной интроспекции и ни одного exchange. |
+| I09 | Пройдено на обеих версиях | Локальный logout, Max-Age=0, 401 для старой cookie и отменённой попытки. |
+| I10 | Пройдено на обеих версиях | Реальный ранний срок истёк, 401 до introspect. |
+| I11 | Пройдено на обеих версиях | Настоящий Portal отозвал A, B сохранил доступ, повторный вход A вернул тот же профиль. |
+| I12 | Пройдено на обеих версиях | Остановлен только Portal API, 503 и сохранённая сессия; после запуска 200 с прежним владельцем. |
+
+### DEV-1057 v1
+
+Строки сохранены в исходном порядке. Обозначение pytest или Vitest указывает на прохождение ранее сопоставленных автопроверок в новом прогоне, а не на отдельный ручной повтор каждого варианта. Для live-строк указан факт повторного наблюдения на каждом SHA.
+
+| ID | HTTP | SDK | Проверка |
+|---|---|---|---|
+| A01 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: protected route redirects with returnTo |
+| A02 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: register has one Portal action, login rendered the same shell in S |
+| A03 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | I06 · browser registration, inbox, confirmation and new local profile |
+| A04 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | I07 · separate browser and same local id |
+| A05 | Пройдено · Vitest | Пройдено · Vitest | portal-callback: signed-in redirect, portal-routes: callback stays reachable |
+| A06 | Пройдено · Vitest | Пройдено · Vitest | portal-sign-in: no second start while waiting |
+| A07 | Пройдено · Vitest | Пройдено · Vitest | portal-sign-in: dependency and transport refusals, focus |
+| A08 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | Смена origin 127.0.0.1 → localhost, создание попытки и завершение на localhost. |
+| A09 | Пройдено · Vitest | Пройдено · Vitest | portal-sign-in: ambiguous result; portal.test: bad destinations |
+| A10 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | Отдельные входы с /history и /drafts?draftPage=2. |
+| A11 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_start_keeps_only_a_local_return_to_and_refuses_client_parameters |
+| A12 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | Исходный /drafts?draftPage=2#list и возврат без фрагмента. |
+| B01 | Пройдено · pytest | Пройдено · pytest | portal_identity: independent attempts and RFC 7636; portal_sessions: stored verifier checked |
+| B02 | Пройдено · pytest | Пройдено · pytest | portal_identity: test_authorization_carries_exactly_the_four_parameters_without_a_callback |
+| B03 | Пройдено · Vitest | Пройдено · Vitest | portal.test: rejects missing, added, repeated, plain, short and empty parameters |
+| B04 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_start_binds_one_browser_attempt_and_returns_the_authorize_page |
+| B05 | Пройдено · pytest | Пройдено · pytest | auth: test_entry_validation_precedes_every_dependency, start cases |
+| B06 | Пройдено · pytest | Пройдено · pytest | auth: test_auth_rejects_foreign_origins_before_parsing |
+| B07 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | I03 · fixed callback and cleared fragment before POST |
+| B08 | Пройдено · Vitest | Пройдено · Vitest | portal.test / portal-callback: unusable fragments erased and no exchange |
+| B09 | Пройдено · pytest | Пройдено · pytest | auth: test_entry_validation_precedes_every_dependency, callback cases |
+| B10 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_callback_refuses_wrong_state_replay_foreign_browser_and_races, state/browser/invalid length |
+| B11 | Пройдено · pytest | Пройдено · pytest | portal_sessions: same test, replay and two concurrent callbacks |
+| B12 | Пройдено · pytest | Пройдено · pytest | portal_sessions: same test, two attempts for one browser |
+| B13 | Пройдено · pytest | Пройдено · pytest | portal_sessions: same test, separate 10-minute and 60-second expirations |
+| B14 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_attempt_is_spent_and_committed_before_the_portal_call |
+| B15 | Пройдено · Vitest | Пройдено · Vitest | portal.test: one exchange across remount; portal-callback: missing fragment and late answer after navigation |
+| B16 | Пройдено · Vitest | Пройдено · Vitest | portal-callback: fresh sign-in following failed callback with current owner |
+| B17 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_callback_rechecks_authority_after_exchange, three parameters |
+| C01 | Пройдено · pytest | Пройдено · pytest | boundaries: server-side AnyToolAI integration; portal_sessions: protected reads; AST and unchanged service/routes diff |
+| C02 | Пройдено · pytest | Пройдено · pytest | portal_identity: test_exchange_proves_the_delegation_and_returns_only_a_verified_owner |
+| C03 | Пройдено · pytest | Пройдено · pytest | portal_identity: redirect and Set-Cookie tests |
+| C04 | Пройдено · pytest | Пройдено · pytest | portal_identity: opaque bearer and strict V2 parameter sets |
+| C05 | Пройдено · pytest | Пройдено · pytest | portal_identity: strict V2 per response and portal_sessions: dependency failures before session |
+| C06 | Пройдено · pytest | Пройдено · pytest | portal_identity: non-JSON, malformed values, media and bounded decoded body |
+| C07 | Пройдено · pytest | Пройдено · pytest | portal_identity: bad scope and UUID in both envelopes, inconsistent answers |
+| C08 | Пройдено · pytest | Пройдено · pytest | portal_identity: strict dates and revision parameters, tests for earlier of both deadlines |
+| C09 | Пройдено · pytest | Пройдено · pytest | portal_identity: inconsistent answers, equal and increasing revisions |
+| C10 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_callback_fails_closed_on_every_portal_refusal, three valid refusals |
+| C11 | Пройдено · pytest | Пройдено · pytest | portal_sessions and portal_identity: service failures and Retry-After cases |
+| C12 | Пройдено · pytest | Пройдено · pytest | portal_sessions: lost answer after consumption, repeated callback, no owner |
+| C13 | Пройдено · pytest | Пройдено · pytest | portal_identity: no refusal or success carries a secret; auth response cache controls |
+| D01 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_callback_opens_a_server_session_after_exchange_and_introspection |
+| D02 | Пройдено · pytest | Пройдено · pytest | portal_sessions: successful repeat replaces browser session, preserves owner |
+| D03 | Пройдено · pytest | Пройдено · pytest | portal_storage: test_concurrent_first_logins_create_one_owner_with_one_profile |
+| D04 | Пройдено · pytest | Пройдено · pytest | portal_storage: independent regions and triple uniqueness |
+| D05 | Пройдено · pytest | Пройдено · pytest | portal_storage: test_owner_rows_hold_either_a_portal_identity_or_local_history |
+| D06 | Пройдено · pytest | Пройдено · pytest | portal_storage: test_sessions_bind_only_to_a_portal_owner |
+| D07 | Пройдено · pytest | Пройдено · pytest | portal_storage: test_profile_failure_rolls_back_the_owner_and_session |
+| D08 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_failed_activity_write_preserves_previous_session |
+| D09 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_expiry_during_profile_write_preserves_only_existing_policy |
+| D10 | Пройдено · pytest | Пройдено · pytest | portal_storage: test_policy_revision_never_decreases_and_rolls_back_without_writing; portal_sessions: valid session survives rollback |
+| D11 | Пройдено · pytest | Пройдено · pytest | profile_activity_runtime: test_authenticated_profile_api_and_browser_sessions, update/replay/internal field |
+| D12 | Пройдено · pytest | Пройдено · pytest | profile_activity_runtime: same test, visitor cookie and separate browser |
+| D13 | Пройдено · pytest | Пройдено · pytest | profile_activity_runtime: same test, read/replay vs explicit interaction |
+| D14 | Пройдено · pytest | Пройдено · pytest | onboarding: test_persistence_isolation_and_terminal_concurrency |
+| D15 | Пройдено · pytest | Пройдено · pytest | portal_storage: test_purge_removes_only_records_past_retention |
+| E01 | Пройдено · pytest | Пройдено · pytest | portal_sessions: opaque and production secure cookies, deadline in first callback |
+| E02 | Пройдено · pytest | Пройдено · pytest | portal_sessions: protected reads without cookie, malformed and stale JWT; late refusal race |
+| E03 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_every_protected_request_introspects_and_isolates_owners; I08 live separately |
+| E04 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_owner_verification_refusals_deadlines_and_dependency_failures; I10 live before-T leg separately |
+| E05 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_every_protected_request_introspects_and_isolates_owners, changed UUID |
+| E06 | Пройдено · pytest | Пройдено · pytest | portal_journey: parent revocation, B succeeds, A recovers existing data; I11 live separately |
+| E07 | Пройдено · pytest | Пройдено · pytest | portal_sessions: temporarily unavailable, 429 and malformed refusal, same cookie; I12 live outage separately |
+| E08 | Пройдено · pytest | Пройдено · pytest | portal_journey: missing Portal, project/analysis admission and no operations |
+| E09 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: initial /me 503, no guest actions, retry busy and 401 goes to sign-in |
+| E10 | Пройдено · Vitest | Пройдено · Vitest | workspace-outage: background 503 preserves unsaved project form |
+| E11 | Пройдено · Vitest | Пройдено · Vitest | session.test and portal-routes: focus and persisted pageshow recheck identity |
+| E12 | Пройдено · pytest | Пройдено · pytest | portal_sessions: owner switch, stale X-SCG-Owner rejected before write |
+| E13 | Пройдено · Vitest | Пройдено · Vitest | session.test: previous-owner refusals, stale identity and late success ignored, current 401 ends session |
+| E14 | Пройдено · Vitest | Пройдено · Vitest | workflow-client and frontend client: abort owner-scoped polling and downloads |
+| E15 | Пройдено · Vitest | Пройдено · Vitest | onboarding.test: delayed form_opened, queued skip, owner switch A → B |
+| F01 | Пройдено · pytest | Пройдено · pytest | portal_sessions: logout with pending attempt; I09 live separately |
+| F02 | Пройдено · pytest | Пройдено · pytest | portal_journey: one device logs out, second A session and B stay authorized |
+| F03 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_logout_ends_the_session_and_late_answers_cannot_restore_access |
+| F04 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: signs out a recovered context during Portal outage |
+| F05 | Пройдено · Vitest | Пройдено · Vitest | session.test / portal-routes: no mismatch recheck during logout, late focus result ignored |
+| F06 | Пройдено · браузер + Portal | Пройдено · браузер + Portal | workspace-outage: подтверждение и отмена после 503 сохранения. Для полного результата нужен 503 именно от настоящего Portal. |
+| F07 | Пройдено · Vitest | Пройдено · Vitest | workspace-outage: cancel discard preserves form, explicit discard exits |
+| F08 | Пройдено · pytest | Пройдено · pytest | portal_sessions: logout_covers_the_original_attempt_across_failures; workspace-outage: browser retries sign-out |
+| F09 | Пройдено · pytest | Пройдено · pytest | portal_sessions: test_logout_retry_after_browser_restart_revokes_the_original_session |
+| F10 | Пройдено · pytest | Пройдено · pytest | auth: test_logout_without_configuration_expires_the_cookie |
+| G01 | Пройдено · pytest | Пройдено · pytest | portal_journey: two scopes from distinct browsers, profiles and empty B lists |
+| G02 | Пройдено · pytest | Пройдено · pytest | persistent_workflow: saved edits and stale analysis tracking |
+| G03 | Пройдено · pytest | Пройдено · pytest | persistent_workflow: test_atomic_saves_conflicts_and_completed_retries |
+| G04 | Пройдено · pytest | Пройдено · pytest | draft_collection: test_collection_filters_pages_exports_and_ownership |
+| G05 | Пройдено · pytest | Пройдено · pytest | draft_collection: same test, single and collection CSV plus owner check |
+| G06 | Пройдено · pytest | Пройдено · pytest | portal_journey: analyzed result out_of_scope and three tones, regenerated reply |
+| G07 | Пройдено · pytest | Пройдено · pytest | portal_journey: 8 hours, 240 USD, linked automatic and explicit history |
+| G08 | Пройдено · pytest | Пройдено · pytest | test_current_preview_references: PDF read does not mutate DB, unfamiliar references return 404, malformed project returns 400 |
+| G09 | Пройдено · pytest | Пройдено · pytest | portal_journey: finalized history document, asynchronous export and real PDF |
+| G10 | Пройдено · pytest | Пройдено · pytest | portal_journey: B's direct ID reads of A, 404, retained A records |
+| G11 | Пройдено · pytest | Пройдено · pytest | portal_journey: B's direct ID mutations of A, 404, unchanged revision/counts/provider calls |
+| G12 | Пройдено · pytest | Пройдено · pytest | portal_journey: B's export list, creation, status and download, 404 and no new job |
+| G13 | Пройдено · pytest | Пройдено · pytest | portal_journey: B owns its own draft and analysis, A remains unchanged |
+| G14 | Пройдено · pytest | Пройдено · pytest | portal_journey: second device gets identical PDF, stable users/profiles, separate sessions |
+| G15 | Пройдено · pytest | Пройдено · pytest | test_completed_check_archive_and_agreement_are_independent: archive, retained history, restoration and restored active list |
+| G16 | Пройдено · pytest | Пройдено · pytest | portal_journey: workflow boundary branches, status 426/428/503 and healthy me |
+| G17 | Пройдено · pytest | Пройдено · pytest | test_remaining_workflows: historical auth fixture, evaluations, foreign history and owner-filtered JSONL |
+| H01 | Пройдено · Vitest | Пройдено · Vitest | persistent-navigation: unavailable draft falls back, server failure shown |
+| H02 | Пройдено · Vitest | Пройдено · Vitest | persistent-navigation: URL, failed and superseded navigation |
+| H03 | Пройдено · Vitest | Пройдено · Vitest | persistent-store and autosave-recovery.test: edits survive and are scoped by draft/owner |
+| H04 | Пройдено · Vitest | Пройдено · Vitest | persistent-store: save before CSV, failed save blocks export, a later edit or changed page blocks stale download |
+| H05 | Пройдено · Vitest | Пройдено · Vitest | session-locale and client-language-workflow: independent language, preserved commercial fields and explicit cancel |
+| H06 | Пройдено · Vitest | Пройдено · Vitest | product-session and product-interaction: visibility, intervals and cancellation |
+| I01 | Пройдено · pytest | Пройдено · pytest | auth: retired six routes and auth-only schema; check-contracts: regenerated types match |
+| I02 | Пройдено · Vitest | Пройдено · Vitest | portal-routes: old recovery and confirmation paths redirect |
+| I03 | Сверено по коду | Сверено по коду | Backend dependency and Compose review found no active local password hashing, SMTP, Mailpit or email worker. JWT references in frontend are draft-proof test fixtures, and DraftProofs signing remains present |
+| I04 | Пройдено · pytest | Пройдено · pytest | auth: unconfigured 503; config: partial refused; Compose: worker configuration isolation |
+| I05 | Пройдено · pytest | Пройдено · pytest | config: missing and empty AUTH_SECRET parameter cases |
+| I06 | Пройдено · pytest | Пройдено · pytest | config: production and loopback URLs, exact permitted callback |
+| I07 | Пройдено · pytest | Пройдено · pytest | config: consumer, scope, key and bounded timeouts |
+| I08 | Пройдено · pytest | Пройдено · pytest | release_migration: test_populated_recovery_upgrade_drops_local_auth_and_keeps_history |
+| I09 | Пройдено · pytest | Пройдено · pytest | release_migration and Compose smoke: repeated migration, drift and downgrade refusal |
+| I10 | Пройдено · pytest | Пройдено · pytest | migration_lock and Compose smoke: contention, termination, timeout and retry |
+| I11 | Пройдено · 5.3.1 и 2.24.0 | Пройдено · CI 2.24.0 и Compose | Корневой и deploy entry point, имена проекта и томов, настройки ролей. |
+| I12 | Пройдено · Compose | Пройдено · Compose CI | container config: secret permitted only on backend, invalid config without key rejected |
+| I13 | Пройдено · Compose | Пройдено · Compose CI | smoke: clean full stack through proxy with both workers, Portal double and disposable object store |
+| I14 | Пройдено · Compose | Пройдено · Compose CI | smoke: existing volumes, absent external volume and failed migration/startup gates |
+| I15 | Сверено по коду | Сверено по коду | README Portal settings and backup/recovery steps, .env.example, fixed callback in active config, en/ru login and error messages |
+
+## Итог по критериям
+
+- AC1–AC3: версия и хеш, конфигурация, установка, CI и поведение подтверждены; детали в матрице.
+- AC4: сравнительные результаты зафиксированы по всем исходным ID; тесты использовали чистые ревизии и отдельные базы.
+- AC5: чистая установка повторена, материалы подготовлены. Подтверждение передачи исполнителям остаётся открытым.
+
+## Материалы для передачи
+
+Для DEV-1057 и DEV-1079: Python 3.12, Scope SHA `2424c1a`, SDK `0.1.0`. Установить [публичный wheel](https://github.com/gushinets/payments-portal/releases/tag/v0.1.0) по URL с `#sha256=267614b1b380f809bdfc0c916226ea56a3b220225e7c44087b1bfb40acca5630`, проверить импорт `from payments_portal_sdk import PortalClient`. Зарегистрировать отдельный consumer FitCheck, закрепить его callback в Portal, хранить сервисный ключ только на сервере. Сверить [README SDK](https://github.com/gushinets/payments-portal/blob/v0.1.0/sdk/python/README.md), [пример входа](https://github.com/gushinets/payments-portal/blob/v0.1.0/sdk/python/examples/sign_in.py) и [HTTP-контракт](https://github.com/gushinets/payments-portal/blob/v0.1.0/docs/contracts/product-backend-api/README.md).
+
+Для DEV-1066: по исходному журналу подключение адаптера заняло около пяти минут агентского времени (08:07–08:12 UTC 25 декабря). Работа человека в том цикле не зафиксирована. Ожидание отдельных проверок составило 7:32, 7:52, 5:41 и около 27 секунд. Прогоны перекрывались. Повторная проверка PR состоялась 28 декабря; backend на HTTP занял 346.57 с, на SDK 356.68 с. Удалены дубли генерации PKCE, обмена, интроспекции и V2-парсинга. Scope сохраняет свой порт, браузерную попытку, транзакции, владельцев, локальные сессии и трактовку отказов. В инструкции SDK стоит описать отсутствие Retry-After в исключении, отсутствие py.typed, обработку ошибочного сохранённого bearer и закрытие переданного транспорта.
+
+Решение о паузе пилота относится к ожиданию первой покупки или превышению 3–4 дней. Сохраняется рабочая HTTP-интеграция из PR №71; решение о возобновлении согласуется с Михаилом. Материалы для передачи подготовлены. Подтверждение получения исполнителями DEV-1057 и DEV-1079 остаётся открытым.
