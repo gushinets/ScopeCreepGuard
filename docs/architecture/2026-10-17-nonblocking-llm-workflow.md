@@ -34,10 +34,11 @@ user step. Existing agreements return saved content without regeneration. Main
 History and response remain available after agreement errors. Same-key replay and
 payload mismatch checking remain; simultaneous same-revision clicks coalesce to
 the active agreement operation. Admission records the additional key and its
-request hash in `llm_command_aliases` before responding. Either key reads the same
-resource ID, including its terminal result or error. A newer revision conflicts
-with in-flight work. Previously unrecorded keys cannot be recovered from similarity
-to a saved operation.
+request hash in `llm_command_aliases` before responding. Each operation accepts
+up to ten additional keys under the project lock. Further joins return HTTP 429.
+All acknowledged keys still replay the same operation and its terminal outcome.
+A newer revision conflicts with in-flight work. Previously unrecorded keys
+cannot be recovered from similarity to a saved operation.
 
 Document publication retains the expected-revision and request fence. Translation
 keeps the structured effort/amount/currency and translates saved prose, including
@@ -63,7 +64,10 @@ workflow and free-text schedule remain. Historical source data is retained.
 ## Future product-unit accounting
 
 The browser keeps each command UUID and its parameters in the current owner's
-tab storage until acknowledgement. The server separately assigns the durable
+tab storage until acknowledgement. The workspace opens once server data loads.
+Recovery runs in the background and refreshes an unchanged draft if any command
+succeeds. Storage failures block new durable commands while saved views remain
+available. The server separately assigns the durable
 `llm_operations.id`, denoted O below. The same operation may have more than one
 user command key. Internal stages and technical provider attempts retain O.
 
@@ -107,9 +111,11 @@ PostgreSQL and a controlled adapter.
 ## Diagnostics lifecycle and accounting
 
 The existing worker owns a second durable `llm_operations(kind=diagnostic)` job.
-Its deterministic command key and immutable parent reference are inserted in the
-same commit as user publication. It is claimed only after that commit; queued
-user operations take precedence. No HTTP-owned or fire-and-forget review task,
+Publication holds the parent lock and identifies an existing diagnostic by its
+kind and parent ID within the same owner and project. A new job receives an
+independent UUID in the same commit as user publication. It is claimed only
+after that commit. Queued user operations take precedence.
+No HTTP-owned or fire-and-forget review task,
 new service or generic diagnostic platform is added.
 
 `integrations/llm/stages.py` enforces generator native JSON schemas and bounded

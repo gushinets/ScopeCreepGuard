@@ -5,7 +5,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from uuid import UUID, uuid5
+from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -22,6 +22,8 @@ from scope_guard.domain.llm.runtime import (
     digest,
     encode,
 )
+
+MAX_AGREEMENT_ALIASES = 10
 
 
 async def one(work, sql, parameters=None):
@@ -745,9 +747,6 @@ class LlmTransactionRepository:
                 for s in stages
             },
         }
-        command = uuid5(
-            UUID("66366366-3663-4663-8663-663663663663"), str(parent["id"]) + ":diagnostics"
-        )
         values = {
             "owner": parent["owner_id"],
             "project": parent["project_id"],
@@ -755,7 +754,7 @@ class LlmTransactionRepository:
             "revision": parent["source_revision"],
             "run": parent["analysis_run_id"],
             "kind": "diagnostic",
-            "key": command,
+            "key": uuid4(),
             "hash": digest(frozen),
             "input": encode(frozen),
             "input_hash": digest(frozen),
@@ -765,7 +764,13 @@ class LlmTransactionRepository:
             "deadline": timestamp + timedelta(seconds=180),
             "finished": None,
         }
-        if not await self.prior(parent["owner_id"], parent["project_id"], command):
+        # Publication holds the parent lock. Public command keys cannot identify its child.
+        if not await one(
+            self,
+            "SELECT id FROM llm_operations WHERE owner_id=:owner AND project_id=:project "
+            "AND kind='diagnostic' AND frozen_input->>'parentId'=:parent LIMIT 1",
+            {**values, "parent": frozen["parentId"]},
+        ):
             await self.insert(
                 values,
                 tuple(
@@ -783,18 +788,27 @@ class LlmTransactionRepository:
         return await prior_command(self, owner, project, command)
 
     async def attach_command(self, operation, command, request_hash):
+        scope = {
+            "owner": operation["owner_id"],
+            "project": operation["project_id"],
+            "id": operation["id"],
+        }
+        # Admission holds the project lock and has already returned any acknowledged key.
+        count = await self.session.scalar(
+            text(
+                "SELECT count(*) FROM llm_command_aliases WHERE owner_id=:owner "
+                "AND project_id=:project AND operation_id=:id"
+            ),
+            scope,
+        )
+        if count >= MAX_AGREEMENT_ALIASES:
+            raise WorkflowError("analysisRateLimited", 429)
         await self.session.execute(
             text(
                 "INSERT INTO llm_command_aliases(owner_id,project_id,command_key,"
                 "operation_id,request_hash) VALUES(:owner,:project,:key,:id,:hash)"
             ),
-            {
-                "owner": operation["owner_id"],
-                "project": operation["project_id"],
-                "key": command,
-                "id": operation["id"],
-                "hash": request_hash,
-            },
+            {**scope, "key": command, "hash": request_hash},
         )
 
     async def insert(self, values, stages):

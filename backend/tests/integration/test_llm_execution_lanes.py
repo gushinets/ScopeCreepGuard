@@ -8,7 +8,7 @@ from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from integration.test_llm_api import llm_http as llm_http
@@ -39,7 +39,15 @@ def test_e06_joined_replay_keeps_one_diagnostic_and_manual_edit(llm_http, monkey
     test.client.portal.call(lambda: test.worker().process_one(lane="diagnostic"))
     url = f"/api/v2/drafts/{draft['id']}/agreement"
     commands = [test.command(draft, "agreement") for _ in range(2)]
-    accepted = [test.client.post(url, json=command) for command in commands]
+    accepted = [test.client.post(url, json=commands[0])]
+    # A caller knows the parent ID before joining and can supply the old diagnostic key.
+    commands[1]["operationId"] = str(
+        uuid5(
+            UUID("66366366-3663-4663-8663-663663663663"),
+            accepted[0].json()["operationId"] + ":diagnostics",
+        )
+    )
+    accepted.append(test.client.post(url, json=commands[1]))
     assert [response.status_code for response in accepted] == [202, 202]
     assert accepted[0].json() == accepted[1].json()
     worker = test.worker(enabled)
@@ -65,6 +73,7 @@ def test_e06_joined_replay_keeps_one_diagnostic_and_manual_edit(llm_http, monkey
     ]
     assert len(children) == 1
     (child,) = children
+    assert child["kind"] == "diagnostic"
     assert child["policy"]["maxCalls"] <= parent["policy"]["maxCalls"] - parent["physical_calls"]
     remaining = Decimal(parent["policy"]["maxCost"]) - parent["spent"] - parent["reserved"]
     assert Decimal(child["policy"]["maxCost"]) == remaining
@@ -90,6 +99,9 @@ def test_e06_joined_replay_keeps_one_diagnostic_and_manual_edit(llm_http, monkey
     finally:
         test.client.portal.call(release.set)
     assert task.result(timeout=15)
+    steps = test.client.portal.call(test.store.steps, child["id"])
+    diagnostic = next(step for step in steps if step["stage_key"] == "change_order_diagnostic")
+    assert diagnostic["accepted_result"]["observations"]
     assert len(test.control.calls) - before_calls == int(enabled)
     with test.engine.connect() as connection:
         assert connection.scalar(
