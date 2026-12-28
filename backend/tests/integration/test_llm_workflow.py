@@ -58,6 +58,8 @@ def test_a10_admission_rollback_leaves_no_durable_work(llm_http, monkeypatch, ac
     assert counts() == original
     accepted = test.client.post(url, json=command)
     assert accepted.status_code == 202, accepted.text
+    assert accepted.json()["status"] == "queued"
+    assert test.read_status(accepted.headers["location"])["status"] == "queued"
     observed = counts()
     assert observed[0] == original[0] + 1 and observed[2] == original[2] + 1
 
@@ -220,9 +222,10 @@ def test_d04_stale_worker_cannot_write_after_takeover(llm_http):
         await new.execute(replacement)
 
     test.client.portal.call(takeover)
-    result = test.client.get(accepted.headers["location"]).json()
+    result = test.read_status(accepted.headers["location"])
     assert result["status"] == "succeeded"
-    assert test.client.post(url, json=command).json() == result["result"]
+    replay = test.client.post(url, json=command)
+    assert replay.status_code == 200 and replay.json() == result["result"]
     assert len(test.snapshot()["history_entries"]) == 1
     assert not test.client.portal.call(old.process_one)
 
@@ -276,7 +279,9 @@ def test_e02_e05_late_accounting_after_interruption(llm_http, outcome):
         assert not test.client.portal.call(test.worker().process_one)
         replay = test.client.post(url, json=command)
         assert replay.status_code == 502 and replay.json()["error"] == code
-        assert test.client.get(location).json()["result"] is None
+        failed = test.read_status(location)
+        assert failed["status"] == "failed" and failed["result"] is None
+        assert failed["error"]["code"] == code
         assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == draft
         if outcome == "overrun":
             assert unknown["reported_cost"] == suspended["spent"] == Decimal(".50")
@@ -317,11 +322,11 @@ def test_e02_e05_late_accounting_after_interruption(llm_http, outcome):
             await test.worker().execute(replacement)
 
         test.client.portal.call(publish_replacement)
-        published = test.client.get(location).json()
+        published = test.read_status(location)
         assert published["status"] == "succeeded"
         assert test.client.post(url, json=command).json() == published["result"]
         test.client.portal.call(account)
-        assert test.client.get(location).json() == published
+        assert test.read_status(location) == published
         assert (
             test.client.portal.call(test.store.get, test.control.owner, claim["id"])["spent"]
             == settled["spent"]
