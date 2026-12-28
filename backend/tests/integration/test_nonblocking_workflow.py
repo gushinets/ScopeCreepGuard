@@ -88,8 +88,11 @@ def test_b01_joined_key_is_durable_before_the_response(llm_http, monkeypatch, ru
         ).one()
         assert str(alias.operation_id) == original.json()["operationId"]
         assert alias.request_hash == digest({**b, "draftId": draft["id"], "kind": "agreement"})
-    assert test.client.post(url, json=b).json() == joined.json()
-    assert test.client.post(url, json=a).json() == joined.json()
+    for body in (b, a):
+        replay = test.client.post(url, json=body)
+        assert replay.status_code == 202 and replay.json() == joined.json()
+        assert replay.headers["location"] == original.headers["location"]
+        assert replay.headers["idempotency-key"] == body["operationId"]
     assert test.snapshot() == snapshot
     assert admissions == [str(test.control.owner)]
 

@@ -42,7 +42,7 @@ def test_d06_corrupt_frozen_input_fails_before_dispatch(llm_http):
     assert (
         replay.status_code == 502 and replay.json()["error"] == "errors.workflowVersionUnavailable"
     )
-    observed = test.client.get(accepted.headers["location"]).json()
+    observed = test.read_status(accepted.headers["location"])
     assert observed["status"] == "failed" and observed["result"] is None
     assert not test.control.calls
     assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == draft
@@ -128,9 +128,7 @@ def check_restart_publication(test, monkeypatch, action, variant, fault):
         ] == [(step["id"], step["accepted_result"]) for step in steps]
     assert test.control.calls == calls
     published = test.snapshot()
-    read = test.client.get(location)
-    assert read.status_code == 200
-    status = read.json()
+    status = test.read_status(location)
     replay = test.client.post(url, json=command)
     assert test.snapshot() == published
     after = snapshot()

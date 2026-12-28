@@ -19,7 +19,7 @@ from scope_guard.database.repositories.llm import LlmSQLStore
 from scope_guard.database.repositories.workflow import WorkflowUnitOfWork
 from scope_guard.database.session import normalize_url
 from scope_guard.domain.analysis.domain import DraftProofBinding
-from scope_guard.domain.llm.runtime import ProviderResponse
+from scope_guard.domain.llm.runtime import ProviderResponse, digest
 from scope_guard.integrations.auth.draft_proofs import DraftProofs
 from scope_guard.integrations.llm.gateway import ProviderGateway
 from scope_guard.integrations.llm.stages import StructuredStageRunner
@@ -173,6 +173,15 @@ def llm_http(disposable_url):
                 **extra,
             }
 
+        def read_status(location):
+            response = client.get(location)
+            assert response.status_code == 200, response.text
+            status = response.json()
+            assert (
+                location == status["statusUrl"] == f"/api/v2/llm-operations/{status['operationId']}"
+            )
+            return status
+
         def prepare(action, *, with_agreement=False, repriced=False):
             draft = create_draft()
             if action != "analyses":
@@ -181,7 +190,7 @@ def llm_http(disposable_url):
                 )
                 assert accepted.status_code == 202, accepted.text
                 assert client.portal.call(worker().process_one)
-                status = client.get(accepted.headers["location"]).json()
+                status = read_status(accepted.headers["location"])
                 assert status["status"] == "succeeded", status
                 draft = status["result"]["draft"]
                 if action == "estimate" or with_agreement:
@@ -190,7 +199,7 @@ def llm_http(disposable_url):
                     )
                     assert accepted.status_code == 202, accepted.text
                     assert client.portal.call(worker().process_one)
-                    status = client.get(accepted.headers["location"]).json()
+                    status = read_status(accepted.headers["location"])
                     assert status["status"] == "succeeded", status
                     draft = status["result"]["draft"]
                 if action == "regenerate":
@@ -276,6 +285,7 @@ def llm_http(disposable_url):
 
         yield SimpleNamespace(
             post_lost=post_lost,
+            read_status=read_status,
             snapshot=snapshot,
             app=app,
             client=client,
@@ -341,6 +351,7 @@ def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, actio
         ]
     assert first.status_code == replay.status_code == 202, (first.text, replay.text)
     assert first.json() == replay.json()
+    assert first.json()["status"] == "queued"
     location = first.headers["location"]
     for response in (first, replay):
         assert response.headers["location"] == location == response.json()["statusUrl"]
@@ -350,6 +361,7 @@ def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, actio
     assert first.json()["deadlineAt"]
     oid = first.json()["operationId"]
     assert oid != command["operationId"]
+    assert location == f"/api/v2/llm-operations/{oid}"
     assert len(test.operation_rows()) == baseline + 1
     assert admitted == [str(test.control.owner)]
     steps = test.client.portal.call(test.store.steps, UUID(oid))
@@ -362,10 +374,6 @@ def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, actio
     }
     assert [step["stage_key"] for step in steps] == expected_stages[action]
     assert {step["status"] for step in steps} == {"pending"}
-    for _ in range(2):
-        read = test.client.get(location)
-        assert read.status_code == 200 and read.json()["status"] == "queued"
-        assert read.json()["result"] is None
 
     async def redeliver():
         async with httpx.AsyncClient(
@@ -376,14 +384,18 @@ def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, actio
     queued = test.snapshot()
     retry = test.client.portal.call(redeliver)
     assert retry.status_code == 202 and retry.json() == first.json()
+    assert retry.headers["location"] == location
+    for _ in range(2):
+        status = test.read_status(location)
+        assert status["status"] == "queued" and status["result"] is None
     assert test.snapshot() == queued
     claimed = test.client.portal.call(test.store.claim, "controlled")
     active = test.snapshot()
     running = test.client.portal.call(redeliver)
-    assert running.status_code == 202 and running.json()["status"] == "running"
+    assert running.status_code == 202 and running.json() == {**first.json(), "status": "running"}
     assert running.headers["location"] == location
     for _ in range(2):
-        status = test.client.get(location).json()
+        status = test.read_status(location)
         assert status["status"] == "running" and status["result"] is None
     assert test.snapshot() == active
     repeat_control = test.client.post(
@@ -410,18 +422,17 @@ def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, actio
     test.client.portal.call(test.store.abandon, claimed["id"], claimed["epoch"])
     test.control.reject = failed
     assert test.client.portal.call(test.worker().process_one)
-    read = test.client.get(location)
-    assert read.status_code == 200
-    status = read.json()
+    status = test.read_status(location)
+    before = list(test.control.calls)
     if failed:
         saved = test.snapshot()
         assert test.post_lost(url, command).status_code == 502
-        terminal = test.client.portal.call(redeliver)
-        assert terminal.status_code == 502, terminal.text
-        assert terminal.json() == {"error": "errors.providerTransportFailed", "operationId": oid}
+        replay = test.client.portal.call(redeliver)
+        assert replay.status_code == 502, replay.text
+        assert replay.json() == {"error": "errors.providerTransportFailed", "operationId": oid}
         assert status["status"] == "failed" and status["result"] is None
         assert status["error"]["status"] == 502
-        assert status["error"]["code"] == terminal.json()["error"]
+        assert status["error"]["code"] == replay.json()["error"]
     else:
         assert status["status"] == "succeeded", status
         edited = test.save(status["result"]["draft"], requestText="Retain this later manual edit.")
@@ -429,8 +440,10 @@ def test_a01_to_a05_redelivery_and_terminal_outcome(llm_http, monkeypatch, actio
         replay = test.client.portal.call(redeliver)
         assert replay.status_code == 200 and replay.json() == status["result"]
         assert test.client.get(url.rsplit("/", 1)[0]).json()["draft"] == edited
-    assert test.snapshot() == saved
-    before = list(test.control.calls)
+    assert replay.headers["location"] == location
+    assert replay.headers["idempotency-key"] == command["operationId"]
+    assert test.read_status(location) == status
+    assert test.snapshot() == saved and test.control.calls == before
     changes = [{"expectedRevision": str(int(draft["revision"]) + 1)}]
     if action == "analyses":
         changes += [{"locale": "ru"}, {"documentLanguage": "es"}]
@@ -472,7 +485,8 @@ def test_b02_b03_b04_agreement_keys_replay_terminal_outcome(llm_http, failed):
         )
     test.control.reject = failed
     assert test.client.portal.call(test.worker().process_one)
-    status = test.client.get(first.headers["location"]).json()
+    status = test.read_status(first.headers["location"])
+    assert status["status"] == ("failed" if failed else "succeeded")
     current = draft if failed else status["result"]["draft"]
     if not failed:
         edit = test.client.put(
@@ -556,9 +570,28 @@ def test_a06_b04_second_prior_detects_mismatch(llm_http, monkeypatch, alias):
             assert accepted.status_code == 202
             if not alias:
                 assert test.client.portal.call(test.worker().process_one)
-            else:
-                assert accepted.json() == parent.json()
             before = test.snapshot()
+            if alias:
+                assert accepted.json() == parent.json()
+            else:
+                status = test.read_status(accepted.headers["location"])
+                assert status["operationId"] == accepted.json()["operationId"]
+                assert status["status"] == "succeeded"
+                published = status["result"]
+                assert published["applied"] is True
+                (check,) = [row for row in before["llm_operations"] if row["kind"] == "check"]
+                assert check["id"] == status["operationId"]
+                assert check["command_key"] == command["operationId"]
+                assert check["request_hash"] == digest(
+                    {**command, "draftId": draft["id"], "kind": "check"}
+                )
+                revision = before["drafts"][0]["revision"]
+                assert revision == int(draft["revision"]) + 1 == int(published["draft"]["revision"])
+                assert len(before["analysis_runs"]) == len(before["history_entries"]) == 1
+                run = before["analysis_runs"][0]
+                assert run["id"] == check["analysis_run_id"] == published["analysisRun"]["id"]
+                assert run["status"] == "succeeded"
+                assert before["history_entries"][0]["id"] == published["historyEntryId"]
         finally:
             test.client.portal.call(proceed.set)
         result = future.result(timeout=30)
@@ -705,7 +738,7 @@ def test_a08_legacy_redelivery_returns_original_format(llm_http, action, result_
         queued = test.client.post(url, json={**body, **override}, headers=headers)
         assert queued.status_code == 202 and queued.json() == original.json()
     assert test.client.portal.call(test.worker().process_one)
-    read = test.client.get(original.headers["location"]).json()
+    read = test.read_status(original.headers["location"])
     assert read["status"] == "succeeded"
     assert read["operationId"] == original.json()["operationId"]
     if action == "analyses":
