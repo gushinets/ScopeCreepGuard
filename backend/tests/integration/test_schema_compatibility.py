@@ -1,6 +1,9 @@
 import asyncio
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,15 +21,89 @@ from scope_guard.database.session import Database, normalize_url
 pytestmark = pytest.mark.integration
 
 
-def test_b08_command_alias_catalog_and_scope_constraints(llm_http):
-    from scope_guard.database.schema_verification import verify_runtime_schema
-
+@pytest.fixture
+def joined_agreement(llm_http):
     test = llm_http
     draft = test.prepare("agreement")
     url = f"/api/v2/drafts/{draft['id']}/agreement"
-    first, second = [test.client.post(url, json=test.command(draft, "agreement")) for _ in range(2)]
-    assert first.status_code == second.status_code == 202
-    assert first.json() == second.json()
+    commands = [test.command(draft, "agreement") for _ in range(2)]
+    accepted = [test.client.post(url, json=command) for command in commands]
+    assert accepted[0].status_code == accepted[1].status_code == 202
+    assert accepted[0].json() == accepted[1].json()
+    return test, url, commands[1], accepted[0].json()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO llm_command_aliases "
+        "SELECT a.owner_id,a.project_id,o.command_key,a.operation_id,a.request_hash "
+        "FROM llm_command_aliases a JOIN llm_operations o USING (owner_id,project_id) "
+        "WHERE o.kind='check'",
+        "INSERT INTO llm_operations(owner_id,project_id,draft_id,source_revision,kind,"
+        "command_key,request_hash,frozen_input,input_hash,policy,deadline_at) "
+        "SELECT o.owner_id,o.project_id,o.draft_id,o.source_revision,o.kind,a.command_key,"
+        "o.request_hash,o.frozen_input,o.input_hash,o.policy,o.deadline_at "
+        "FROM llm_operations o JOIN llm_command_aliases a USING (owner_id,project_id) "
+        "WHERE o.kind='check'",
+        "UPDATE llm_command_aliases SET command_key="
+        "(SELECT command_key FROM llm_operations WHERE kind='check')",
+        "UPDATE llm_operations SET command_key="
+        "(SELECT command_key FROM llm_command_aliases) WHERE kind='check'",
+    ],
+    ids=["insert-alias", "insert-primary", "update-alias", "update-primary"],
+)
+def test_b08_primary_and_alias_cannot_share_a_command_key(joined_agreement, statement):
+    test, url, alias, accepted = joined_agreement
+    with pytest.raises(IntegrityError) as conflict, test.engine.begin() as connection:
+        connection.execute(text(statement))
+    assert conflict.value.orig.sqlstate == "23505"
+    assert test.client.post(url, json=alias).json() == accepted
+
+
+def test_b08_unchanged_keys_stay_reserved_and_deleted_keys_are_reusable(joined_agreement):
+    test, *_ = joined_agreement
+    with test.engine.begin() as connection:
+        connection.execute(text("UPDATE llm_operations SET owner_id=owner_id"))
+        connection.execute(text("UPDATE llm_command_aliases SET command_key=command_key"))
+        key = connection.execute(
+            text("DELETE FROM llm_command_aliases RETURNING command_key")
+        ).scalar_one()
+        result = connection.execute(
+            text("UPDATE llm_operations SET command_key=:key WHERE kind='check'"), {"key": key}
+        )
+        assert result.rowcount == 1
+
+
+def test_b08_concurrent_database_writers_share_one_key_namespace(joined_agreement):
+    test, *_ = joined_agreement
+    key = uuid4()
+    ready = Barrier(2, timeout=10)
+
+    def claim(statement):
+        try:
+            with test.engine.begin() as connection:
+                ready.wait()
+                assert connection.execute(text(statement), {"key": key}).rowcount == 1
+            return "accepted"
+        except IntegrityError as conflict:
+            return conflict.orig.sqlstate
+
+    with ThreadPoolExecutor(2) as pool:
+        results = pool.map(
+            claim,
+            [
+                "UPDATE llm_operations SET command_key=:key WHERE kind='check'",
+                "UPDATE llm_command_aliases SET command_key=:key",
+            ],
+        )
+        assert sorted(results) == ["23505", "accepted"]
+
+
+def test_b08_command_alias_catalog_and_scope_constraints(joined_agreement):
+    from scope_guard.database.schema_verification import verify_runtime_schema
+
+    test, *_ = joined_agreement
     with test.engine.begin() as connection:
         verify_runtime_schema(connection)
         with pytest.raises(IntegrityError), connection.begin_nested():
@@ -40,26 +117,38 @@ def test_b08_command_alias_catalog_and_scope_constraints(llm_http):
                     "gen_random_uuid(),request_hash FROM llm_command_aliases"
                 )
             )
-        with connection.begin_nested() as damaged:
-            connection.execute(
-                text("ALTER TABLE llm_command_aliases DROP CONSTRAINT llm_command_aliases_pkey")
-            )
-            with pytest.raises(SchemaCompatibilityError):
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.execute(text("DELETE FROM llm_command_keys"))
+        for ddl in (
+            "ALTER TABLE llm_command_aliases DROP CONSTRAINT llm_command_aliases_pkey",
+            "ALTER TABLE llm_operations DISABLE TRIGGER maintain_llm_command_key",
+            "ALTER TABLE llm_command_aliases DISABLE TRIGGER maintain_llm_command_key",
+        ):
+            with pytest.raises(SchemaCompatibilityError), connection.begin_nested():
+                connection.execute(text(ddl))
                 verify_runtime_schema(connection)
-            damaged.rollback()
         verify_runtime_schema(connection)
 
 
-@pytest.mark.parametrize("damaged", [False, True])
-def test_b08_api_and_worker_refuse_missing_alias_schema(
-    disposable_url, monkeypatch, tmp_path, damaged
+@pytest.mark.parametrize(
+    ("target", "damage"),
+    [
+        ("0012_portal_sessions", None),
+        ("0013_llm_command_aliases", None),
+        ("head", "DROP TABLE llm_command_aliases"),
+        ("head", "ALTER TABLE llm_operations DISABLE TRIGGER maintain_llm_command_key"),
+    ],
+)
+def test_b08_api_and_worker_refuse_incomplete_command_schema(
+    disposable_url, monkeypatch, tmp_path, target, damage
 ):
     engine = create_engine(normalize_url(disposable_url))
     with engine.begin() as connection:
-        migrate(connection, target="head" if damaged else "0012_portal_sessions")
+        migrate(connection, target=target)
         previous = current_revision(connection)
-        if damaged:
-            connection.execute(text("DROP TABLE llm_command_aliases"))
+        if damage:
+            connection.execute(text(damage))
+        alias_table = connection.scalar(text("SELECT to_regclass('public.llm_command_aliases')"))
     settings = Settings(
         _env_file=None,
         database_url=disposable_url,
@@ -89,7 +178,10 @@ def test_b08_api_and_worker_refuse_missing_alias_schema(
     asyncio.run(start_worker())
     with engine.connect() as connection:
         assert current_revision(connection) == previous
-        assert connection.scalar(text("SELECT to_regclass('public.llm_command_aliases')")) is None
+        assert (
+            connection.scalar(text("SELECT to_regclass('public.llm_command_aliases')"))
+            == alias_table
+        )
     assert not (tmp_path / "scope-guard-worker-ready").exists()
     engine.dispose()
 
