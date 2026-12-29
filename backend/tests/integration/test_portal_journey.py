@@ -207,12 +207,14 @@ def test_dev1062_e01_e03_e07_late_read(disposable_url, race):
             assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
             assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 0
             if race == "switch":
-                assert (await client.get(stand.admit_path.rsplit("/", 1)[0])).status_code == 404
-                assert (
-                    await client.get(
-                        stand.admit_path.rsplit("/", 1)[0], headers={"X-SCG-Owner": stand.owner}
-                    )
-                ).status_code == 401
+                for path in (
+                    stand.admit_path.rsplit("/", 1)[0],
+                    f"/api/v2/projects/{stand.legacy_command['projectId']}/history",
+                ):
+                    assert (await client.get(path)).status_code == 404
+                    stale = await client.get(path, headers={"X-SCG-Owner": stand.owner})
+                    assert stale.status_code == 401
+                assert len(stand.snapshot_requests) == 1
             if race in ("switch", "reopen", "logout"):
                 if race == "switch":
                     from portal_stand import prepare_analysis
