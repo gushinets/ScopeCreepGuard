@@ -9,9 +9,12 @@ secret unchanged. Development also publishes backend port 8000.
 Payment Portal uses the exact `/internal/v1/capability-manifest` path on the
 frontend origin. Preserve its method, query, Authorization and Origin at the
 edge. Nginx forwards those fields to the API service and does not send browser
-cookies or arbitrary request headers. Other `/internal/` paths return JSON
-404. Keep caching disabled and omit credentials and query strings from
-edge logs. The backend verifies the key and scope for every request. See the
+cookies or arbitrary request headers. Portal also posts JSON to the exact
+`/internal/v1/access-invalidations` path. Preserve the POST body, Content-Type,
+Authorization and Origin. The API acknowledges with an empty 204 after commit.
+Other `/internal/` paths return JSON 404. Keep caching and upstream retries
+disabled on both routes and omit credentials and query strings from edge logs.
+The backend verifies the key, permission and scope for every request. See the
 [backend integration guide](../../backend/README.md#anytoolai-payment-portal).
 
 Use `deploy/docker-compose.dokploy.yml` as the platform Compose Path, preserving

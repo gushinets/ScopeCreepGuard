@@ -17,6 +17,7 @@ from scope_guard.domain.auth.portal import (
     PortalSessionExpired,
     PortalSessionRevoked,
     PortalUnavailable,
+    VerifiedSession,
     digest,
 )
 from scope_guard.domain.auth.validation import AuthError
@@ -163,6 +164,16 @@ class AuthService:
 
     async def owner(self, token: str | None) -> dict[str, str]:
         """Introspect the delegation and return the verified owner, or close access."""
+        verified = await self.verified_session(token)
+        return {"id": str(verified.owner_id)}
+
+    async def verified_session(self, token: str | None) -> VerifiedSession:
+        try:
+            return await self._verified_session(token)
+        except PortalUnavailable as error:
+            raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
+
+    async def _verified_session(self, token: str | None) -> VerifiedSession:
         if not isinstance(token, str) or not SESSION_TOKEN.fullmatch(token):
             # An absent or foreign cookie is refused before any dependency is consulted.
             raise AuthError("errors.authRequired", 401)
@@ -182,9 +193,6 @@ class AuthService:
             # A confirmed refusal ends the session; only a dependency failure keeps it.
             await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401) from None
-        except PortalUnavailable as error:
-            # A recoverable session survives a dependency failure.
-            raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
         stored_identity = session["tenant_id"], session["region"], session["portal_user_id"]
         if verified.identity != stored_identity or session["consumer_id"] != self.consumer_id:
             await self._close(work, session_hash)
@@ -199,11 +207,14 @@ class AuthService:
             await unit.commit()
         if current is None:
             raise AuthError("errors.authRequired", 401)
-        if min(current["expires_at"], verified.valid_until) <= self.clock():
+        expires_at = min(current["expires_at"], verified.valid_until)
+        if expires_at <= self.clock():
             # The deadline passed while verifying; the revision floor is already stored.
             await self._close(work, session_hash)
             raise AuthError("errors.authRequired", 401)
-        return {"id": str(current["user_id"])}
+        return VerifiedSession(
+            current["user_id"], session_hash, self.consumer_id, verified, expires_at
+        )
 
     async def logout(self, token: str | None, browser_hash: str | None) -> None:
         """End the server session and this browser's attempt without calling the Portal."""

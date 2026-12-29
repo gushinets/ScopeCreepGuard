@@ -7,13 +7,13 @@ from scope_guard.integrations.anytoolai.settings import SERVICE_KEY, PortalSetti
 BEARER = re.compile(rf"(?i:Bearer) ({SERVICE_KEY})")
 
 
-def authorize_manifest(
+def authorize_backend(
     settings: PortalSettings | None,
     authorization: list[str],
     origins: list[str],
-    tenants: list[str],
-    regions: list[str],
-) -> None:
+    permission: str,
+    forbidden: str,
+) -> PortalSettings:
     if origins:
         raise ManifestRefused(403, "origin_forbidden")
     if settings is None:
@@ -27,8 +27,21 @@ def authorize_manifest(
         ]
     ):
         raise ManifestRefused(401, "service_unauthorized")
-    if "manifest:read" not in settings.backend_permissions:
-        raise ManifestRefused(403, "manifest_forbidden")
+    if permission not in settings.backend_permissions:
+        raise ManifestRefused(403, forbidden)
+    return settings
+
+
+def authorize_manifest(
+    settings: PortalSettings | None,
+    authorization: list[str],
+    origins: list[str],
+    tenants: list[str],
+    regions: list[str],
+) -> None:
+    settings = authorize_backend(
+        settings, authorization, origins, "manifest:read", "manifest_forbidden"
+    )
     if len(tenants) != 1 or len(regions) != 1 or not tenants[0] or not regions[0]:
         raise ManifestRefused(400, "invalid_manifest_scope")
     if (tenants[0], regions[0]) != (settings.tenant_id, settings.region):

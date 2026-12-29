@@ -48,7 +48,7 @@ server-side client lives in `scope_guard.integrations.anytoolai`; the domain
 module `scope_guard.domain.auth.portal` stays free of transport and persistence
 types. `AuthService` binds one short-lived attempt to a browser, redeems it once
 and introspects the delegation on every protected request. Startup requires
-revision `0014_llm_command_keys` and its complete catalog. Run the existing
+revision `0015_portal_access` and its complete catalog. Run the existing
 migration gate before starting the API.
 
 There is no email process, SMTP adapter or local credential store. Historical
@@ -102,7 +102,7 @@ remove the previous slot from the receiver. For browser login settings, see the
 Set the inbound key and permissions to enable manifest access. To run the API
 with only the service integration, supply the settings above, including the
 explicit introspection timeout, and leave the browser authorize and callback
-URLs unset. The manifest can be served without PostgreSQL in this mode.
+URLs unset. A manifest-only deployment can serve it without PostgreSQL.
 The deployment Compose configuration enables browser login and supplies a
 2-second introspection timeout by default.
 
@@ -115,6 +115,47 @@ body carries only the delegated user token. A syntactically valid, unissued
 delegation yields `401 backend_parent_authority_invalid` with the correct
 service key and `401 service_unauthorized` with the reverse-direction key. A
 live delegation yields V2 with the user's Portal UUID and a UTC deadline.
+
+### Paid access rollout
+
+1. Apply the one-shot migration through `scope_guard.database.startup` before
+   starting the API and workers. Revision `0015_portal_access` adds a durable
+   access revision floor and snapshot evidence per consumer, tenant, region and
+   Portal UUID. Existing policy revision floors still apply.
+2. Register the product and fixed callback with the Portal and set SCG's inbound
+   permissions to `manifest:read access:invalidate`. Verify the exact JSON POST
+   `/internal/v1/access-invalidations` through the SCG proxy. Require an empty
+   204 after commit, a 503 when persistence fails, and retention of the revision
+   after restarting SCG on the same database. Enable the Portal billing worker
+   and confirm the registered recipient has a reachable SCG origin.
+3. Increase the consumer policy revision and grant `access-snapshot:read` on
+   Portal. Each new metered admission reads `GET /internal/v1/access-snapshots/{user_id}`
+   for the UUID proven by V2, with one `tenant_id` and one `region`. SCG uses the
+   configured Portal introspection timeout as the total GET budget.
+
+The server composition selects metered operations. Standard SCG currently selects
+none. For a disposable live check, create a local Uvicorn module importing
+`scope_guard_api.main.app` and set
+`app.state.paid_metered_operations = frozenset({"check"})`. Run Uvicorn with this
+module on loopback and keep the LLM worker stopped. Use the same signed-in browser
+to switch between a verified owner with a test purchase and a verified owner
+without one. Both `POST /api/v2/drafts/{id}/analyses` and `POST /api/analyze`
+use the paid check in this composition. Verify the grant and the purchased
+`scope_creep_guard.checks` package in V3, submit a fresh command, and compare the
+Portal allowance and SCG operation counts. Reconcile a provider block in the
+isolated Portal and require matching pending, delivered and SCG revisions.
+Repeat admission and status polling after restarting SCG. Stop and restart only
+the Portal API before V2, and separately between V2 and V3, to verify recovery
+with the same SCG session.
+
+An authenticated owner without a current grant and an unambiguous nonzero
+package receives 403 `errors.paidAccessRequired`. A failed V3 read, invalid
+snapshot, stale revisions or failure to persist the observation receives 503
+`errors.paidAccessUnavailable`. V2 dependency failure is 503
+`errors.portalUnavailable`, and loss or expiry of the SCG session is 401
+`errors.authRequired`. Admission checks do not reserve or spend units. Portal's
+quantity is the purchased amount. Accepted operation retries and status reads
+remain available to the verified owner after paid access ends.
 
 Run these checks from the SCG root with a local Portal checkout, OpenSSL for
 the TLS fixtures and disposable test infrastructure. Initialize both

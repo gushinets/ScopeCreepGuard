@@ -1,6 +1,8 @@
 """Admission and read-only status. This service never calls a provider."""
 
 import asyncio
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -10,6 +12,7 @@ from scope_guard.domain.drafts.workflow import WorkflowError, empty_document
 from scope_guard.domain.llm.commercial_terms import current_commercial_terms
 from scope_guard.domain.llm.runtime import PROMPT_VERSION, digest, encode
 from scope_guard.services.drafts.workflow import context, expected, key
+from scope_guard.services.llm.access import AccessCheck, PaidAccessDecision, PaidAccessPort
 
 STAGES = {
     "check": ("analysis", "replies"),
@@ -34,10 +37,31 @@ def pending(row):
     }
 
 
-class LlmOperations:
-    def __init__(self, factory, store, policy, limiter=None, *, language_selector):
+class LlmOperations[Work]:
+    def __init__(
+        self,
+        factory: Callable[[], AbstractAsyncContextManager[Work]],
+        store,
+        policy,
+        limiter=None,
+        *,
+        language_selector,
+        paid_access: PaidAccessPort[Work] | None = None,
+        paid_metered_operations: frozenset[str] = frozenset(),
+    ):
         self.factory, self.store, self.policy, self.limiter = factory, store, policy, limiter
         self.language_selector = language_selector
+        self.paid_access, self.paid_metered_operations = paid_access, paid_metered_operations
+
+    @staticmethod
+    async def require_paid(check: AccessCheck[Work], work: Work) -> None:
+        decision = await check(work)
+        if decision is PaidAccessDecision.SESSION_ENDED:
+            raise WorkflowError("authRequired", 401)
+        if decision is PaidAccessDecision.NO_RIGHT:
+            raise WorkflowError("paidAccessRequired", 403)
+        if decision is not PaidAccessDecision.ALLOWED:
+            raise WorkflowError("paidAccessUnavailable", 503)
 
     async def admit(self, owner, identifier, kind, body):
         command = key(body)
@@ -48,6 +72,11 @@ class LlmOperations:
         prior = await self.store.prior(owner, UUID(draft["projectId"]), command, request_hash)
         if prior:
             return pending(prior)
+        check = None
+        if kind in self.paid_metered_operations:
+            if self.paid_access is None:
+                raise WorkflowError("paidAccessUnavailable", 503)
+            check = await self.paid_access.observe()
         # Offline detector initialization/calibration can be slow; never hold row locks.
         selection, locale = await self.select_language(owner, draft, kind, body)
         async with self.factory() as work:
@@ -59,6 +88,8 @@ class LlmOperations:
                 if prior["request_hash"] != request_hash:
                     raise WorkflowError("operationMismatch", 409)
                 return pending(prior)
+            if check is not None:
+                await self.require_paid(check, work)
             if project.get("archivedAt"):
                 raise WorkflowError("projectArchived", 409)
             if int(draft["revision"]) != expected(body):
@@ -137,6 +168,8 @@ class LlmOperations:
                     if inflight["source_revision"] != int(draft["revision"]):
                         raise WorkflowError("draftConflict", 409)
                     await work.llm.attach_command(inflight, command, request_hash)
+                    if check is not None:
+                        await self.require_paid(check, work)
                     await work.commit()
                     return pending(inflight)
                 frozen["analysis"] = {
@@ -253,6 +286,8 @@ class LlmOperations:
                 await work.workflow.finish_run(
                     owner, UUID(run["id"]), "failed", None, "provider_budget_unavailable"
                 )
+            if check is not None:
+                await self.require_paid(check, work)
             await work.commit()
         return pending(row)
 

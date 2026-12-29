@@ -23,6 +23,281 @@ from scope_guard.domain.auth.portal import PortalCredential
 
 pytestmark = pytest.mark.integration
 
+
+@pytest.mark.parametrize("event", ["before_login", "duplicate", "commit_failure"])
+def test_dev1062_c01_c03_durable_invalidation(disposable_url, event, monkeypatch):
+    from portal_stand import INBOUND, INVALIDATION_PATH, invalidation_body, paid_stand
+
+    from scope_guard.database.unit_of_work import SqlAlchemyUnitOfWork
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            user = uuid4() if event == "before_login" else stand.account.user_id
+            headers = {"Authorization": f"Bearer {INBOUND}"}
+            if event == "before_login":
+                committing, release = asyncio.Event(), asyncio.Event()
+                original = SqlAlchemyUnitOfWork.commit
+
+                async def wait_to_commit(work):
+                    committing.set()
+                    await release.wait()
+                    await original(work)
+
+                async with asyncio.timeout(5):
+                    with monkeypatch.context() as patch:
+                        patch.setattr(SqlAlchemyUnitOfWork, "commit", wait_to_commit)
+                        response = asyncio.create_task(
+                            client.post(
+                                INVALIDATION_PATH, json=invalidation_body(user), headers=headers
+                            )
+                        )
+                        try:
+                            await committing.wait()
+                            assert not response.done()
+                            assert (
+                                await stand.scalar("SELECT count(*) FROM portal_access_revisions")
+                                == 0
+                            )
+                        finally:
+                            release.set()
+                        reply = await response
+                        assert reply.status_code == 204 and not reply.content
+                assert await stand.scalar("SELECT count(*) FROM users") == 1
+                assert await stand.scalar("SELECT count(*) FROM portal_sessions") == 1
+                assert (
+                    await stand.scalar("SELECT max_access_revision FROM portal_access_revisions")
+                    == 8
+                )
+            if event != "before_login":
+                assert (await client.post(stand.admit_path, json=stand.command)).status_code == 202
+            if event == "commit_failure":
+                await stand.execute("""
+                    CREATE FUNCTION reject_access_commit() RETURNS trigger LANGUAGE plpgsql
+                    AS $$ BEGIN RAISE EXCEPTION 'synthetic rollback'; END $$;
+                    CREATE CONSTRAINT TRIGGER reject_access_commit AFTER UPDATE
+                    ON portal_access_revisions DEFERRABLE INITIALLY DEFERRED
+                    FOR EACH ROW EXECUTE FUNCTION reject_access_commit()
+                """)
+                failed = await client.post(
+                    INVALIDATION_PATH, json=invalidation_body(user), headers=headers
+                )
+                assert failed.status_code == 503
+                assert (
+                    await stand.scalar("SELECT max_access_revision FROM portal_access_revisions")
+                    == 7
+                )
+                await stand.execute("DROP TRIGGER reject_access_commit ON portal_access_revisions")
+                await stand.execute("DROP FUNCTION reject_access_commit()")
+            for revision in {"before_login": [], "duplicate": [8, 8, 6], "commit_failure": [8]}[
+                event
+            ]:
+                response = await client.post(
+                    INVALIDATION_PATH, json=invalidation_body(user, revision), headers=headers
+                )
+                assert response.status_code == 204 and not response.content
+                assert (
+                    await stand.scalar("SELECT max_access_revision FROM portal_access_revisions")
+                    == 8
+                )
+                assert await stand.scalar("SELECT count(*) FROM users") == 1
+            if event == "duplicate":
+                assert await stand.scalar("SELECT max_revision FROM portal_policy_revisions") == 2
+                empty_user = uuid4()
+                zero = await client.post(
+                    INVALIDATION_PATH, json=invalidation_body(empty_user, 0), headers=headers
+                )
+                assert zero.status_code == 204 and not zero.content
+                assert (
+                    await stand.scalar(
+                        "SELECT count(*) FROM portal_access_revisions WHERE portal_user_id=:id "
+                        "AND max_access_revision=0 AND evidence IS NULL",
+                        {"id": empty_user},
+                    )
+                    == 1
+                )
+            if event != "before_login":
+                assert (
+                    await client.post(
+                        stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+                    )
+                ).status_code == 503
+                assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+        async with paid_stand(disposable_url, portal_user_id=user) as (restarted, browser):
+            assert (
+                await browser.post(restarted.admit_path, json=restarted.command)
+            ).status_code == 503
+
+    asyncio.run(exercise())
+
+
+def test_dev1062_a05_owner_contours_do_not_share_revision_floors(disposable_url):
+    from scope_guard.database.repositories.portal_access import PortalAccessRevisions
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        database = Database(normalize_url(disposable_url))
+        portal_user = uuid4()
+        contexts = [
+            (CONSUMER, TENANT, REGION, portal_user),
+            ("other-consumer", TENANT, REGION, portal_user),
+            (CONSUMER, "other-tenant", REGION, portal_user),
+            (CONSUMER, TENANT, "eu", portal_user),
+            (CONSUMER, TENANT, REGION, uuid4()),
+        ]
+        try:
+            owners = []
+            async with database.new_uow() as work:
+                for consumer, tenant, region, user in contexts:
+                    owner, _ = await PortalOwners(work.session).resolve(tenant, region, user)
+                    owners.append(owner)
+                    assert await PortalSessions(work.session).record_policy(consumer, owner, 1, NOW)
+                    await PortalAccessRevisions(
+                        work.session, consumer, tenant, region, user
+                    ).invalidate(1)
+                await work.commit()
+            async with database.new_uow() as work:
+                assert await PortalSessions(work.session).record_policy(CONSUMER, owners[0], 3, NOW)
+                revisions = PortalAccessRevisions(work.session, *contexts[0])
+                await revisions.invalidate(8)
+                assert await revisions.observe(3, 8, digest("owner"))
+                sessions = PortalSessions(work.session)
+                await open_session(sessions, owners[0], portal_user, "old")
+                await sessions.purge(NOW + SESSION_RETENTION + timedelta(days=1))
+                await open_session(sessions, owners[0], portal_user, "new")
+                await work.commit()
+            async with database.new_uow() as work:
+                assert await PortalSessions(work.session).find_session(digest("old")) is None
+                for index, (context, owner) in enumerate(zip(contexts, owners, strict=True)):
+                    record = await PortalAccessRevisions(work.session, *context).read()
+                    assert record is not None
+                    expected = (8, 3, 8, digest("owner")) if index == 0 else (1, None, None, None)
+                    assert tuple(record) == expected
+                    assert (
+                        await PortalSessions(work.session).record_policy(context[0], owner, 1, NOW)
+                    ) == (index != 0)
+        finally:
+            await database.close()
+
+    asyncio.run(exercise())
+
+
+def test_dev1062_a05_e04_e05_independent_floors_and_evidence(disposable_url):
+    from portal_stand import (
+        INBOUND,
+        INVALIDATION_PATH,
+        invalidation_body,
+        paid_stand,
+        snapshot_body,
+    )
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        portal_user = uuid4()
+
+        async def submit():
+            return (
+                await client.post(
+                    stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+                )
+            ).status_code
+
+        async with paid_stand(disposable_url, portal_user_id=portal_user) as (stand, client):
+            stand.snapshot["allowances"].append(
+                stand.snapshot["allowances"][0]
+                | {
+                    "allowance_id": str(uuid4()),
+                    "metric_key": "other",
+                }
+            )
+            assert await submit() == 202
+            stand.snapshot["allowances"].reverse()
+            stand.snapshot["refresh_after"] = "2026-12-21T12:01:30Z"
+            stand.snapshot["expires_at"] = "2026-12-21T12:04:30Z"
+            assert await submit() == 202
+            original_snapshot = stand.snapshot
+            evidence = await stand.scalar("SELECT evidence FROM portal_access_revisions")
+
+        async with paid_stand(disposable_url, portal_user_id=portal_user) as (stand, client):
+            stand.snapshot = original_snapshot
+            assert await submit() == 202
+            for field, value in (
+                ("allowance_id", str(uuid4())),
+                ("product_id", "foreign"),
+                ("metric_key", "different"),
+                ("unit", "checks"),
+                ("quantity", 5),
+            ):
+                original = stand.snapshot["allowances"][0][field]
+                stand.snapshot["allowances"][0][field] = value
+                assert await submit() == 503
+                stand.snapshot["allowances"][0][field] = original
+            stand.snapshot["grants"][0]["valid_until"] = None
+            assert await submit() == 503
+            stand.snapshot = snapshot_body(portal_user, empty=True)
+            assert await submit() == 503
+            assert await stand.scalar("SELECT evidence FROM portal_access_revisions") == evidence
+
+            stand.account.revision = 3
+            assert (await client.get("/api/auth/me")).status_code == 200
+            assert (
+                await client.post(
+                    INVALIDATION_PATH,
+                    json=invalidation_body(stand.account.user_id),
+                    headers={"Authorization": f"Bearer {INBOUND}"},
+                )
+            ).status_code == 204
+            assert await stand.scalar("SELECT max_revision FROM portal_policy_revisions") == 3
+            assert (
+                await stand.scalar("SELECT max_access_revision FROM portal_access_revisions") == 8
+            )
+            assert (
+                await stand.scalar(
+                    "SELECT observed_access_revision FROM portal_access_revisions "
+                    "WHERE observed_policy_revision=2"
+                )
+                == 7
+            )
+            for policy, revision, empty, expected in (
+                (2, 9, False, 503),
+                (3, 7, False, 503),
+                (3, 8, True, 403),
+            ):
+                stand.snapshot = snapshot_body(
+                    stand.account.user_id, policy=policy, revision=revision, empty=empty
+                )
+                assert await submit() == expected
+            async with stand.browser() as other:
+                assert (await stand.login(other, stand.double.account())).status_code == 200
+                assert (
+                    await stand.scalar(
+                        "SELECT count(*) FROM portal_policy_revisions WHERE max_revision=1"
+                    )
+                    == 1
+                )
+        new_package = snapshot_body(portal_user, policy=3, revision=9)
+        new_package["allowances"][0]["allowance_id"] = str(uuid4())
+        for _ in range(2):
+            async with paid_stand(disposable_url, portal_user_id=portal_user, policy=3) as (
+                stand,
+                client,
+            ):
+                stand.snapshot = new_package
+                assert await submit() == 202
+                assert len(stand.snapshot_requests) == 1
+                stand.snapshot = snapshot_body(portal_user, policy=3, revision=8, empty=True)
+                assert await submit() == 503
+                stand.snapshot = new_package
+                stand.snapshot["allowances"][0]["quantity"] = 2
+                assert await submit() == 503
+                stand.snapshot["allowances"][0]["quantity"] = 1
+
+    asyncio.run(exercise())
+
+
 TENANT, REGION, CONSUMER = "anytoolai", "ru", "scope-creep-guard"
 NOW = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
 VERIFIER, CHALLENGE = "v" * 64, "c" * 43

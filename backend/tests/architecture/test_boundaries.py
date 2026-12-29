@@ -117,6 +117,60 @@ def test_routes_use_services():
         assert ".state.technical_operations" not in source, path
 
 
+def test_dev1062_d08_llm_uses_paid_access_port():
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    import pytest
+
+    from scope_guard.domain.drafts.workflow import WorkflowError
+    from scope_guard.services.llm.access import PaidAccessDecision
+    from scope_guard.services.llm.operations import LlmOperations
+
+    graph = module_graph()
+    assert "scope_guard.services.llm.access" in graph["scope_guard.services.llm.operations"]
+    for module in (
+        "scope_guard_api.routes.workflow",
+        "scope_guard_api.routes.generation",
+        "scope_guard.services.llm.operations",
+    ):
+        dependencies = reachable_dependencies(module, graph, stop=("scope_guard_api.dependencies",))
+        assert not any(
+            name.startswith(("httpx", "payments_portal_sdk", "scope_guard.integrations.anytoolai"))
+            for name in dependencies
+        )
+    project = uuid4()
+    llm = SimpleNamespace(prior=AsyncMock(return_value=None), insert=AsyncMock())
+    workflow = SimpleNamespace(
+        draft=AsyncMock(return_value={"projectId": str(project)}),
+        project=AsyncMock(return_value={"id": str(project)}),
+    )
+
+    @asynccontextmanager
+    async def work():
+        yield SimpleNamespace(llm=llm, workflow=workflow)
+
+    decision = AsyncMock(return_value=PaidAccessDecision.NO_RIGHT)
+    access = SimpleNamespace(observe=AsyncMock(return_value=decision))
+    operations = LlmOperations(
+        work,
+        SimpleNamespace(prior=AsyncMock(return_value=None)),
+        {},
+        language_selector=None,
+        paid_access=access,
+        paid_metered_operations=frozenset({"check"}),
+    )
+    operations.select_language = AsyncMock(return_value=({}, "en"))
+    with pytest.raises(WorkflowError) as refused:
+        asyncio.run(operations.admit(uuid4(), uuid4(), "check", {"operationId": str(uuid4())}))
+    assert refused.value.status == 403
+    decision.assert_awaited_once()
+    llm.insert.assert_not_called()
+
+
 def test_backend_never_imports_api():
     violations = [
         (str(path), name)

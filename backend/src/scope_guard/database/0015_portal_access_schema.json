@@ -1,0 +1,101 @@
+{
+  "portal_access_revisions": {
+    "kind": "r",
+    "rls": false,
+    "force_rls": false,
+    "columns": [
+      {
+        "name": "consumer_id",
+        "type": "text",
+        "not_null": true,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "evidence",
+        "type": "text",
+        "not_null": false,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "max_access_revision",
+        "type": "bigint",
+        "not_null": true,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "observed_access_revision",
+        "type": "bigint",
+        "not_null": false,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "observed_policy_revision",
+        "type": "bigint",
+        "not_null": false,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "portal_user_id",
+        "type": "uuid",
+        "not_null": true,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "region",
+        "type": "text",
+        "not_null": true,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      },
+      {
+        "name": "tenant_id",
+        "type": "text",
+        "not_null": true,
+        "default": null,
+        "identity": "",
+        "generated": ""
+      }
+    ],
+    "constraints": [
+      {
+        "name": "portal_access_revision_bounds",
+        "type": "c",
+        "definition": "CHECK (((max_access_revision >= 0) AND (((observed_policy_revision IS NULL) AND (observed_access_revision IS NULL) AND (evidence IS NULL)) OR ((observed_policy_revision IS NOT NULL) AND (observed_access_revision IS NOT NULL) AND (evidence IS NOT NULL) AND ((observed_policy_revision >= 1) AND (observed_policy_revision <= '9007199254740991'::bigint)) AND ((observed_access_revision >= 0) AND (observed_access_revision <= max_access_revision)) AND (evidence ~ '^[0-9a-f]{64}$'::text)))))",
+        "validated": true,
+        "deferrable": false,
+        "deferred": false
+      },
+      {
+        "name": "portal_access_revisions_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (consumer_id, tenant_id, region, portal_user_id)",
+        "validated": true,
+        "deferrable": false,
+        "deferred": false
+      }
+    ],
+    "indexes": [
+      {
+        "name": "portal_access_revisions_pkey",
+        "definition": "CREATE UNIQUE INDEX portal_access_revisions_pkey ON public.portal_access_revisions USING btree (consumer_id, tenant_id, region, portal_user_id)",
+        "valid": true,
+        "ready": true,
+        "nulls_not_distinct": false
+      }
+    ],
+    "triggers": []
+  }
+}

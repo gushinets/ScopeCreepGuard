@@ -13,6 +13,151 @@ UI_ORIGIN = "https://app.example.test"
 PRIVATE = "private-manifest-marker"
 
 
+def assert_private_invalidation(response, user, caplog):
+    assert response.headers["Cache-Control"] == "no-store"
+    assert not any(key.startswith("access-control-allow-") for key in response.headers)
+    for marker in (str(user), IN, OLD, OUT, TOKEN):
+        assert marker not in response.text + caplog.text
+
+
+def test_dev1062_c06_invalidation_is_private(stand, caplog):
+    from uuid import uuid4
+
+    from portal_stand import INVALIDATION_PATH, invalidation_body
+
+    _, client = stand({"backend_permissions": "access:invalidate"})
+    assert INVALIDATION_PATH not in client.get("/openapi.json").json()["paths"]
+    user = uuid4()
+    for response in (
+        client.options(
+            INVALIDATION_PATH,
+            headers={
+                "Origin": UI_ORIGIN,
+                "Access-Control-Request-Method": "POST",
+            },
+        ),
+        client.post(
+            INVALIDATION_PATH,
+            json=invalidation_body(user),
+            headers={"Authorization": f"Bearer {OUT}"},
+        ),
+        client.post(
+            INVALIDATION_PATH, json=invalidation_body(user), headers={**BEARER, "Origin": UI_ORIGIN}
+        ),
+    ):
+        assert response.status_code >= 400
+        assert_private_invalidation(response, user, caplog)
+
+
+def test_dev1062_c04_invalidation_without_configuration_is_unavailable(caplog):
+    from uuid import uuid4
+
+    from portal_stand import INVALIDATION_PATH, invalidation_body
+
+    from scope_guard.core.config import Settings
+
+    client = TestClient(create_app(Settings(_env_file=None)))
+    user = uuid4()
+    response = client.post(INVALIDATION_PATH, json=invalidation_body(user), headers=BEARER)
+    assert response.status_code == 503
+    assert_private_invalidation(response, user, caplog)
+
+
+@pytest.mark.parametrize(
+    "key,permission,origin,expected",
+    [
+        (IN, "access:invalidate", None, 204),
+        (OLD, "access:invalidate", None, 204),
+        (OUT, "access:invalidate", None, 401),
+        (TOKEN, "access:invalidate", None, 401),
+        (None, "access:invalidate", None, 401),
+        ("duplicate", "access:invalidate", None, 401),
+        ("expired-rotation", "access:invalidate", None, 401),
+        (IN, "manifest:read", None, 403),
+        (IN, "access:invalidate", UI_ORIGIN, 403),
+    ],
+)
+def test_dev1062_c04_invalidation_authorization(
+    stand, monkeypatch, caplog, key, permission, origin, expected
+):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from portal_stand import INVALIDATION_PATH, invalidation_body
+
+    apply = AsyncMock()
+    monkeypatch.setattr(bootstrap, "apply_access_invalidation", apply, raising=False)
+    _, client = stand(
+        {
+            "backend_permissions": permission,
+            "backend_previous_service_key": None if key == "expired-rotation" else OLD,
+        }
+    )
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    if key == "expired-rotation":
+        headers = {"Authorization": f"Bearer {OLD}"}
+    if origin:
+        headers["Origin"] = origin
+    if key == "duplicate":
+        headers = [("Authorization", f"Bearer {IN}"), ("aUthOrization", f"Bearer {IN}")]
+    user = uuid4()
+    response = client.post(INVALIDATION_PATH, json=invalidation_body(user), headers=headers)
+    assert response.status_code == expected
+    assert_private_invalidation(response, user, caplog)
+    assert apply.await_count == int(expected == 204)
+    if expected == 401:
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+    if expected == 204:
+        assert not response.content
+
+
+@pytest.mark.parametrize(
+    "change,status",
+    [
+        ({"tenant_id": "other"}, 403),
+        ({"region": "eu"}, 403),
+        ({"schema_version": 2}, 422),
+        ({"schema_version": True}, 422),
+        ({"access_revision": -1}, 422),
+        ({"access_revision": 1.5}, 422),
+        ({"access_revision": "8"}, 422),
+        ({"access_revision": False}, 422),
+        ({"user_id": "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"}, 422),
+        ({"consumer_id": "other"}, 422),
+        ({"consumer_policy_revision": 2}, 422),
+        ("missing", 422),
+        ("duplicate", 422),
+        ("invalid", 422),
+        ("query", 422),
+    ],
+)
+def test_dev1062_c05_invalidation_contract(stand, change, status):
+    import json
+    from uuid import uuid4
+
+    from portal_stand import INVALIDATION_PATH, invalidation_body
+
+    _, client = stand({"backend_permissions": "access:invalidate"})
+    payload = invalidation_body(uuid4())
+    path = INVALIDATION_PATH
+    if isinstance(change, dict):
+        payload.update(change)
+    elif change == "missing":
+        del payload["region"]
+    elif change == "query":
+        path += "?tenant_id=anytoolai"
+    raw = json.dumps(payload)
+    if change == "duplicate":
+        raw = raw[:-1] + ', "access_revision":8}'
+    elif change == "invalid":
+        raw = "{"
+    response = client.post(
+        path, content=raw, headers={**BEARER, "Content-Type": "application/json"}
+    )
+    assert response.status_code == status
+    assert not client.app.state.database.mock_calls
+
+
 @pytest.fixture
 def stand(monkeypatch):
     monkeypatch.setattr(

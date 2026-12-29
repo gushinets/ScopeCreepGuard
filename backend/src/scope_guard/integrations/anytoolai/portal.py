@@ -1,8 +1,12 @@
 """Adapt the Payment Portal SDK to Scope's server-side authentication port."""
 
+import asyncio
 import re
-from collections.abc import Awaitable
+import ssl
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 import httpx
 import payments_portal_sdk as sdk  # type: ignore[import-untyped]
@@ -18,10 +22,31 @@ from scope_guard.domain.auth.portal import (
     PortalUnavailable,
     VerifiedOwner,
 )
+from scope_guard.integrations.anytoolai.access import AccessSnapshot, parse_snapshot
 
 _TOKEN = re.compile(r"(?=.{43,512}\Z)[A-Za-z0-9._~+/-]+=*")
 _RETRY_AFTER = re.compile(r"[1-9][0-9]{0,5}")
 _retry_after: ContextVar[int | None] = ContextVar("portal_retry_after", default=None)
+MAX_SNAPSHOT_BYTES = 256 * 1024
+SNAPSHOT_ATTEMPTS = 3
+
+
+def _retry_delay(value: str, now: datetime) -> float:
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        instant = parsedate_to_datetime(value)
+        return max(0, (instant.astimezone(UTC) - now).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _tls_verification_failed(error: BaseException) -> bool:
+    while error.__cause__ is not None:
+        error = error.__cause__
+        if isinstance(error, ssl.SSLError):
+            return True
+    return False
 
 
 class _RetryAfterTransport(httpx.AsyncBaseTransport):
@@ -90,6 +115,11 @@ class PortalClient:
             raise ValueError("invalid_portal_timeout")
         if transport is None:
             transport = httpx.AsyncHTTPTransport(verify=True, trust_env=False, retries=0)
+        self._transport = transport
+        self._api_url = api_url.rstrip("/")
+        self._service_key = service_key
+        self._consumer_id = consumer_id
+        self._snapshot_timeout = introspect_timeout
         self._sdk = sdk.PortalClient(
             api_url=api_url,
             authorize_url=authorize_url,
@@ -120,6 +150,67 @@ class PortalClient:
             raise PortalSessionRevoked()
         owner = await _call_sdk(self._sdk.introspect(sdk.PortalCredential(credential.value)))
         return _verified_owner(owner)
+
+    async def access_snapshot(
+        self, owner: VerifiedOwner, clock: Callable[[], datetime]
+    ) -> AccessSnapshot:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._snapshot_timeout
+        for attempt in range(SNAPSHOT_ATTEMPTS):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            # Give a stalled first attempt room for a retry inside the total deadline.
+            timeout = min(self._snapshot_timeout / 2, remaining)
+            request = httpx.Request(
+                "GET",
+                f"{self._api_url}/internal/v1/access-snapshots/{owner.user_id}",
+                params={"tenant_id": owner.tenant_id, "region": owner.region},
+                headers={
+                    "Authorization": f"Bearer {self._service_key}",
+                    "Accept-Encoding": "identity",
+                },
+                extensions={
+                    "timeout": dict.fromkeys(("connect", "read", "write", "pool"), timeout)
+                },
+            )
+            delay = 0.05 * (attempt + 1)
+            try:
+                async with asyncio.timeout(timeout):
+                    response = await self._transport.handle_async_request(request)
+                    try:
+                        if response.status_code == 200:
+                            data = await self._snapshot_body(response)
+                            return parse_snapshot(data, self._consumer_id, owner, clock())
+                        if response.status_code != 429 and not 500 <= response.status_code <= 599:
+                            raise PortalUnavailable()
+                        delay = max(
+                            delay, _retry_delay(response.headers.get("Retry-After", ""), clock())
+                        )
+                    finally:
+                        await response.aclose()
+            except (httpx.TransportError, TimeoutError) as error:
+                if _tls_verification_failed(error):
+                    raise PortalUnavailable() from None
+            if attempt + 1 == SNAPSHOT_ATTEMPTS or loop.time() + delay >= deadline:
+                break
+            await asyncio.sleep(delay)
+        raise PortalUnavailable()
+
+    @staticmethod
+    async def _snapshot_body(response: httpx.Response) -> bytes:
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise PortalUnavailable()
+        if response.is_stream_consumed:
+            if len(response.content) > MAX_SNAPSHOT_BYTES:
+                raise PortalUnavailable()
+            return response.content
+        data = bytearray()
+        async for chunk in response.aiter_raw():
+            if len(data) + len(chunk) > MAX_SNAPSHOT_BYTES:
+                raise PortalUnavailable()
+            data.extend(chunk)
+        return bytes(data)
 
     async def aclose(self) -> None:
         await self._sdk.aclose()

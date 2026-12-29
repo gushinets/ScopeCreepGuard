@@ -36,6 +36,201 @@ USER_ID = "11111111-1111-4111-8111-111111111111"
 OTHER_USER_ID = "22222222-2222-4222-8222-222222222222"
 
 
+def read_dev1062_snapshot(payload, *, policy=2):
+    from portal_stand import START
+
+    from scope_guard.integrations.anytoolai.access import parse_snapshot
+
+    owner = VerifiedOwner(TENANT, REGION, UUID(USER_ID), policy, START)
+    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return parse_snapshot(raw, CONSUMER, owner, START)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema_version": 2},
+        {"schema_version": 3.0},
+        {"schema_version": "3"},
+        {"extra": 0},
+        {"grants": {}},
+        {"allowances": False},
+        {"user_id": USER_ID[:-1] + "A"},
+        {"user_id": OTHER_USER_ID},
+        {"consumer_id": "other"},
+        {"tenant_id": "other"},
+        {"region": "eu"},
+        {"consumer_policy_revision": 1},
+        {"consumer_policy_revision": 3},
+        {"consumer_policy_revision": 0},
+        {"consumer_policy_revision": 2**53},
+        {"consumer_policy_revision": True},
+        {"consumer_policy_revision": "2"},
+        {"consumer_policy_revision": 2.5},
+        {"access_revision": -1},
+        {"access_revision": True},
+        {"access_revision": "7"},
+        {"access_revision": 7.5},
+        {"access_revision": 0},
+        {"expires_at": "2026-12-21T12:00:00Z"},
+        {"expires_at": "2026-12-21T12:01:00"},
+        {"expires_at": "2026-12-21T15:00:00+02:00"},
+        {"expires_at": "2026-02-31T12:02:00Z"},
+        {"expires_at": "2026-12-21T12:00:30Z"},
+    ],
+)
+def test_dev1062_b05_b08_invalid_envelope(change):
+    from portal_stand import snapshot_body
+
+    with pytest.raises(PortalUnavailable):
+        read_dev1062_snapshot(snapshot_body(USER_ID) | change)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing",
+        "broken",
+        "duplicate_key",
+        "duplicate_grant",
+        "duplicate_allowance",
+        "orphan",
+        "foreign_product",
+        "unlinked_product",
+        "empty_metric",
+        "empty_unit",
+        "bad_uuid",
+        "nested_extra",
+        "missing_package_field",
+        "negative",
+        "too_high",
+        "bool",
+        "string",
+        "fraction",
+    ],
+)
+def test_dev1062_b05_b07_b09_invalid_contents(mutation):
+    from portal_stand import snapshot_body
+
+    body = snapshot_body(USER_ID)
+    package = body["allowances"][0]
+    if mutation == "missing":
+        del body["refresh_after"]
+    elif mutation == "broken":
+        body = b"{"
+    elif mutation == "duplicate_key":
+        body = (json.dumps(body)[:-1] + ', "schema_version":3}').encode()
+    elif mutation == "duplicate_grant":
+        body["grants"] *= 2
+    elif mutation == "duplicate_allowance":
+        body["allowances"] *= 2
+    elif mutation == "orphan":
+        body["grants"].clear()
+    elif mutation == "foreign_product":
+        body["grants"][0]["product_id"] = package["product_id"] = "foreign"
+    elif mutation == "unlinked_product":
+        package["product_id"] = "foreign"
+    elif mutation == "missing_package_field":
+        del package["unit"]
+    else:
+        field, value = {
+            "empty_metric": ("metric_key", ""),
+            "empty_unit": ("unit", ""),
+            "bad_uuid": ("allowance_id", "not-a-uuid"),
+            "nested_extra": ("extra", True),
+            "negative": ("quantity", -1),
+            "too_high": ("quantity", 2**53),
+            "bool": ("quantity", True),
+            "string": ("quantity", "1"),
+            "fraction": ("quantity", 1.5),
+        }[mutation]
+        package[field] = value
+    with pytest.raises(PortalUnavailable):
+        read_dev1062_snapshot(body)
+
+
+@pytest.mark.parametrize("policy", [1, 2**53 - 1])
+def test_dev1062_b07_b08_empty_and_grant_windows(policy):
+    from portal_stand import START, snapshot_body
+
+    body = snapshot_body(USER_ID, policy=policy, revision=0, empty=True)
+    body["refresh_after"] = body["expires_at"].replace("+00:00", "Z")
+    assert not read_dev1062_snapshot(body, policy=policy).has_grant(START)
+    for deadline, expected in [
+        (None, True),
+        (START.isoformat(), False),
+        ("2026-12-21T11:59:59Z", False),
+    ]:
+        body = snapshot_body(USER_ID, policy=policy)
+        body["grants"][0]["valid_until"] = deadline
+        assert read_dev1062_snapshot(body, policy=policy).has_grant(START) is expected
+
+
+@pytest.mark.parametrize(
+    "scenario,allowed",
+    [
+        ("valid", True),
+        ("max", True),
+        ("extra_metric", True),
+        ("none", False),
+        ("zero", False),
+        ("wrong_metric", False),
+        ("wrong_unit", False),
+        ("duplicate_metric", False),
+        ("duplicate_metric_wrong_unit", False),
+        ("split", False),
+    ],
+)
+def test_dev1062_b10_complete_metered_tuple(scenario, allowed):
+    from portal_stand import START, snapshot_body
+
+    body = snapshot_body(USER_ID)
+    first = body["allowances"][0]
+    second = first | {"allowance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}
+    if scenario == "max":
+        first["quantity"] = 2**53 - 1
+    elif scenario == "none":
+        body["allowances"] = []
+    elif scenario in {"extra_metric", "split", "duplicate_metric", "duplicate_metric_wrong_unit"}:
+        if scenario in {"extra_metric", "split"}:
+            second["metric_key"] = "other"
+        if scenario == "split":
+            first["quantity"] = 0
+        if scenario == "duplicate_metric_wrong_unit":
+            second["unit"] = "checks"
+        body["allowances"].append(second)
+    elif scenario != "valid":
+        field, value = {
+            "zero": ("quantity", 0),
+            "wrong_metric": ("metric_key", "other"),
+            "wrong_unit": ("unit", "checks"),
+        }[scenario]
+        first[field] = value
+    snapshot = read_dev1062_snapshot(body)
+    assert snapshot.has_grant(START)
+    package = snapshot.metered_allowance(START)
+    assert (package is not None) is allowed
+    if package:
+        assert package.model_dump(mode="json") == first
+
+
+def test_dev1062_b11_fractional_utc_equivalence():
+    from datetime import timedelta
+
+    from portal_stand import START, snapshot_body
+
+    body = snapshot_body(USER_ID)
+    expires = START + timedelta(milliseconds=123)
+    contents = []
+    for form in ("2026-12-21T12:00:00.123Z", "2026-12-21T12:00:00.123000+00:00"):
+        body["grants"][0]["valid_until"] = form
+        snapshot = read_dev1062_snapshot(body)
+        assert snapshot.has_grant(expires - timedelta(microseconds=1))
+        assert not snapshot.has_grant(expires)
+        contents.append(snapshot.evidence())
+    assert contents[0] == contents[1]
+
+
 def exchange_body(**overrides):
     body = {
         "schema_version": 2,

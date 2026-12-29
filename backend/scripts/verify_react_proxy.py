@@ -19,6 +19,7 @@ from portal_tls import untrusted_tls
 from verify_any641_runtime import docker
 
 MANIFEST = "/internal/v1/capability-manifest"
+INVALIDATION = "/internal/v1/access-invalidations"
 MANIFEST_QUERY = "?tenant_id=anytoolai&region=ru"
 MANIFEST_IN = "synthetic-proxy-in-" + "i" * 32
 MANIFEST_OUT = "synthetic-proxy-out-" + "o" * 32
@@ -192,6 +193,13 @@ def assert_manifest_upstream_failure(origin, identifier):
         )
         assert 500 <= response.status_code < 600
         check_manifest_response(response, "E05/E06 upstream unavailable")
+        refused = client.post(
+            INVALIDATION,
+            json={"private": PRIVATE_MARKER},
+            headers={"Authorization": f"Bearer {MANIFEST_IN}"},
+        )
+        assert 500 <= refused.status_code < 600
+        assert refused.headers["Cache-Control"] == "no-store"
         logs = container_logs(identifier)
         assert not any(marker.encode() in logs for marker in PRIVATE_VALUES)
 
@@ -265,6 +273,7 @@ def main():
         )
     calls = []
     manifest_calls = []
+    invalidation_calls = []
     cancel_started = threading.Event()
     cancelled = threading.Event()
 
@@ -288,6 +297,18 @@ def main():
             self.do_POST()
 
         def do_POST(self):
+            if self.path == INVALIDATION:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                invalidation_calls.append((body, self.headers))
+                if self.headers.get("Origin"):
+                    status = 403
+                elif self.headers.get_all("Authorization") != [f"Bearer {MANIFEST_IN}"]:
+                    status = 401
+                else:
+                    status = 503 if json.loads(body)["access_revision"] == 9 else 204
+                self.send_response(status)
+                self.end_headers()
+                return
             if urlsplit(self.path).path == MANIFEST:
                 manifest_calls.append((self.command, self.path, self.headers))
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -381,6 +402,50 @@ def main():
                 checks += verify_manifest_proxy(
                     client, origin, identifier, manifest_calls, args.image
                 )
+                for revision, extra, status in (
+                    (8, {}, 204),
+                    (8, {"Origin": "https://browser.example"}, 403),
+                    (8, {"Authorization": ""}, 401),
+                    (9, {}, 503),
+                ):
+                    payload = {
+                        "schema_version": 1,
+                        "tenant_id": "anytoolai",
+                        "region": "ru",
+                        "user_id": "a11aaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                        "access_revision": revision,
+                    }
+                    headers = {"Authorization": f"Bearer {MANIFEST_IN}", **extra}
+                    before = len(invalidation_calls)
+                    response = client.post(INVALIDATION, json=payload, headers=headers)
+                    assert response.status_code == status, "DEV-1062 C07 invalidation status"
+                    assert len(invalidation_calls) == before + 1
+                    body, received = invalidation_calls[-1]
+                    assert body == response.request.content
+                    assert received.get_all("Content-Type") == ["application/json"]
+                    for field in ("Origin", "Authorization"):
+                        assert received.get_all(field, []) == (
+                            [headers[field]] if headers.get(field) else []
+                        )
+                    assert "no-store" in response.headers["Cache-Control"]
+                    assert not any(
+                        key.startswith("access-control-allow-") for key in response.headers
+                    )
+                    assert status != 204 or not response.content
+                    checks += 1
+                before = len(invalidation_calls)
+                for method, path in (
+                    ("GET", INVALIDATION),
+                    ("PUT", INVALIDATION),
+                    ("POST", INVALIDATION + "/"),
+                    ("POST", "/internal/v1//access-invalidations"),
+                    ("POST", "/internal/v1/%61ccess-invalidations"),
+                    ("POST", "/internal/v1/unknown"),
+                ):
+                    response = client.request(method, path)
+                    expected = (404, 405) if path == INVALIDATION else (404,)
+                    assert response.status_code in expected, "DEV-1062 C08 exact path and method"
+                assert len(invalidation_calls) == before
                 assert not calls, "E07 unexpected forwarding outside the exact manifest path"
                 for path in [
                     "/",

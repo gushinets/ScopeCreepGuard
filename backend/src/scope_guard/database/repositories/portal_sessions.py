@@ -1,15 +1,17 @@
 """Server-side Portal login attempts, delegated owners, sessions and policy floors."""
 
+import json
 from datetime import datetime, timedelta
 from typing import Any, Self
 from uuid import UUID
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 from scope_guard.database.repositories.profiles import Profiles
 from scope_guard.database.unit_of_work import SqlAlchemyUnitOfWork
-from scope_guard.domain.auth.portal import PortalCredential
+from scope_guard.domain.auth.portal import PortalCredential, PortalUnavailable, VerifiedSession
 from scope_guard.domain.auth.portal import digest as digest
 
 ATTEMPT_TTL = timedelta(minutes=10)
@@ -223,6 +225,24 @@ class PortalSessions:
         session["credential"] = PortalCredential(session.pop("portal_token"))
         return session
 
+    async def lock_verified_session(self, verified: VerifiedSession) -> datetime | None:
+        # A concurrent logout or account switch must wait until admission ends.
+        return await self.session.scalar(
+            text(
+                "SELECT expires_at FROM portal_sessions WHERE session_hash=:hash "
+                "AND user_id=:owner AND consumer_id=:consumer AND tenant_id=:tenant "
+                "AND region=:region AND portal_user_id=:portal_user FOR SHARE"
+            ),
+            {
+                "hash": verified.session_hash,
+                "owner": verified.owner_id,
+                "consumer": verified.consumer_id,
+                "tenant": verified.identity.tenant_id,
+                "region": verified.identity.region,
+                "portal_user": verified.identity.user_id,
+            },
+        )
+
     async def close_session(self, session_hash: str) -> None:
         await self.session.execute(
             text("DELETE FROM portal_sessions WHERE session_hash=:hash"), {"hash": session_hash}
@@ -238,6 +258,16 @@ class PortalSessions:
             "revision": revision,
             "now": now,
         }
+        identity = (
+            await self.session.execute(
+                text(
+                    "SELECT portal_tenant_id,portal_region,portal_user_id "
+                    "FROM users WHERE id=:owner"
+                ),
+                parameters,
+            )
+        ).one()
+        await lock_portal_owner(self.session, consumer_id, *identity)
         select = text(
             "SELECT max_revision FROM portal_policy_revisions "
             "WHERE consumer_id=:consumer AND user_id=:owner FOR UPDATE"
@@ -307,3 +337,14 @@ class PortalUnitOfWork:
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
         await self.work.__aexit__(exc_type, exc, traceback)
+        if isinstance(exc, SQLAlchemyError):
+            raise PortalUnavailable() from None
+
+
+async def lock_portal_owner(
+    session: AsyncSession, consumer: str, tenant: str, region: str, portal_user: UUID
+) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": "portal-owner:" + json.dumps((consumer, tenant, region, str(portal_user)))},
+    )
