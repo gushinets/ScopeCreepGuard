@@ -277,6 +277,8 @@
     "authRequired": "Authentication is required.",
     "portalLoginInvalid": "This sign-in attempt is invalid or has expired. Start a new sign-in.",
     "portalUnavailable": "The sign-in service is temporarily unavailable. Please try again.",
+    "paidAccessRequired": "You need an active paid package to run this check.",
+    "paidAccessUnavailable": "We couldn't verify your paid access. Please try again later.",
     "projectNotFound": "Project not found.",
     "projectNameRequired": "Project name is required.",
     "scopeRequired": "Scope is required.",

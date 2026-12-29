@@ -46,6 +46,34 @@ function clickAction(action: string, label: string) {
   fireEvent.click(screen.getByRole('button', { name: label }))
 }
 
+it.each([
+  { status: 403, error: 'paidAccessRequired', resume: false },
+  { status: 503, error: 'paidAccessUnavailable', resume: true },
+  { status: 403, error: 'requestFailed', resume: true },
+] as const)('shows $error and only discards a confirmed paid denial on reopen', async ({ status, error, resume }) => {
+  const { fetcher, draft } = workflowFixture()
+  document.cookie = 'locale=en; Path=/'
+  const fallback = fetcher.getMockImplementation()!
+  const keys: string[] = []
+  fetcher.mockImplementation(async (input, init) => {
+    if (String(input) !== '/api/v2/drafts/d1/analyses') return fallback(input, init)
+    keys.push(JSON.parse(String(init?.body)).operationId)
+    if (keys.length === 1) return Response.json({ error: 'errors.' + error }, { status })
+    return Response.json({ applied: true, draft, analysisRun: draft.analysisRun })
+  })
+  const editor = await openEditor()
+  clickAction('analyses', en.check.checkScope)
+  expect((await screen.findByRole('alert')).textContent).toContain(en.errors[error])
+  editor.unmount()
+  await openEditor()
+  if (!resume) {
+    expect(keys).toHaveLength(1)
+    clickAction('analyses', en.check.checkScope)
+  }
+  await waitFor(() => expect(keys).toHaveLength(2))
+  expect(keys[0] === keys[1]).toBe(resume)
+})
+
 for (const [action, [label, failure]] of Object.entries(editorActions)) {
   it.each(['lost POST', 'unreadable storage', 'full storage'])('C01/C08 ' + action + ' recovers from %s', async fault => {
     const { fetcher, state, draft } = workflowFixture()

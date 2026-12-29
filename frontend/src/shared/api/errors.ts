@@ -46,6 +46,8 @@ export const ERROR_CODES = {
   authRequired: 'errors.authRequired',
   portalLoginInvalid: 'errors.portalLoginInvalid',
   portalUnavailable: 'errors.portalUnavailable',
+  paidAccessRequired: 'errors.paidAccessRequired',
+  paidAccessUnavailable: 'errors.paidAccessUnavailable',
   projectNotFound: 'errors.projectNotFound',
   projectNameRequired: 'errors.projectNameRequired',
   scopeRequired: 'errors.scopeRequired',

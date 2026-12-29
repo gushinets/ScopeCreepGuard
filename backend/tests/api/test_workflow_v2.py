@@ -25,6 +25,17 @@ def test_explicit_edit_contract_preserves_omission_and_clear_and_forbids_mixed_p
             SaveWorkingDraft.model_validate({**identity, **payload})
 
 
+def test_paid_access_errors_are_in_both_analysis_contracts():
+    schema = create_app(Settings(_env_file=None)).openapi()
+    codes = schema["components"]["schemas"]["ErrorCode"]["enum"]
+    assert {"errors.paidAccessRequired", "errors.paidAccessUnavailable"} <= set(codes)
+    for path in ("/api/analyze", "/api/v2/drafts/{identifier}/analyses"):
+        responses = schema["paths"][path]["post"]["responses"]
+        for status in ("403", "503"):
+            error = responses[status]["content"]["application/json"]["schema"]
+            assert error["$ref"] == "#/components/schemas/ErrorResponse"
+
+
 def test_v2_requires_authentication_and_retires_unsafe_legacy_routes():
     app = create_app(Settings(_env_file=None, workflow_v2=True))
     with TestClient(app) as client:

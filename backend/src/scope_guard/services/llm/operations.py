@@ -54,7 +54,7 @@ class LlmOperations[Work]:
         self.paid_access, self.paid_metered_operations = paid_access, paid_metered_operations
 
     @staticmethod
-    async def require_paid(check: AccessCheck[Work], work: Work) -> None:
+    async def require_access(check: AccessCheck[Work], work: Work) -> None:
         decision = await check(work)
         if decision is PaidAccessDecision.SESSION_ENDED:
             raise WorkflowError("authRequired", 401)
@@ -70,13 +70,17 @@ class LlmOperations[Work]:
         async with self.factory() as work:
             draft = await work.workflow.draft(owner, identifier)
         prior = await self.store.prior(owner, UUID(draft["projectId"]), command, request_hash)
+        access = self.paid_access if kind in self.paid_metered_operations else None
         if prior:
+            if access is not None:
+                async with self.factory() as work:
+                    await self.require_access(access.check_session, work)
             return pending(prior)
         check = None
         if kind in self.paid_metered_operations:
-            if self.paid_access is None:
+            if access is None:
                 raise WorkflowError("paidAccessUnavailable", 503)
-            check = await self.paid_access.observe()
+            check = await access.observe()
         # Offline detector initialization/calibration can be slow; never hold row locks.
         selection, locale = await self.select_language(owner, draft, kind, body)
         async with self.factory() as work:
@@ -85,11 +89,14 @@ class LlmOperations[Work]:
             draft = await work.workflow.draft(owner, identifier, lock=True)
             prior = await work.llm.prior(owner, UUID(project["id"]), command)
             if prior:
+                # Another session may have accepted the command while V3 was in flight.
+                if access is not None:
+                    await self.require_access(access.check_session, work)
                 if prior["request_hash"] != request_hash:
                     raise WorkflowError("operationMismatch", 409)
                 return pending(prior)
             if check is not None:
-                await self.require_paid(check, work)
+                await self.require_access(check, work)
             if project.get("archivedAt"):
                 raise WorkflowError("projectArchived", 409)
             if int(draft["revision"]) != expected(body):
@@ -169,7 +176,7 @@ class LlmOperations[Work]:
                         raise WorkflowError("draftConflict", 409)
                     await work.llm.attach_command(inflight, command, request_hash)
                     if check is not None:
-                        await self.require_paid(check, work)
+                        await self.require_access(check, work)
                     await work.commit()
                     return pending(inflight)
                 frozen["analysis"] = {
@@ -287,7 +294,7 @@ class LlmOperations[Work]:
                     owner, UUID(run["id"]), "failed", None, "provider_budget_unavailable"
                 )
             if check is not None:
-                await self.require_paid(check, work)
+                await self.require_access(check, work)
             await work.commit()
         return pending(row)
 

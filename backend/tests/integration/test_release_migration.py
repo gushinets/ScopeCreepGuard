@@ -21,11 +21,11 @@ from scope_guard.domain.llm.runtime import digest
 pytestmark = pytest.mark.integration
 
 
-def test_dev1062_a01_new_head_empty_and_populated(disposable_url, historical_commands):
+def test_dev1062_a01_new_head_empty_and_populated(
+    disposable_url, historical_commands, postgres_server
+):
     import asyncio
     from datetime import UTC, datetime
-
-    from integration.support import DisposablePostgres
 
     from scope_guard.database.repositories.portal_sessions import PortalSessions
     from scope_guard.database.session import Database
@@ -88,7 +88,7 @@ def test_dev1062_a01_new_head_empty_and_populated(disposable_url, historical_com
             await database.close()
 
     asyncio.run(verify_preserved_floors())
-    with DisposablePostgres() as server, server.database() as empty_url:
+    with postgres_server.database() as empty_url:
         fresh = create_engine(normalize_url(empty_url))
         try:
             with fresh.begin() as connection:

@@ -6,6 +6,7 @@ from scope_guard.domain.drafts.workflow import WorkflowError
 from scope_guard.services.drafts.workflow import WorkflowService
 from starlette.responses import Response
 
+from scope_guard_api.contracts import ErrorResponse
 from scope_guard_api.dependencies import current_owner, llm_operations_service, workflow_service
 from scope_guard_api.llm_response import admit_response, status_payload
 from scope_guard_api.schemas.workflow import (
@@ -41,6 +42,11 @@ from scope_guard_api.schemas.workflow import (
 router = APIRouter(prefix="/api/v2", tags=["persistent-workflow"])
 Owner = Annotated[dict[str, str], Depends(current_owner)]
 Service = Annotated[WorkflowService, Depends(workflow_service)]
+ADMISSION_RESPONSES: dict = {
+    202: {"model": PendingLlmOperation},
+    403: {"model": ErrorResponse},
+    503: {"model": ErrorResponse},
+}
 
 
 @router.get(
@@ -182,7 +188,7 @@ async def restore(
 
 @router.post(
     "/drafts/{identifier}/analyses",
-    responses={202: {"model": PendingLlmOperation}},
+    responses=ADMISSION_RESPONSES,
     response_model=AnalysisResponse,
     response_model_exclude_unset=True,
 )
@@ -200,7 +206,7 @@ async def run(identifier: UUID, owner: Owner, service: Service):
 
 @router.post(
     "/drafts/{identifier}/agreement",
-    responses={202: {"model": PendingLlmOperation}},
+    responses=ADMISSION_RESPONSES,
     response_model=DraftResponse,
     response_model_exclude_unset=True,
 )
@@ -212,7 +218,7 @@ async def prepare_agreement(
 
 @router.post(
     "/drafts/{identifier}/estimate",
-    responses={202: {"model": PendingLlmOperation}},
+    responses=ADMISSION_RESPONSES,
     response_model=AnalysisResponse,
     response_model_exclude_unset=True,
 )
@@ -236,7 +242,7 @@ async def apply(identifier: UUID, owner: Owner, service: Service):
 
 @router.post(
     "/drafts/{identifier}/regenerate",
-    responses={202: {"model": PendingLlmOperation}},
+    responses=ADMISSION_RESPONSES,
     response_model=DraftResponse,
     response_model_exclude_unset=True,
 )
@@ -251,7 +257,7 @@ async def regenerate(
 
 @router.post(
     "/drafts/{identifier}/translate",
-    responses={202: {"model": PendingLlmOperation}},
+    responses=ADMISSION_RESPONSES,
     response_model=DraftResponse,
     response_model_exclude_unset=True,
 )
