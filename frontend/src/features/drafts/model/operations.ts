@@ -4,7 +4,7 @@ import { sessionEpoch } from '@/shared/api/session-epoch'
 import { WorkflowApiError } from './workflow-client'
 
 // Recovery and manual submission share one request even if the workspace remounts.
-const inFlight = new Map<string, { requests: Map<number, Promise<unknown>>; uncertain: boolean }>()
+const inFlight = new Map<string, { requests: Map<number, Promise<unknown>>; restored: boolean; uncertain: boolean }>()
 
 /** Keeps an uncertain request's key and parameters together until acknowledgement. */
 export class WorkflowOperations {
@@ -21,16 +21,17 @@ export class WorkflowOperations {
       return new Map<string, Record<string, unknown>>(entries)
     } catch { throw new WorkflowApiError(ERROR_CODES.requestFailed, 0) }
   }
-  private acknowledge(key: string | null, signature: string, operationId: unknown) {
+  private settle(key: string | null, signature: string, operationId: unknown, outcome: 'clear' | 'manual') {
     if (key && key !== this.storageKey()) return
     try {
       const entries = key ? this.load(key) : this.pending
       if (entries.get(signature)?.operationId !== operationId) return
-      entries.delete(signature)
+      // The signature includes the exact parameters required to reuse this key.
+      if (outcome === 'manual') entries.set(signature, { operationId, manualOnly: true })
+      else entries.delete(signature)
       if (key) tabStorage.set(key, JSON.stringify([...entries]))
     } catch {
-      // Keep the confirmed server outcome. A later replay can retrieve it again.
-      console.warn('Workflow command acknowledgement could not be removed from tab storage')
+      console.warn('Workflow command outcome could not be saved to tab storage')
     }
   }
   async resume<T>(prefix: string): Promise<T[]> {
@@ -39,7 +40,7 @@ export class WorkflowOperations {
     const results = await Promise.allSettled([...this.load(key)].map(async ([signature, body]) => {
       const [method, path] = JSON.parse(signature)
       return method === 'POST' && typeof path === 'string' && this.durable(path) &&
-        path.startsWith(prefix) && typeof body?.operationId === 'string'
+        path.startsWith(prefix) && typeof body?.operationId === 'string' && !body.manualOnly
         ? [await this.dispatch<T>(path, body, method, key, signature)] : []
     }))
     return results.flatMap(result => result.status === 'fulfilled' ? result.value : [])
@@ -49,23 +50,26 @@ export class WorkflowOperations {
     const signature = JSON.stringify([method, path, parameters])
     const key = method === 'POST' && this.durable(path) ? this.storageKey() : null
     const entries = key ? this.load(key) : this.pending
-    let body = entries.get(signature)
-    if (!body) {
-      body = { ...structuredClone(parameters), operationId: crypto.randomUUID() }
+    const saved = entries.get(signature)
+    let body = saved
+    if (!body || body.manualOnly) {
+      body = { ...structuredClone(parameters), operationId: saved?.operationId ?? crypto.randomUUID() }
       entries.set(signature, body)
       if (key) {
         try { tabStorage.set(key, JSON.stringify([...entries])) }
         catch { throw new WorkflowApiError(ERROR_CODES.requestFailed, 0) }
       }
     }
-    return this.dispatch<T>(path, body, method, key, signature)
+    return this.dispatch<T>(path, body, method, key, signature, Boolean(saved))
   }
 
-  private async dispatch<T>(path: string, body: Record<string, unknown>, method: string, key: string | null, signature: string): Promise<T> {
+  private async dispatch<T>(
+    path: string, body: Record<string, unknown>, method: string, key: string | null, signature: string, restored = true,
+  ): Promise<T> {
     const epoch = sessionEpoch.current()
     const id = key && JSON.stringify([key, signature, body.operationId])
     const command = id
-      ? inFlight.get(id) ?? { requests: new Map<number, Promise<unknown>>(), uncertain: false }
+      ? inFlight.get(id) ?? { requests: new Map<number, Promise<unknown>>(), restored, uncertain: false }
       : null
     const active = command?.requests.get(epoch)
     if (active) return active as Promise<T>
@@ -76,7 +80,7 @@ export class WorkflowOperations {
         inFlight.set(id, command)
       }
       const result = await request
-      this.acknowledge(key, signature, body.operationId)
+      this.settle(key, signature, body.operationId, 'clear')
       return result as T
     } catch (error) {
       const { status, terminal, code } = (error ?? {}) as Partial<WorkflowApiError>
@@ -85,8 +89,11 @@ export class WorkflowOperations {
       // Another sign-in may have submitted the same key and lost the response.
       if (command && !rejected && !terminal) command.uncertain = true
       const unresolved = command && (command.uncertain || command.requests.size > 1)
-      if (terminal || (rejected && !unresolved)) {
-        this.acknowledge(key, signature, body.operationId)
+      if (denied && command?.restored && !terminal) {
+        // The pre-reload POST may still be admitted. Require a click to retry that same key.
+        this.settle(key, signature, body.operationId, 'manual')
+      } else if (terminal || (rejected && !unresolved)) {
+        this.settle(key, signature, body.operationId, 'clear')
       }
       throw error
     } finally {

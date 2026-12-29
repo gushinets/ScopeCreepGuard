@@ -87,6 +87,48 @@ it.each([
   expect(new Set(bodies).size).toBe(1)
 })
 
+it('keeps the original key when both recovery and a manual retry are denied after a page reload', async () => {
+  let disconnect!: () => void
+  const pending = new Promise<Response>((_, reject) => { disconnect = () => reject(new Error('Response lost')) })
+  const denied = () => Response.json({ error: 'errors.paidAccessRequired' }, { status: 403 })
+  const provider = vi.fn()
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(denied())
+    .mockResolvedValueOnce(denied())
+    .mockResolvedValueOnce(Response.json({ applied: true }))
+  vi.stubGlobal('fetch', provider)
+  const path = 'drafts/d1/analyses'
+  const parameters = { expectedRevision: '3', locale: 'en' }
+  const original = new WorkflowOperations(workflowApi, 'owner').run(path, parameters)
+
+  // A reload drops the in-flight requests but keeps the tab's command ledger.
+  vi.resetModules()
+  const { WorkflowOperations: Reloaded } = await import('./operations')
+  const reopened = new Reloaded(workflowApi, 'owner')
+  expect(await reopened.resume('drafts/d1/')).toEqual([])
+  disconnect()
+  await expect(original).rejects.toMatchObject({ status: 0 })
+  expect(await reopened.resume('drafts/d1/')).toEqual([])
+  expect(provider).toHaveBeenCalledTimes(2)
+  await expect(reopened.run(path, parameters)).rejects.toMatchObject({ status: 403 })
+  await expect(reopened.run(path, parameters)).resolves.toEqual({ applied: true })
+  expect(await reopened.resume('drafts/d1/')).toEqual([])
+  expect(provider).toHaveBeenCalledTimes(4)
+  expect(new Set(provider.mock.calls.map(([, init]) => init.body)).size).toBe(1)
+})
+
+it('stops recovering a saved command when the server confirms a draft conflict', async () => {
+  const provider = vi.fn()
+    .mockRejectedValueOnce(new Error('Response lost'))
+    .mockResolvedValueOnce(Response.json({ error: 'errors.draftConflict' }, { status: 409 }))
+  vi.stubGlobal('fetch', provider)
+  const commands = new WorkflowOperations(workflowApi, 'owner')
+  await expect(commands.run('drafts/d1/analyses', { expectedRevision: '3' })).rejects.toMatchObject({ status: 0 })
+  expect(await commands.resume('drafts/d1/')).toEqual([])
+  expect(await commands.resume('drafts/d1/')).toEqual([])
+  expect(provider).toHaveBeenCalledTimes(2)
+})
+
 it.each([401, 403, 408, 429, 503, 200, 502])('C04 handles acknowledgement status %s through a reload', async status => {
   const body: Record<string, unknown> = { expectedRevision: '3' }
   const path = 'drafts/d1/agreement'

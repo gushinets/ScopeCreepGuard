@@ -75,7 +75,7 @@ it.each([
 })
 
 it.each(['denied', 'lost'])('shares a pending recovery with a manual check when the response is %s', async outcome => {
-  const { fetcher } = workflowFixture()
+  const { fetcher, draft } = workflowFixture()
   document.cookie = 'locale=en; Path=/'
   const parameters = { expectedRevision: '3', locale: 'en', documentLanguage: 'es' }
   const signature = JSON.stringify(['POST', 'drafts/d1/analyses', parameters])
@@ -95,7 +95,8 @@ it.each(['denied', 'lost'])('shares a pending recovery with a manual check when 
       if (outcome === 'lost') throw new TypeError('Response lost')
       return Response.json({ error: 'errors.paidAccessRequired' }, { status: 403 })
     }
-    return fallback(input, init)
+    draft.revision = '4'
+    return Response.json({ applied: true, draft, analysisRun: draft.analysisRun })
   })
   const editor = await openEditor()
   expect(posts).toEqual([command])
@@ -108,7 +109,13 @@ it.each(['denied', 'lost'])('shares a pending recovery with a manual check when 
   )
   editor.unmount()
   await openEditor()
-  expect(posts).toEqual(outcome === 'lost' ? [command, command] : [command])
+  if (outcome === 'denied') {
+    expect(posts).toEqual([command])
+    clickAction('analyses', en.check.checkScope)
+  }
+  await waitFor(() => expect(posts).toEqual([command, command]))
+  await waitFor(() => expect(sessionStorage.getItem(ledger)).toBe('[]'))
+  expect(screen.queryByRole('alert')).toBeNull()
 })
 
 for (const [action, [label, failure]] of Object.entries(editorActions)) {
