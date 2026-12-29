@@ -63,8 +63,9 @@ export class WorkflowOperations {
       this.acknowledge(key, signature, body.operationId)
       return result as T
     } catch (error) {
-      const status = (error as { status?: number }).status
-      if ((error as { terminal?: boolean }).terminal || status && status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)) {
+      const { status, terminal, code } = error as Partial<WorkflowApiError>
+      const denied = status === 403 && code === ERROR_CODES.paidAccessRequired
+      if (terminal || denied || status && status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)) {
         this.acknowledge(key, signature, body.operationId)
       }
       throw error

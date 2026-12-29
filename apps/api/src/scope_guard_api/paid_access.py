@@ -24,6 +24,18 @@ class PortalPaidAccess:
     ) -> None:
         self.work, self.portal, self.verified, self.clock = work, portal, verified, clock
 
+    async def check_session(self, work: WorkflowUnitOfWork) -> PaidAccessDecision:
+        verified = self.verified
+        if verified is None:
+            return PaidAccessDecision.SESSION_ENDED
+        try:
+            expires_at = await PortalSessions(work.work.session).lock_verified_session(verified)
+        except SQLAlchemyError:
+            return PaidAccessDecision.UNAVAILABLE
+        if expires_at is None or self.clock() >= min(verified.expires_at, expires_at):
+            return PaidAccessDecision.SESSION_ENDED
+        return PaidAccessDecision.ALLOWED
+
     async def observe(self) -> AccessCheck[WorkflowUnitOfWork]:
         snapshot, evidence = await self._observe()
 
@@ -31,20 +43,17 @@ class PortalPaidAccess:
             verified = self.verified
             if verified is None:
                 return PaidAccessDecision.SESSION_ENDED
-            session = work.work.session
-            revisions = PortalAccessRevisions.for_session(session, verified)
+            revisions = PortalAccessRevisions.for_session(work.work.session, verified)
             try:
                 await revisions.lock()
-                expires_at = await PortalSessions(session).lock_verified_session(verified)
-                if expires_at is None:
-                    return PaidAccessDecision.SESSION_ENDED
                 policy_current = await revisions.policy_is_current(verified)
                 recorded = await revisions.read()
             except SQLAlchemyError:
                 return PaidAccessDecision.UNAVAILABLE
+            session = await self.check_session(work)
+            if session is not PaidAccessDecision.ALLOWED:
+                return session
             now = self.clock()
-            if now >= min(verified.expires_at, expires_at):
-                return PaidAccessDecision.SESSION_ENDED
             if (
                 snapshot is None
                 or not policy_current

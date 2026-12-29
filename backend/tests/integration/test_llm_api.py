@@ -156,10 +156,13 @@ def test_dev1062_d02_d06_replay_and_account_boundary(disposable_url):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("conflict", [False, True])
-def test_dev1062_e09_concurrent_repeat_after_empty_snapshot(disposable_url, conflict):
+@pytest.mark.parametrize("race", ["repeat", "conflict", "logout", "switch", "reopen", "expired"])
+def test_dev1062_e09_concurrent_repeat_after_empty_snapshot(disposable_url, race):
     from integration.support import prepare_alembic
     from portal_stand import paid_stand, snapshot_body
+
+    from scope_guard.domain.auth.portal import digest as session_digest
+    from scope_guard.integrations.llm.detection import select
 
     prepare_alembic(disposable_url, target="head")
 
@@ -177,21 +180,52 @@ def test_dev1062_e09_concurrent_repeat_after_empty_snapshot(disposable_url, conf
                 return httpx.Response(200, json=stand.snapshot)
 
             stand.snapshot_handler = answer
-            command = stand.command | ({"locale": "ru"} if conflict else {})
-            async with asyncio.timeout(5):
-                delayed = asyncio.create_task(client.post(stand.admit_path, json=command))
+            # Keep cold language model initialization outside the delayed GET's deadline.
+            select(stand.legacy_command["request"], stand.command["locale"])
+            command = stand.command | ({"locale": "ru"} if race == "conflict" else {})
+            async with stand.browser() as other, asyncio.timeout(5):
+                assert (await stand.login(other, stand.account)).status_code == 200
+                delayed = asyncio.create_task(other.post(stand.admit_path, json=command))
                 try:
                     await arrived.wait()
                     original = await client.post(stand.admit_path, json=stand.command)
                     assert original.status_code == 202
+                    if race == "logout":
+                        assert (await other.post("/api/auth/logout")).status_code == 200
+                    elif race in ("switch", "reopen"):
+                        account = stand.double.account() if race == "switch" else stand.account
+                        assert (await stand.login(other, account)).status_code == 200
+                    elif race == "expired":
+                        await stand.execute(
+                            "UPDATE portal_sessions SET expires_at=created_at+interval '1 second' "
+                            "WHERE session_hash=:hash",
+                            {"hash": session_digest(other.cookies["scg_session"])},
+                        )
+                        stand.clock.advance(1)
+                    if race not in ("repeat", "conflict"):
+                        await stand.execute(
+                            "UPDATE llm_operations SET status='succeeded', finished_at=now(), "
+                            "result=CAST(:result AS jsonb) WHERE id=:id",
+                            {
+                                "result": json.dumps({"applied": True}),
+                                "id": UUID(original.json()["operationId"]),
+                            },
+                        )
                 finally:
                     release.set()
                 replay = await delayed
-            assert replay.status_code == (409 if conflict else 202)
-            if conflict:
+            if race == "conflict":
+                assert replay.status_code == 409
                 assert replay.json()["error"] == "errors.operationMismatch"
-            else:
+            elif race == "repeat":
+                assert replay.status_code == 202
                 assert replay.json() == original.json()
+            else:
+                assert replay.status_code == 401
+                assert replay.json() == {"error": "errors.authRequired"}
+                assert "set-cookie" not in replay.headers
+                accepted = await client.post(stand.admit_path, json=stand.command)
+                assert accepted.status_code == 200 and accepted.json() == {"applied": True}
             assert (
                 await stand.scalar("SELECT max_access_revision FROM portal_access_revisions") == 8
             )

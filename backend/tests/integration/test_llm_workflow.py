@@ -27,7 +27,47 @@ from scope_guard.services.llm.operations import LlmOperations
 pytestmark = pytest.mark.integration
 
 
-def test_dev1062_d04_d05_paid_and_trial_are_independent_without_usage(disposable_url):
+def test_dev1062_repeat_login_during_paid_admission(disposable_url, monkeypatch):
+    from integration.support import prepare_alembic
+    from portal_stand import paid_stand
+
+    from scope_guard.database.repositories.workflow import WorkflowSQLRepository
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client), stand.browser() as other:
+            project = WorkflowSQLRepository.project
+            locked, release = asyncio.Event(), asyncio.Event()
+
+            async def hold_profile(self, owner, identifier, *, lock=False):
+                result = await project(self, owner, identifier, lock=lock)
+                if lock:
+                    locked.set()
+                    await release.wait()
+                return result
+
+            monkeypatch.setattr(WorkflowSQLRepository, "project", hold_profile)
+            async with asyncio.timeout(10):
+                admission = asyncio.create_task(client.post(stand.admit_path, json=stand.command))
+                try:
+                    await locked.wait()
+                    login = asyncio.create_task(stand.login(other, stand.account))
+                    while not await stand.scalar(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE "
+                        "datname=current_database() AND wait_event_type='Lock')"
+                    ):
+                        pass
+                finally:
+                    release.set()
+                admitted, signed = await asyncio.gather(admission, login)
+            assert admitted.status_code == 202
+            assert signed.status_code == 200 and signed.json()["user"]["id"] == stand.owner
+
+    asyncio.run(exercise())
+
+
+def test_dev1062_d04_d05_guest_and_client_trial_flag_do_not_grant_paid_access(disposable_url):
     from datetime import UTC, datetime
 
     from integration.support import prepare_alembic

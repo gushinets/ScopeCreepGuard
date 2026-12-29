@@ -188,17 +188,22 @@ def test_dev1062_e01_e03_e07_late_read(disposable_url, race):
                             )
                             == 8
                         )
-                    else:
+                    elif race == "logout":
                         assert (await client.post("/api/auth/logout")).status_code == 200
-                        if race in ("switch", "reopen"):
-                            account = stand.double.account() if race == "switch" else stand.account
-                            assert (await stand.login(client, account)).status_code == 200
+                    else:
+                        previous = client.cookies["scg_session"]
+                        account = stand.double.account() if race == "switch" else stand.account
+                        assert (await stand.login(client, account)).status_code == 200
+                        replacement = client.cookies["scg_session"]
+                        assert replacement != previous
                 finally:
                     release.set()
                 refused = await late
             expected = 503 if race in ("empty", "empty_expired", "invalidate") else 401
             assert refused.status_code == expected
             assert "set-cookie" not in refused.headers
+            if race in ("switch", "reopen"):
+                assert client.cookies["scg_session"] == replacement
             assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
             assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 0
             if race == "switch":

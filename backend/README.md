@@ -157,6 +157,10 @@ snapshot, stale revisions or failure to persist the observation receives 503
 quantity is the purchased amount. Accepted operation retries and status reads
 remain available to the verified owner after paid access ends.
 
+SCG has no server-side trial entitlement yet. Tests cover guest requests and
+reject a client-supplied `trial` flag. Whether an active trial survives paid
+access revocation or a Portal outage remains unverified until SCG supports trials.
+
 Run these checks from the SCG root with a local Portal checkout, OpenSSL for
 the TLS fixtures and disposable test infrastructure. Initialize both
 repositories' locked Python environments first. Run Portal's

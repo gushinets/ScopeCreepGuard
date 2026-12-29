@@ -16,4 +16,6 @@ type AccessCheck[Work] = Callable[[Work], Awaitable[PaidAccessDecision]]
 
 
 class PaidAccessPort[Work](Protocol):
+    async def check_session(self, work: Work) -> PaidAccessDecision: ...
+
     async def observe(self) -> AccessCheck[Work]: ...

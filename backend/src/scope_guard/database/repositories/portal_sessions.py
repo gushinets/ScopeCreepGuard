@@ -45,6 +45,10 @@ class PortalOwners:
         existing = await self.find(tenant_id, region, portal_user_id)
         if existing is None:
             raise PortalOwnerMissing()
+        # Match admission's profile → Portal owner order before recording the policy floor.
+        await self.session.execute(
+            text("SELECT id FROM profiles WHERE user_id=:owner FOR UPDATE"), {"owner": existing}
+        )
         return existing, False
 
     async def find(self, tenant_id: str, region: str, portal_user_id: UUID) -> UUID | None:

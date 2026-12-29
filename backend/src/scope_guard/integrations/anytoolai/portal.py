@@ -1,6 +1,7 @@
 """Adapt the Payment Portal SDK to Scope's server-side authentication port."""
 
 import asyncio
+import logging
 import re
 import ssl
 from collections.abc import Awaitable, Callable
@@ -27,8 +28,13 @@ from scope_guard.integrations.anytoolai.access import AccessSnapshot, parse_snap
 _TOKEN = re.compile(r"(?=.{43,512}\Z)[A-Za-z0-9._~+/-]+=*")
 _RETRY_AFTER = re.compile(r"[1-9][0-9]{0,5}")
 _retry_after: ContextVar[int | None] = ContextVar("portal_retry_after", default=None)
+_snapshot_io = ContextVar("portal_snapshot_io", default=False)
 MAX_SNAPSHOT_BYTES = 256 * 1024
 SNAPSHOT_ATTEMPTS = 3
+
+
+def _allow_diagnostic(record: logging.LogRecord) -> bool:
+    return not _snapshot_io.get()
 
 
 def _retry_delay(value: str, now: datetime) -> float:
@@ -120,6 +126,9 @@ class PortalClient:
         self._service_key = service_key
         self._consumer_id = consumer_id
         self._snapshot_timeout = introspect_timeout
+        # V3 uses the transport directly, outside the SDK's task-local log protection.
+        for name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2"):
+            logging.getLogger(name).addFilter(_allow_diagnostic)
         self._sdk = sdk.PortalClient(
             api_url=api_url,
             authorize_url=authorize_url,
@@ -157,11 +166,11 @@ class PortalClient:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._snapshot_timeout
         for attempt in range(SNAPSHOT_ATTEMPTS):
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
             # Give a stalled first attempt room for a retry inside the total deadline.
-            timeout = min(self._snapshot_timeout / 2, remaining)
+            attempt_deadline = deadline - self._snapshot_timeout / 2 if attempt == 0 else deadline
+            timeout = attempt_deadline - loop.time()
+            if timeout <= 0:
+                break
             request = httpx.Request(
                 "GET",
                 f"{self._api_url}/internal/v1/access-snapshots/{owner.user_id}",
@@ -175,8 +184,9 @@ class PortalClient:
                 },
             )
             delay = 0.05 * (attempt + 1)
+            token = _snapshot_io.set(True)
             try:
-                async with asyncio.timeout(timeout):
+                async with asyncio.timeout_at(attempt_deadline):
                     response = await self._transport.handle_async_request(request)
                     try:
                         if response.status_code == 200:
@@ -192,6 +202,8 @@ class PortalClient:
             except (httpx.TransportError, TimeoutError) as error:
                 if _tls_verification_failed(error):
                     raise PortalUnavailable() from None
+            finally:
+                _snapshot_io.reset(token)
             if attempt + 1 == SNAPSHOT_ATTEMPTS or loop.time() + delay >= deadline:
                 break
             await asyncio.sleep(delay)

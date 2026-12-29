@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import ssl
 from contextlib import aclosing
 from datetime import datetime
@@ -53,6 +54,41 @@ def test_dev1062_b02_snapshot_transport_privacy(monkeypatch, caplog, kind):
     assert len(reads) < 100
 
 
+def test_dev1062_b02_snapshot_headers_are_private_at_debug(monkeypatch, caplog):
+    from portal_stand import START
+
+    from scope_guard.domain.auth.portal import PortalUnavailable, VerifiedOwner
+
+    owner = VerifiedOwner("anytoolai", "ru", UUID(V2["user_id"]), 2, START)
+    caplog.set_level(logging.DEBUG, logger="httpcore.http11")
+    logger = logging.getLogger("httpcore.http11")
+
+    async def redirect(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        logger.debug("unrelated task")
+        writer.write(
+            b"HTTP/1.1 307 Temporary Redirect\r\n"
+            + f"Location: /private-header-marker/{owner.user_id}\r\n".encode()
+            + b"Content-Length: 0\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+
+    async def exercise():
+        async with await asyncio.start_server(redirect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            config = settings(monkeypatch, overrides={"api_url": f"http://127.0.0.1:{port}"}).portal
+            async with aclosing(portal_client(config)) as portal:
+                with pytest.raises(PortalUnavailable):
+                    await portal.access_snapshot(owner, lambda: START)
+                logger.debug("after request")
+
+    asyncio.run(exercise())
+    assert "unrelated task" in caplog.text and "after request" in caplog.text
+    for marker in (str(owner.user_id), "private-header-marker", OUT):
+        assert marker not in caplog.text
+
+
 @pytest.mark.parametrize("transient", [429, 503, "timeout", "too_late", "persistent"])
 def test_dev1062_b01_b03_get_and_bounded_retry(monkeypatch, transient):
     from portal_stand import START, Clock, snapshot_body
@@ -97,6 +133,9 @@ def test_dev1062_b01_b03_get_and_bounded_retry(monkeypatch, transient):
     assert clock() - timestamps[0] < config.introspect_timeout
     if transient == 429:
         assert 1 <= timestamps[1] - timestamps[0] < config.introspect_timeout
+    if transient == 503:
+        remaining = config.introspect_timeout - (timestamps[1] - timestamps[0])
+        assert requests[1].extensions["timeout"]["read"] == pytest.approx(remaining)
     for request in requests:
         assert str(request.url).startswith(config.api_url + "/internal/")
         assert request.method == "GET"
