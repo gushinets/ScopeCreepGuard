@@ -27,6 +27,213 @@ from scope_guard.services.llm.operations import LlmOperations
 pytestmark = pytest.mark.integration
 
 
+def test_dev1062_d04_d05_paid_and_trial_are_independent_without_usage(disposable_url):
+    from datetime import UTC, datetime
+
+    from integration.support import prepare_alembic
+    from portal_stand import (
+        INBOUND,
+        INVALIDATION_PATH,
+        invalidation_body,
+        paid_stand,
+        snapshot_body,
+    )
+    from scope_guard_api.paid_access import PortalPaidAccess
+
+    from scope_guard.database.repositories.portal_sessions import PortalUnitOfWork
+    from scope_guard.services.auth.use_cases import AuthService
+    from scope_guard.services.llm.access import PaidAccessDecision
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            async with stand.browser() as guest:
+                assert (await guest.post(stand.admit_path, json=stand.command)).status_code == 401
+            stand.snapshot = snapshot_body(stand.account.user_id, revision=0, empty=True)
+            assert (
+                await client.post(stand.admit_path, json=stand.command | {"trial": True})
+            ).status_code == 400
+            assert (await client.post(stand.admit_path, json=stand.command)).status_code == 403
+            stand.snapshot = snapshot_body(stand.account.user_id)
+            factory = stand.app.state.database.new_uow
+            portal = stand.app.state.portal
+
+            def clock():
+                return datetime.fromtimestamp(stand.clock(), UTC)
+
+            service = AuthService(
+                lambda: PortalUnitOfWork(factory()), portal, "scope-creep-guard", clock
+            )
+            verified = await service.verified_session(client.cookies["scg_session"])
+            access = PortalPaidAccess(factory, portal, verified, clock)
+            for _ in range(2):
+                check = await access.observe()
+                async with WorkflowUnitOfWork(factory()) as work:
+                    assert await check(work) is PaidAccessDecision.ALLOWED
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
+            accepted = await client.post(stand.admit_path, json=stand.command)
+            assert accepted.status_code == 202
+            replay = await client.post(stand.admit_path, json=stand.command)
+            assert replay.status_code == 202 and replay.json() == accepted.json()
+            assert (await client.get(accepted.json()["statusUrl"])).status_code == 200
+            assert (
+                await client.post(
+                    INVALIDATION_PATH,
+                    json=invalidation_body(stand.account.user_id),
+                    headers={"Authorization": f"Bearer {INBOUND}"},
+                )
+            ).status_code == 204
+            check = await access.observe()
+            async with WorkflowUnitOfWork(factory()) as work:
+                assert await check(work) is PaidAccessDecision.UNAVAILABLE
+            assert stand.snapshot["allowances"][0]["quantity"] == 1
+            stand.double.assert_server_side()
+            assert all(request.method == "GET" for request in stand.snapshot_requests)
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+            assert await stand.scalar("SELECT count(*) FROM provider_calls") == 0
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "race,after_read",
+    [("policy", False), ("invalidate", False)]
+    + [(limit, after) for limit in ("session", "snapshot", "grant") for after in (False, True)],
+)
+def test_dev1062_e06_rechecks_at_commit(disposable_url, monkeypatch, race, after_read):
+    from integration.support import prepare_alembic
+    from portal_stand import (
+        INBOUND,
+        INVALIDATION_PATH,
+        invalidation_body,
+        paid_stand,
+    )
+
+    from scope_guard.database.repositories.portal_access import PortalAccessRevisions
+
+    prepare_alembic(disposable_url, target="head")
+    original = LlmOperations.select_language
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            assigned_deadline = {"session": 1800, "snapshot": 240, "grant": 2}.get(race)
+            lock_held = asyncio.Event()
+            if race == "grant":
+                stand.snapshot["grants"][0]["valid_until"] = "2026-12-21T12:00:02Z"
+
+            async def change(*args, **kwargs):
+                if race == "invalidate":
+                    async with stand.browser() as service:
+                        assert (
+                            await service.post(
+                                INVALIDATION_PATH,
+                                json=invalidation_body(stand.account.user_id),
+                                headers={"Authorization": f"Bearer {INBOUND}"},
+                            )
+                        ).status_code == 204
+                elif race == "policy":
+                    async with stand.browser() as other:
+                        stand.account.revision = 3
+                        assert (await stand.login(other, stand.account)).status_code == 200
+                else:
+                    if after_read:
+                        # Delay INSERT after the first decision, before the final expiry check.
+                        await blocker.session.execute(
+                            text("LOCK TABLE analysis_runs IN SHARE MODE")
+                        )
+                    else:
+                        await stand_changed_revision.lock()
+                    lock_held.set()
+                return await original(*args, **kwargs)
+
+            async with stand.app.state.database.new_uow() as blocker:
+                stand_changed_revision = PortalAccessRevisions(
+                    blocker.session, "scope-creep-guard", "anytoolai", "ru", stand.account.user_id
+                )
+                monkeypatch.setattr(LlmOperations, "select_language", change)
+                if assigned_deadline is None:
+                    response = await client.post(stand.admit_path, json=stand.command)
+                else:
+                    async with asyncio.timeout(10):
+                        admission = asyncio.create_task(
+                            client.post(stand.admit_path, json=stand.command)
+                        )
+                        try:
+                            await lock_held.wait()
+                            while not await stand.scalar(
+                                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype=:kind "
+                                "AND database=(SELECT oid FROM pg_database "
+                                "WHERE datname=current_database()) AND NOT granted)",
+                                {"kind": "relation" if after_read else "advisory"},
+                            ):
+                                pass
+                            stand.clock.advance(assigned_deadline)
+                        finally:
+                            await blocker.commit()
+                        response = await admission
+            assert response.status_code == {"session": 401, "grant": 403}.get(race, 503)
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
+            assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 0
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("phase", ["policy", "snapshot", "operation"])
+def test_dev1062_e08_failed_write(disposable_url, phase):
+    from integration.support import prepare_alembic
+    from portal_stand import paid_stand, snapshot_body
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            assert (await client.post(stand.admit_path, json=stand.command)).status_code == 202
+            stand.snapshot = snapshot_body(stand.account.user_id, revision=8)
+            table = {
+                "policy": "portal_policy_revisions",
+                "snapshot": "portal_access_revisions",
+                "operation": "llm_operations",
+            }[phase]
+            if phase == "policy":
+                stand.account.revision = 3
+                stand.snapshot["consumer_policy_revision"] = 3
+            await stand.execute(f"""
+                CREATE FUNCTION reject_dev1062_commit() RETURNS trigger LANGUAGE plpgsql
+                AS $$ BEGIN RAISE EXCEPTION 'synthetic rollback'; END $$;
+                CREATE CONSTRAINT TRIGGER reject_dev1062_commit AFTER INSERT OR UPDATE ON {table}
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_dev1062_commit()
+            """)
+            failed = await client.post(
+                stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+            )
+            assert failed.status_code >= 500 if phase == "operation" else failed.status_code == 503
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+            assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 1
+            assert await stand.scalar("SELECT max_revision FROM portal_policy_revisions") == 2
+            assert await stand.scalar(
+                "SELECT max_access_revision FROM portal_access_revisions"
+            ) == (8 if phase == "operation" else 7)
+            assert await stand.scalar(
+                "SELECT observed_access_revision FROM portal_access_revisions "
+                "WHERE observed_policy_revision=2 AND evidence IS NOT NULL"
+            ) == (8 if phase == "operation" else 7)
+            if phase == "operation":
+                await stand.execute(f"DROP TRIGGER reject_dev1062_commit ON {table}")
+                await stand.execute("DROP FUNCTION reject_dev1062_commit()")
+            portal_user = stand.account.user_id
+        if phase == "operation":
+            async with paid_stand(disposable_url, portal_user_id=portal_user) as (
+                restarted,
+                browser,
+            ):
+                response = await browser.post(restarted.admit_path, json=restarted.command)
+                assert response.status_code == 503
+                assert await restarted.scalar("SELECT count(*) FROM llm_operations") == 1
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("action", ["analyses", "estimate"])
 def test_a10_admission_rollback_leaves_no_durable_work(llm_http, monkeypatch, action):
     test = llm_http

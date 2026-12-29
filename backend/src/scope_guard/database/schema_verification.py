@@ -264,6 +264,7 @@ PORTAL_REVISION = "0012_portal_sessions"
 PORTAL_TABLES = ("portal_login_attempts", "portal_sessions", "portal_policy_revisions")
 LLM_ALIAS_REVISION = "0013_llm_command_aliases"
 LLM_COMMAND_REVISION = "0014_llm_command_keys"
+PORTAL_ACCESS_REVISION = "0015_portal_access"
 
 PROFILE_TABLES = TABLES + (
     "draft_revisions",
@@ -322,6 +323,7 @@ def verify_profile_schema(
     password_recovery=False,
     portal_sessions=False,
     command_revision=None,
+    portal_access=False,
 ) -> None:
     verify_managed_schema(connection)
     expected = json.loads(
@@ -351,6 +353,11 @@ def verify_profile_schema(
         expected["tables"].update(commands["tables"])
         expected["functions"].extend(commands["functions"])
         expected["functions"].sort(key=lambda function: function["name"])
+    if portal_access:
+        catalog = Path(__file__).with_name(f"{PORTAL_ACCESS_REVISION}_schema.json")
+        access_tables = json.loads(catalog.read_text(encoding="utf-8"))
+        command_tables += tuple(access_tables)
+        expected["tables"].update(access_tables)
     if nonblocking:
         for constraint in expected["tables"]["llm_operations"]["constraints"]:
             if constraint["name"] == "llm_operations_kind_check":
@@ -397,8 +404,10 @@ def verify_llm_schema(connection: Connection) -> None:
     revisions = (
         connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
     )
-    if revisions == [LLM_COMMAND_REVISION]:
+    if revisions == [PORTAL_ACCESS_REVISION]:
         verify_runtime_schema(connection)
+    elif revisions == [LLM_COMMAND_REVISION]:
+        verify_command_schema(connection)
     elif revisions == [LLM_ALIAS_REVISION]:
         verify_alias_schema(connection)
     elif revisions == [PORTAL_REVISION]:
@@ -505,13 +514,20 @@ def verify_alias_schema(connection: Connection) -> None:
 REVISION_VALIDATORS[LLM_ALIAS_REVISION] = verify_alias_schema
 
 
+def verify_command_schema(connection: Connection) -> None:
+    verify_profile_schema(connection, portal_sessions=True, command_revision=LLM_COMMAND_REVISION)
+
+
 def verify_runtime_schema(connection: Connection) -> None:
     if connection.exec_driver_sql("SELECT to_regclass('public.alembic_version')").scalar() is None:
         raise SchemaCompatibilityError([SchemaDifference("missing_alembic_revision")])
     revisions = connection.exec_driver_sql("SELECT version_num FROM public.alembic_version")
-    if revisions.scalars().all() != [LLM_COMMAND_REVISION]:
-        raise SchemaCompatibilityError([SchemaDifference("expected_" + LLM_COMMAND_REVISION)])
-    verify_profile_schema(connection, portal_sessions=True, command_revision=LLM_COMMAND_REVISION)
+    if revisions.scalars().all() != [PORTAL_ACCESS_REVISION]:
+        raise SchemaCompatibilityError([SchemaDifference("expected_" + PORTAL_ACCESS_REVISION)])
+    verify_profile_schema(
+        connection, portal_sessions=True, command_revision=LLM_COMMAND_REVISION, portal_access=True
+    )
 
 
-REVISION_VALIDATORS[LLM_COMMAND_REVISION] = verify_runtime_schema
+REVISION_VALIDATORS[LLM_COMMAND_REVISION] = verify_command_schema
+REVISION_VALIDATORS[PORTAL_ACCESS_REVISION] = verify_runtime_schema

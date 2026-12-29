@@ -31,6 +31,150 @@ from scope_guard.database.schema_verification import SchemaCompatibilityError
 
 pytestmark = pytest.mark.integration
 
+
+@pytest.mark.parametrize("local_shorter", [False, True])
+def test_dev1062_a03_verified_context(disposable_url, local_shorter):
+    from datetime import UTC, datetime
+
+    from scope_guard.services.auth.use_cases import AuthService
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url) as (stand, client):
+            account = stand.double.account()
+            result = await stand.login(client, account)
+            owner = UUID(result.json()["user"]["id"])
+            assert owner != account.user_id
+            account.revision = 2
+            token = client.cookies["scg_session"]
+            if local_shorter:
+                await stand.execute(
+                    "UPDATE portal_sessions SET expires_at=created_at+interval '17 seconds'"
+                )
+            else:
+                next(iter(stand.double.tokens.values())).expires_at = START + timedelta(seconds=17)
+            from scope_guard.database.repositories.portal_sessions import PortalUnitOfWork
+
+            auth = AuthService(
+                lambda: PortalUnitOfWork(stand.app.state.database.new_uow()),
+                stand.app.state.portal,
+                CONSUMER_ID,
+                lambda: datetime.fromtimestamp(stand.clock(), UTC),
+            )
+            verified = await auth.verified_session(token)
+            assert verified.owner_id == owner
+            assert verified.session_hash == digest(token)
+            assert verified.consumer_id == CONSUMER_ID
+            assert verified.identity.identity == (TENANT_ID, REGION, account.user_id)
+            assert token not in repr(verified)
+            assert next(iter(stand.double.tokens)) not in repr(verified)
+            assert verified.identity.consumer_policy_revision == 2
+            assert verified.expires_at == START + timedelta(seconds=17)
+            assert (await client.get("/api/auth/me")).json() == {"user": {"id": str(owner)}}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("reason", ["revoked", "expired", "owner", "unavailable"])
+def test_dev1062_a04_v2_failure_prevents_v3(disposable_url, reason):
+    from portal_stand import paid_stand
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            assert (await client.post(stand.admit_path, json=stand.command)).status_code == 202
+            if reason == "revoked":
+                stand.double.revoke(stand.account)
+            elif reason == "expired":
+                next(iter(stand.double.tokens.values())).expires_at = START
+            elif reason == "owner":
+                next(iter(stand.double.tokens.values())).account = stand.double.account()
+            else:
+                stand.double.fail_next(INTROSPECT_PATH, error=httpx.ConnectError("unavailable"))
+            response = await client.post(
+                stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+            )
+            assert response.status_code == (503 if reason == "unavailable" else 401)
+            assert response.json()["error"] == (
+                "errors.portalUnavailable" if reason == "unavailable" else "errors.authRequired"
+            )
+            assert len(stand.snapshot_requests) == 1
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+            if reason == "unavailable":
+                assert (await client.get("/api/auth/me")).status_code == 200
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("expires_during_introspection", [False, True])
+def test_dev1062_e02_new_policy_beats_delayed_snapshot(
+    disposable_url, expires_during_introspection
+):
+    from portal_stand import paid_stand, snapshot_body
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            arrived, release = asyncio.Event(), asyncio.Event()
+
+            async def answer(_):
+                arrived.set()
+                await release.wait()
+                return httpx.Response(200, json=stand.snapshot)
+
+            assert (await client.post(stand.admit_path, json=stand.command)).status_code == 202
+            stand.snapshot_handler = answer
+            async with asyncio.timeout(5):
+                delayed = asyncio.create_task(
+                    client.post(
+                        stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+                    )
+                )
+                try:
+                    await arrived.wait()
+                    async with stand.browser() as other:
+                        assert (await stand.login(other, stand.account)).status_code == 200
+                        stand.account.revision = 3
+                        if expires_during_introspection:
+                            delegation = list(stand.double.tokens.values())[-1]
+                            delegation.expires_at = START + timedelta(seconds=1)
+
+                            async def expire(path):
+                                if path == INTROSPECT_PATH:
+                                    stand.clock.advance(1)
+
+                            stand.double.on_answer = expire
+                        expected = 401 if expires_during_introspection else 200
+                        assert (await other.get("/api/auth/me")).status_code == expected
+                    assert (
+                        await stand.scalar("SELECT max_revision FROM portal_policy_revisions") == 3
+                    )
+                finally:
+                    release.set()
+                assert (await delayed).status_code == 503
+            assert (
+                await stand.scalar("SELECT max_access_revision FROM portal_access_revisions") == 7
+            )
+            portal_user = stand.account.user_id
+        async with paid_stand(disposable_url, portal_user_id=portal_user, policy=3) as (
+            restarted,
+            browser,
+        ):
+            restarted.snapshot = snapshot_body(portal_user)
+            assert (
+                await browser.post(restarted.admit_path, json=restarted.command)
+            ).status_code == 503
+            restarted.snapshot = snapshot_body(portal_user, policy=3, revision=7)
+            assert (
+                await browser.post(restarted.admit_path, json=restarted.command)
+            ).status_code == 202
+
+    asyncio.run(exercise())
+
+
 OPAQUE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 PENDING_WHERE = "consumed_at IS NULL AND cancelled_at IS NULL"

@@ -11,7 +11,7 @@ from scope_guard.database.queries.projects import ProjectReadWork
 from scope_guard.database.repositories.portal_sessions import PortalUnitOfWork
 from scope_guard.database.repositories.projects import ProjectUnitOfWork
 from scope_guard.database.session import create_database
-from scope_guard.integrations.anytoolai.auth import authorize_manifest
+from scope_guard.integrations.anytoolai.auth import authorize_backend, authorize_manifest
 from scope_guard.integrations.anytoolai.manifest import build_manifest
 from scope_guard.integrations.documents.technical.operations import TechnicalOperations
 from scope_guard.integrations.llm.openai import OpenAIGeneration
@@ -32,6 +32,56 @@ def capability_manifest(request: Request) -> dict:
         regions,
     )
     return build_manifest(tenants[0], regions[0], datetime.fromtimestamp(state.clock(), UTC))
+
+
+async def access_invalidation(request: Request) -> None:
+    from scope_guard.integrations.anytoolai.access import AccessInvalidation, strict_json
+    from scope_guard.integrations.anytoolai.errors import ManifestRefused
+
+    settings = authorize_backend(
+        request.app.state.settings.portal,
+        request.headers.getlist("authorization"),
+        request.headers.getlist("origin"),
+        "access:invalidate",
+        "access_invalidation_forbidden",
+    )
+    if (
+        request.url.query
+        or request.headers.get("content-type", "").split(";")[0].strip().lower()
+        != "application/json"
+    ):
+        raise ManifestRefused(422, "invalid_access_invalidation")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 8192:
+            raise ManifestRefused(422, "invalid_access_invalidation")
+        body.extend(chunk)
+    try:
+        payload = AccessInvalidation.model_validate(strict_json(bytes(body)))
+    except (ValueError, RecursionError):
+        raise ManifestRefused(422, "invalid_access_invalidation") from None
+    if (payload.tenant_id, payload.region) != (settings.tenant_id, settings.region):
+        raise ManifestRefused(403, "access_invalidation_scope_forbidden")
+    await apply_access_invalidation(request, settings.consumer_id, payload)
+
+
+async def apply_access_invalidation(request: Request, consumer: str, payload) -> None:
+    from scope_guard.database.repositories.portal_access import PortalAccessRevisions
+    from scope_guard.integrations.anytoolai.errors import ManifestRefused
+    from sqlalchemy.exc import SQLAlchemyError
+
+    database = getattr(request.app.state, "database", None)
+    if database is None:
+        raise ManifestRefused(503, "integration_unavailable")
+    try:
+        async with database.new_uow() as work:
+            revisions = PortalAccessRevisions(
+                work.session, consumer, payload.tenant_id, payload.region, payload.user_id
+            )
+            await revisions.invalidate(payload.access_revision)
+            await work.commit()
+    except SQLAlchemyError:
+        raise ManifestRefused(503, "integration_unavailable") from None
 
 
 def auth_service(request: Request) -> AuthService:
@@ -115,7 +165,11 @@ def lifespan(settings):
         database = create_database(settings)
         app.state.database = database
         try:
-            if settings.llm_workflow or app.state.portal is not None:
+            if (
+                settings.llm_workflow
+                or app.state.portal is not None
+                or (settings.portal and "access:invalidate" in settings.portal.backend_permissions)
+            ):
                 from scope_guard.database.schema_verification import verify_runtime_schema
 
                 if database is None:
@@ -232,13 +286,25 @@ def llm_operations_service(request: Request):
     from scope_guard.integrations.llm.policy import policy
     from scope_guard.services.llm.operations import LlmOperations
 
+    from scope_guard_api.paid_access import PortalPaidAccess
+
     state = request.app.state
+    metered: frozenset[str] = getattr(state, "paid_metered_operations", frozenset())
     return LlmOperations(
         lambda: WorkflowUnitOfWork(state.database.new_uow()),
         LlmSQLStore(state.database.new_uow),
         policy(state.settings),
         state.generation_limiter,
         language_selector=select,
+        paid_metered_operations=metered,
+        paid_access=PortalPaidAccess(
+            state.database.new_uow,
+            state.portal,
+            getattr(request.state, "verified_session", None),
+            lambda: datetime.fromtimestamp(state.clock(), UTC),
+        )
+        if metered
+        else None,
     )
 
 

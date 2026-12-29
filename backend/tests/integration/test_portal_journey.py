@@ -29,6 +29,214 @@ from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
 
+
+def test_dev1062_e10_never_reuse_previous_allowance(disposable_url):
+    from portal_stand import paid_stand
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            assert (await client.post(stand.admit_path, json=stand.command)).status_code == 202
+
+            async def fail(_):
+                return httpx.Response(403)
+
+            stand.snapshot_handler = fail
+            for advance in (1, 59, 181):
+                stand.clock.advance(advance)
+                before = len(stand.snapshot_requests)
+                response = await client.post(
+                    stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+                )
+                assert response.status_code == 503
+                assert len(stand.snapshot_requests) == before + 1
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 422, 429, 503, "timeout", "malformed"])
+def test_dev1062_b04_d03_snapshot_failure_keeps_session(disposable_url, status):
+    from portal_stand import paid_stand, snapshot_body
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            for revision in (0, 8):
+                stand.snapshot = snapshot_body(stand.account.user_id, revision=revision, empty=True)
+                empty = await client.post(stand.admit_path, json=stand.command)
+                assert empty.status_code == 403
+                assert empty.json()["error"] == "errors.paidAccessRequired"
+                assert (
+                    await stand.scalar("SELECT max_access_revision FROM portal_access_revisions")
+                    == revision
+                )
+                assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
+                assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 0
+
+            accepted = 0
+            if status != "malformed":
+                stand.snapshot = snapshot_body(stand.account.user_id, revision=9)
+                assert (await client.post(stand.admit_path, json=stand.command)).status_code == 202
+                accepted = 1
+
+            async def answer(_):
+                if status == "timeout":
+                    raise httpx.ReadTimeout("synthetic")
+                if status == "malformed":
+                    return httpx.Response(200, content=b"{")
+                return httpx.Response(status)
+
+            stand.snapshot_handler = answer
+            count = len(stand.snapshot_requests)
+            retry = stand.command | {"operationId": str(uuid4())}
+            failed = await client.post(stand.admit_path, json=retry)
+            assert failed.status_code == 503 and failed.json() != empty.json()
+            assert failed.json()["error"] == "errors.paidAccessUnavailable"
+            if isinstance(status, int) and status < 429:
+                assert len(stand.snapshot_requests) == count + 1
+            stand.snapshot_handler = None
+            stand.snapshot = snapshot_body(stand.account.user_id, revision=10)
+            if status == "malformed":
+                await stand.execute("ALTER TABLE portal_access_revisions RENAME TO offline")
+                try:
+                    offline = await client.post(stand.admit_path, json=retry)
+                    assert offline.status_code == 503 and offline.json() == failed.json()
+                finally:
+                    await stand.execute("ALTER TABLE offline RENAME TO portal_access_revisions")
+            assert (await client.get("/api/auth/me")).status_code == 200
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == accepted
+            assert await stand.scalar("SELECT count(*) FROM analysis_runs") == accepted
+            assert await stand.scalar("SELECT count(*) FROM provider_calls") == 0
+            assert (await client.post(stand.admit_path, json=retry)).status_code == 202
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "race", ["empty", "empty_expired", "invalidate", "logout", "switch", "reopen"]
+)
+def test_dev1062_e01_e03_e07_late_read(disposable_url, race):
+    from portal_stand import (
+        INBOUND,
+        INVALIDATION_PATH,
+        invalidation_body,
+        paid_stand,
+        snapshot_body,
+    )
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            arrived, release = asyncio.Event(), asyncio.Event()
+
+            async def handler(_):
+                if len(stand.snapshot_requests) == 1:
+                    arrived.set()
+                    await release.wait()
+                    return httpx.Response(200, json=stand.snapshot)
+                if race == "empty_expired":
+                    stand.clock.advance(1)
+                return httpx.Response(
+                    200, json=snapshot_body(stand.account.user_id, revision=8, empty=True)
+                )
+
+            stand.snapshot_handler = handler
+            async with asyncio.timeout(5):
+                late = asyncio.create_task(client.post(stand.admit_path, json=stand.command))
+                try:
+                    await arrived.wait()
+                    if race in ("empty", "empty_expired"):
+                        async with stand.browser() as other:
+                            assert (await stand.login(other, stand.account)).status_code == 200
+                            if race == "empty_expired":
+                                from scope_guard.domain.auth.portal import digest
+
+                                await stand.execute(
+                                    "UPDATE portal_sessions "
+                                    "SET expires_at=created_at+interval '1 second' "
+                                    "WHERE session_hash=:hash",
+                                    {"hash": digest(other.cookies["scg_session"])},
+                                )
+
+                            denied = await other.post(
+                                stand.admit_path,
+                                json=stand.command | {"operationId": str(uuid4())},
+                            )
+                            assert denied.status_code == (403 if race == "empty" else 401)
+                            assert (
+                                await stand.scalar(
+                                    "SELECT count(*) FROM portal_access_revisions "
+                                    "WHERE max_access_revision=8 AND observed_access_revision=8 "
+                                    "AND observed_policy_revision=2 AND evidence IS NOT NULL"
+                                )
+                                == 1
+                            )
+                    elif race == "invalidate":
+                        response = await client.post(
+                            INVALIDATION_PATH,
+                            json=invalidation_body(stand.account.user_id),
+                            headers={"Authorization": f"Bearer {INBOUND}"},
+                        )
+                        assert response.status_code == 204 and not response.content
+                        assert (
+                            await stand.scalar(
+                                "SELECT max_access_revision FROM portal_access_revisions"
+                            )
+                            == 8
+                        )
+                    else:
+                        assert (await client.post("/api/auth/logout")).status_code == 200
+                        if race in ("switch", "reopen"):
+                            account = stand.double.account() if race == "switch" else stand.account
+                            assert (await stand.login(client, account)).status_code == 200
+                finally:
+                    release.set()
+                refused = await late
+            expected = 503 if race in ("empty", "empty_expired", "invalidate") else 401
+            assert refused.status_code == expected
+            assert "set-cookie" not in refused.headers
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
+            assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 0
+            if race == "switch":
+                assert (await client.get(stand.admit_path.rsplit("/", 1)[0])).status_code == 404
+                assert (
+                    await client.get(
+                        stand.admit_path.rsplit("/", 1)[0], headers={"X-SCG-Owner": stand.owner}
+                    )
+                ).status_code == 401
+            if race in ("switch", "reopen", "logout"):
+                if race == "switch":
+                    from portal_stand import prepare_analysis
+
+                    await prepare_analysis(stand, client)
+                    stand.snapshot = snapshot_body(
+                        account.user_id, policy=1, revision=0, empty=True
+                    )
+                stand.snapshot_handler = None
+                fresh = await client.post(
+                    stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+                )
+                assert fresh.status_code == {"switch": 403, "reopen": 202, "logout": 401}[race]
+                if race != "logout":
+                    assert len(stand.snapshot_requests) == 2
+                    assert stand.snapshot_requests[-1].url.path.endswith(str(account.user_id))
+            portal_user = stand.account.user_id
+        if race in ("empty", "empty_expired", "invalidate"):
+            async with paid_stand(disposable_url, portal_user_id=portal_user) as (
+                restarted,
+                browser,
+            ):
+                assert (
+                    await browser.post(restarted.admit_path, json=restarted.command)
+                ).status_code == 503
+
+    asyncio.run(exercise())
+
+
 SERVICE_KEY = "journey-synthetic-portal-service-key"
 CONSUMER_ID = "scope-creep-guard"
 TENANT_ID = "anytoolai"

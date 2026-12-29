@@ -134,3 +134,124 @@ async def portal_app(url: str, *, base_url: str = "http://test", **overrides):
             transport=httpx.ASGITransport(app), base_url=base_url
         ) as client:
             yield Stand(app, double, clock, base_url), client
+
+
+def snapshot_body(user_id, *, policy=2, revision=7, now=START, empty=False):
+    from datetime import timedelta
+
+    return {
+        "schema_version": 3,
+        "consumer_id": CONSUMER_ID,
+        "tenant_id": TENANT_ID,
+        "region": REGION,
+        "user_id": str(user_id),
+        "consumer_policy_revision": policy,
+        "access_revision": revision,
+        "refresh_after": (now + timedelta(seconds=60)).isoformat(),
+        "expires_at": (now + timedelta(seconds=240)).isoformat(),
+        "grants": []
+        if empty
+        else [
+            {
+                "product_id": "scope_creep_guard",
+                "valid_until": (now + timedelta(seconds=300)).isoformat(),
+            }
+        ],
+        "allowances": []
+        if empty
+        else [
+            {
+                "allowance_id": "a11aaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "product_id": "scope_creep_guard",
+                "metric_key": "scope_creep_guard.checks",
+                "unit": "check",
+                "quantity": 1,
+            }
+        ],
+    }
+
+
+INVALIDATION_PATH = "/internal/v1/access-invalidations"
+INBOUND = "synthetic-portal-to-scope-service-key"
+
+
+def invalidation_body(user_id, revision=8):
+    return {
+        "schema_version": 1,
+        "tenant_id": TENANT_ID,
+        "region": REGION,
+        "user_id": str(user_id),
+        "access_revision": revision,
+    }
+
+
+@asynccontextmanager
+async def paid_stand(url, *, paid=True, portal_user_id=None, policy=2):
+
+    async with portal_app(
+        url,
+        workflow_v2=True,
+        llm_workflow=True,
+        openai_model="gpt-5.4-nano",
+        llm_input_rate_bound=".000001",
+        llm_output_rate_bound=".000002",
+        portal_backend_service_key=SecretStr(INBOUND),
+        portal_service_key=SecretStr(SERVICE_KEY + "-dev1062"),
+        portal_backend_permissions="access:invalidate",
+        portal_introspect_timeout=2,
+    ) as (stand, client):
+        stand.app.state.paid_metered_operations = frozenset({"check"} if paid else ())
+        account = stand.double.account(portal_user_id, revision=policy)
+        stand.snapshot = snapshot_body(account.user_id, policy=policy)
+        stand.snapshot_requests = []
+        stand.snapshot_handler = None
+        original = stand.double.handle
+
+        async def handle(request):
+            if request.url.path.startswith("/internal/v1/access-snapshots/"):
+                stand.snapshot_requests.append(request)
+                if stand.snapshot_handler:
+                    return await stand.snapshot_handler(request)
+                return httpx.Response(200, json=stand.snapshot)
+            return await original(request)
+
+        stand.double.handle = handle
+        await install_double(stand.app, stand.double)
+        signed = await stand.login(client, account)
+        assert signed.status_code == 200
+        stand.account, stand.owner = account, signed.json()["user"]["id"]
+        await prepare_analysis(stand, client)
+        yield stand, client
+
+
+async def prepare_analysis(stand, client):
+    from uuid import uuid4
+
+    from integration.test_portal_sessions import CARD
+
+    project = await client.post("/api/v2/projects", json={**CARD, "operationId": str(uuid4())})
+    assert project.status_code == 201
+    project_id = project.json()["project"]["id"]
+    draft = (await client.get(f"/api/v2/projects/{project_id}/draft")).json()["draft"]
+    path = f"/api/v2/drafts/{draft['id']}"
+    saved = await client.put(
+        path,
+        json={
+            "operationId": str(uuid4()),
+            "expectedRevision": draft["revision"],
+            "changes": {"requestText": "Can you add two more pages?"},
+        },
+    )
+    assert saved.status_code == 200
+    stand.admit_path = path + "/analyses"
+    stand.command = {
+        "operationId": str(uuid4()),
+        "expectedRevision": saved.json()["draft"]["revision"],
+        "locale": "en",
+    }
+    stand.legacy_command = {
+        **stand.command,
+        "draftId": draft["id"],
+        "projectId": project_id,
+        "request": "Can you add two more pages?",
+    }

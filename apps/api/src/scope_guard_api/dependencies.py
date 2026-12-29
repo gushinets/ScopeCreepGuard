@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -8,15 +9,26 @@ from scope_guard.services.auth.use_cases import AuthService
 import scope_guard_api.bootstrap as bootstrap
 
 
-def capability_manifest(request: Request):
+@contextmanager
+def internal_request_errors():
     from fastapi import HTTPException
     from scope_guard.integrations.anytoolai.errors import ManifestRefused
 
     try:
-        return bootstrap.capability_manifest(request)
+        yield
     except ManifestRefused as error:
         headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else None
         raise HTTPException(error.status, detail={"code": str(error)}, headers=headers) from None
+
+
+def capability_manifest(request: Request):
+    with internal_request_errors():
+        return bootstrap.capability_manifest(request)
+
+
+async def access_invalidation(request: Request) -> None:
+    with internal_request_errors():
+        await bootstrap.access_invalidation(request)
 
 
 def auth_service(request: Request) -> AuthService:
@@ -35,10 +47,12 @@ async def session_owner(request: Request, service: AuthService) -> dict[str, str
 
 
 async def current_owner(request: Request, service: AuthDependency) -> dict[str, str]:
-    owner = await session_owner(request, service)
+    verified = await service.verified_session(request.cookies.get(SESSION_COOKIE_NAME))
+    owner = {"id": str(verified.owner_id)}
     # A tab can still display A after another tab has switched the shared cookie to B.
     if request.headers.get("X-SCG-Owner", owner["id"]) != owner["id"]:
         raise AuthError("errors.authRequired", 401)
+    request.state.verified_session = verified
     return owner
 
 

@@ -128,15 +128,23 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         # Exercise all three rotation slots without changing the Portal stand's key.
         original_key = environment[PORTAL_KEY]
         environment.update(portal_keys)
+        permission_key = "SCOPE_GUARD_PORTAL_BACKEND_PERMISSIONS"
+        previous_permissions = environment.get(permission_key)
+        environment[permission_key] = "manifest:read access:invalidate"
         try:
             configured = config(entry)
         finally:
             for key in portal_keys:
                 environment.pop(key)
             environment[PORTAL_KEY] = original_key
+            if previous_permissions is None:
+                del environment[permission_key]
+            else:
+                environment[permission_key] = previous_permissions
         for name, definition in configured["services"].items():
             role_environment = definition.get("environment", {})
             if name == "backend":
+                assert role_environment.get(permission_key) == "manifest:read access:invalidate"
                 assert all(
                     role_environment.get(key) == value for key, value in portal_keys.items()
                 ), "A05: backend must receive the three runtime keys"
@@ -639,7 +647,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                 == mounts
             )
             head = sql("SELECT version_num FROM alembic_version")
-            assert head == "0014_llm_command_keys"
+            assert head == "0015_portal_access"
             assert "migration_complete" in logs()
             # Migration may have been rerun as a no-op by later component commands.
             assert "migration_start" in logs()

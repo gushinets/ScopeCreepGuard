@@ -12,6 +12,104 @@ from portal_tls import untrusted_tls
 
 from scope_guard.domain.auth.portal import PortalCredential
 
+
+@pytest.mark.parametrize("kind", ["redirect", "oversize", "interrupted", "tls"])
+def test_dev1062_b02_snapshot_transport_privacy(monkeypatch, caplog, kind):
+    from portal_stand import START
+
+    from scope_guard.domain.auth.portal import PortalUnavailable, VerifiedOwner
+
+    config = settings(monkeypatch).portal
+    user = UUID("00000000-0000-4000-8000-000000000001")
+    reads = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(100):
+                reads.append(True)
+                if kind == "interrupted":
+                    raise httpx.ReadError("synthetic-body-marker")
+                yield b"x" * 32768
+
+    def handler(request):
+        assert request.url.host == httpx.URL(config.api_url).host
+        if kind == "redirect":
+            return httpx.Response(307, headers={"Location": "https://foreign.test/private"})
+        if kind == "tls":
+            raise httpx.ConnectError("synthetic-body-marker") from ssl.SSLCertVerificationError()
+        return httpx.Response(200, stream=Body())
+
+    async def exercise():
+        async with aclosing(portal_client(config, httpx.MockTransport(handler))) as portal:
+            with pytest.raises(PortalUnavailable) as failure:
+                await portal.access_snapshot(
+                    VerifiedOwner("anytoolai", "ru", user, 2, START), lambda: START
+                )
+        for marker in (str(user), config.api_url, OUT, "synthetic-body-marker"):
+            assert marker not in str(failure.value) + caplog.text
+        assert failure.value.__cause__ is None
+
+    asyncio.run(exercise())
+    assert len(reads) < 100
+
+
+@pytest.mark.parametrize("transient", [429, 503, "timeout", "too_late", "persistent"])
+def test_dev1062_b01_b03_get_and_bounded_retry(monkeypatch, transient):
+    from portal_stand import START, Clock, snapshot_body
+
+    from scope_guard.domain.auth.portal import PortalUnavailable, VerifiedOwner
+
+    config = settings(monkeypatch, overrides={"introspect_timeout": "5"}).portal
+    user = UUID(V2["user_id"])
+    requests = []
+    timestamps = []
+    clock = Clock()
+
+    async def advance(seconds):
+        clock.advance(seconds)
+
+    async def handler(request):
+        requests.append(request)
+        timestamps.append(clock())
+        if len(requests) == 1 or transient == "persistent":
+            if transient == "timeout":
+                clock.advance(request.extensions["timeout"]["read"])
+                raise httpx.ReadTimeout("private marker")
+            if transient == "too_late":
+                return httpx.Response(429, headers={"Retry-After": "120"})
+            status = 503 if transient == "persistent" else transient
+            return httpx.Response(status, headers={"Retry-After": "1"} if status == 429 else {})
+        return httpx.Response(200, json=snapshot_body(user))
+
+    async def exercise():
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", clock)
+        monkeypatch.setattr(asyncio, "sleep", advance)
+        async with aclosing(portal_client(config, httpx.MockTransport(handler))) as portal:
+            owner = VerifiedOwner("anytoolai", "ru", user, 2, START)
+            if transient in ("too_late", "persistent"):
+                with pytest.raises(PortalUnavailable):
+                    await portal.access_snapshot(owner, lambda: START)
+            else:
+                assert (await portal.access_snapshot(owner, lambda: START)).user_id == user
+
+    asyncio.run(exercise())
+    assert len(requests) == {"too_late": 1, "persistent": 3}.get(transient, 2)
+    assert clock() - timestamps[0] < config.introspect_timeout
+    if transient == 429:
+        assert 1 <= timestamps[1] - timestamps[0] < config.introspect_timeout
+    for request in requests:
+        assert str(request.url).startswith(config.api_url + "/internal/")
+        assert request.method == "GET"
+        assert request.url.path == f"/internal/v1/access-snapshots/{user}"
+        assert request.url.params.multi_items() == [("tenant_id", "anytoolai"), ("region", "ru")]
+        assert request.headers.get_list("Authorization") == [f"Bearer {OUT}"]
+        assert (
+            not request.content
+            and "Origin" not in request.headers
+            and "Cookie" not in request.headers
+        )
+
+
 V2 = {
     "schema_version": 2,
     "consumer_id": "scope-creep-guard",
@@ -88,7 +186,9 @@ def test_B02_redirect_is_not_followed(monkeypatch, status):
 
 
 def test_B02_proxy_ignored_and_tls_verified(monkeypatch, tmp_path):
-    from scope_guard.domain.auth.portal import PortalUnavailable
+    from portal_stand import START
+
+    from scope_guard.domain.auth.portal import PortalUnavailable, VerifiedOwner
 
     tls, certificate = untrusted_tls(tmp_path, "localhost")
     assert tls.minimum_version == ssl.TLSVersion.TLSv1_2
@@ -113,6 +213,10 @@ def test_B02_proxy_ignored_and_tls_verified(monkeypatch, tmp_path):
             with pytest.raises(PortalUnavailable) as error:
                 await introspect(config, None)
             assert error.value.__context__ is None
+            async with aclosing(portal_client(config)) as portal:
+                owner = VerifiedOwner("anytoolai", "ru", UUID(V2["user_id"]), 2, START)
+                with pytest.raises(PortalUnavailable):
+                    await portal.access_snapshot(owner, lambda: START)
             assert not proxy_calls
             # A positive control proves the peer responded and the certificate is the refusal.
             async with httpx.AsyncClient(

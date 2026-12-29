@@ -135,6 +135,11 @@ def test_b08_command_alias_catalog_and_scope_constraints(joined_agreement):
     [
         ("0012_portal_sessions", None),
         ("0013_llm_command_aliases", None),
+        ("0014_llm_command_keys", None),  # DEV-1062 A02
+        (
+            "head",
+            "ALTER TABLE portal_access_revisions DROP CONSTRAINT portal_access_revision_bounds",
+        ),
         ("head", "DROP TABLE public.alembic_version"),
         ("head", "DROP TABLE llm_command_aliases"),
         ("head", "ALTER TABLE llm_operations DISABLE TRIGGER maintain_llm_command_key"),

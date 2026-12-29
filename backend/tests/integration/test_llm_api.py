@@ -27,6 +27,185 @@ from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
 
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_dev1062_d07_default_analysis_does_not_read_snapshot(disposable_url, legacy):
+    from integration.support import prepare_alembic
+    from portal_stand import paid_stand
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url, paid=False) as (stand, client):
+
+            async def fail(_):
+                raise httpx.ReadTimeout("unavailable")
+
+            stand.snapshot_handler = fail
+            path, command = (
+                ("/api/analyze", stand.legacy_command)
+                if legacy
+                else (stand.admit_path, stand.command)
+            )
+            assert (await client.post(path, json=command)).status_code == 202
+            assert not stand.snapshot_requests
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_dev1062_d01_both_admission_paths(disposable_url, legacy):
+    from integration.support import prepare_alembic
+    from portal_stand import paid_stand, snapshot_body
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            path, command = (
+                ("/api/analyze", stand.legacy_command)
+                if legacy
+                else (stand.admit_path, stand.command)
+            )
+            admitted = await client.post(path, json=command)
+            assert admitted.status_code == 202, admitted.text
+            assert admitted.json()["status"] == "queued"
+            assert admitted.json()["statusUrl"] == (
+                "/api/v2/llm-operations/" + admitted.json()["operationId"]
+            )
+            assert len(stand.snapshot_requests) == 1
+            assert stand.snapshot_requests[0].url.path.endswith("/" + str(stand.account.user_id))
+            stand.snapshot = snapshot_body(stand.account.user_id, revision=8, empty=True)
+            refused = await client.post(path, json=command | {"operationId": str(uuid4())})
+            assert refused.status_code == 403
+            assert refused.json()["error"] == "errors.paidAccessRequired"
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+            assert await stand.scalar("SELECT count(*) FROM analysis_runs") == 1
+            assert await stand.scalar("SELECT count(*) FROM provider_calls") == 0
+
+    asyncio.run(exercise())
+
+
+def test_dev1062_d02_d06_replay_and_account_boundary(disposable_url):
+    from integration.support import prepare_alembic
+    from portal_stand import INBOUND, INVALIDATION_PATH, invalidation_body, paid_stand
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            unrelated = stand.double.account()
+            async with stand.browser() as other:
+                signed = await stand.login(other, unrelated)
+                other_owner = signed.json()["user"]["id"]
+            wrong = await client.post(
+                stand.admit_path,
+                json=stand.command,
+                headers={"X-SCG-Owner": other_owner},
+            )
+            assert wrong.status_code == 401
+            assert wrong.json()["error"] == "errors.authRequired"
+            assert not stand.snapshot_requests
+            command = stand.command | {
+                "user_id": str(unrelated.user_id),
+                "owner_id": other_owner,
+                "paid": False,
+                "guest": True,
+                "trial": True,
+                "product_id": "foreign",
+                "allowance_id": str(uuid4()),
+            }
+            first = await client.post(stand.admit_path, json=command)
+            if first.status_code in (400, 422):
+                assert not stand.snapshot_requests
+                command = stand.command
+                first = await client.post(stand.admit_path, json=command)
+            assert first.status_code == 202
+            assert len(stand.snapshot_requests) == 1
+            assert stand.snapshot_requests[0].url.path.endswith(str(stand.account.user_id))
+            assert (
+                await client.post(
+                    INVALIDATION_PATH,
+                    json=invalidation_body(stand.account.user_id),
+                    headers={"Authorization": f"Bearer {INBOUND}"},
+                )
+            ).status_code == 204
+            queued = await client.post(stand.admit_path, json=command)
+            assert queued.status_code == 202 and queued.json() == first.json()
+            mismatch = await client.post(stand.admit_path, json=command | {"locale": "ru"})
+            assert mismatch.status_code == 409
+            assert mismatch.json()["error"] == "errors.operationMismatch"
+            url = first.headers["Location"]
+            assert (await client.get(url)).status_code == 200
+            await stand.execute(
+                "UPDATE llm_operations SET status='succeeded', result=CAST(:result AS jsonb), "
+                "finished_at=now() WHERE id=:id",
+                {"id": UUID(first.json()["operationId"]), "result": json.dumps({"applied": False})},
+            )
+            terminal = await client.post(stand.admit_path, json=command)
+            assert terminal.status_code == 200 and terminal.json() == {"applied": False}
+            assert (await client.get(url)).json()["result"] == terminal.json()
+            assert len(stand.snapshot_requests) == 1
+            denied = await client.post(
+                stand.admit_path, json=command | {"operationId": str(uuid4())}
+            )
+            assert denied.status_code == 503
+            assert (await stand.login(client, unrelated)).status_code == 200
+            assert (await client.get(url)).status_code == 404
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_dev1062_e09_concurrent_repeat_after_empty_snapshot(disposable_url, conflict):
+    from integration.support import prepare_alembic
+    from portal_stand import paid_stand, snapshot_body
+
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with paid_stand(disposable_url) as (stand, client):
+            arrived, release = asyncio.Event(), asyncio.Event()
+
+            async def answer(_):
+                if len(stand.snapshot_requests) == 1:
+                    arrived.set()
+                    await release.wait()
+                    return httpx.Response(
+                        200, json=snapshot_body(stand.account.user_id, revision=8, empty=True)
+                    )
+                return httpx.Response(200, json=stand.snapshot)
+
+            stand.snapshot_handler = answer
+            command = stand.command | ({"locale": "ru"} if conflict else {})
+            async with asyncio.timeout(5):
+                delayed = asyncio.create_task(client.post(stand.admit_path, json=command))
+                try:
+                    await arrived.wait()
+                    original = await client.post(stand.admit_path, json=stand.command)
+                    assert original.status_code == 202
+                finally:
+                    release.set()
+                replay = await delayed
+            assert replay.status_code == (409 if conflict else 202)
+            if conflict:
+                assert replay.json()["error"] == "errors.operationMismatch"
+            else:
+                assert replay.json() == original.json()
+            assert (
+                await stand.scalar("SELECT max_access_revision FROM portal_access_revisions") == 8
+            )
+            stand.snapshot_handler = None
+            stand.snapshot = snapshot_body(stand.account.user_id, revision=8, empty=True)
+            denied = await client.post(
+                stand.admit_path, json=stand.command | {"operationId": str(uuid4())}
+            )
+            assert denied.status_code == 403
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+
+    asyncio.run(exercise())
+
+
 COMMANDS = ("analyses", "regenerate", "translate", "estimate", "agreement")
 COMMAND_VARIANTS = [
     *((action, False) for action in COMMANDS),

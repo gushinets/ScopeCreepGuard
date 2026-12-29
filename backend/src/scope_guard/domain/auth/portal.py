@@ -77,6 +77,15 @@ class PortalCredential:
 
 
 @dataclass(frozen=True)
+class VerifiedSession:
+    owner_id: UUID
+    session_hash: str = field(repr=False)
+    consumer_id: str
+    identity: VerifiedOwner
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class DelegatedGrant:
     """A freshly exchanged and already introspected delegation."""
 

@@ -21,6 +21,90 @@ from scope_guard.domain.llm.runtime import digest
 pytestmark = pytest.mark.integration
 
 
+def test_dev1062_a01_new_head_empty_and_populated(disposable_url, historical_commands):
+    import asyncio
+    from datetime import UTC, datetime
+
+    from integration.support import DisposablePostgres
+
+    from scope_guard.database.repositories.portal_sessions import PortalSessions
+    from scope_guard.database.session import Database
+
+    engine, _, project, _, _ = historical_commands
+    owners = []
+    with engine.begin() as connection:
+        migrate(connection, target="0014_llm_command_keys")
+        connection.exec_driver_sql(
+            "INSERT INTO history_entries(project_id,date,request,verdict,summary,"
+            "check_snapshot,schema_version,source_kind) "
+            "VALUES (%s,current_date,'preserved request','in_scope','preserved summary',"
+            "'{}',1,'legacy_unverified')",
+            (project,),
+        )
+        for floor in (3, 1):
+            user = connection.exec_driver_sql(
+                "INSERT INTO users(portal_tenant_id,portal_region,portal_user_id) "
+                "VALUES ('anytoolai','ru',gen_random_uuid()) RETURNING id"
+            ).scalar_one()
+            owners.append(user)
+            connection.exec_driver_sql(
+                "INSERT INTO portal_policy_revisions(consumer_id,user_id,max_revision,updated_at) "
+                "VALUES ('scope-creep-guard',%s,%s,now())",
+                (user, floor),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO portal_sessions(session_hash,portal_token,user_id,consumer_id,"
+                "tenant_id,region,portal_user_id,created_at,expires_at,browser_key_hash) "
+                "SELECT repeat(%s,64),repeat('t',43),id,'scope-creep-guard',portal_tenant_id,"
+                "portal_region,portal_user_id,now(),now()+interval '10 minutes',repeat(%s,64) "
+                "FROM users WHERE id=%s",
+                (str(floor), str(floor), user),
+            )
+        tables = (
+            "portal_sessions",
+            "portal_policy_revisions",
+            "llm_command_keys",
+            "llm_operations",
+            "projects",
+            "history_entries",
+        )
+        statements = [f"SELECT to_jsonb(t)::text FROM {table} t ORDER BY 1" for table in tables]
+        before = [connection.exec_driver_sql(statement).all() for statement in statements]
+    with engine.begin() as connection:
+        migrate(connection, target="head")
+        migrate(connection, target="head")
+        assert current_revision(connection) == "0015_portal_access"
+        assert [connection.exec_driver_sql(statement).all() for statement in statements] == before
+
+    async def verify_preserved_floors():
+        database = Database(normalize_url(disposable_url))
+        try:
+            async with database.new_uow() as work:
+                store = PortalSessions(work.session)
+                now = datetime.now(UTC)
+                assert not await store.record_policy("scope-creep-guard", owners[0], 2, now)
+                assert await store.record_policy("scope-creep-guard", owners[1], 2, now)
+        finally:
+            await database.close()
+
+    asyncio.run(verify_preserved_floors())
+    with DisposablePostgres() as server, server.database() as empty_url:
+        fresh = create_engine(normalize_url(empty_url))
+        try:
+            with fresh.begin() as connection:
+                migrate(connection, target="head")
+                migrate(connection, target="head")
+                assert current_revision(connection) == "0015_portal_access"
+                assert (
+                    connection.exec_driver_sql(
+                        "SELECT count(*) FROM portal_access_revisions"
+                    ).scalar_one()
+                    == 0
+                )
+        finally:
+            fresh.dispose()
+
+
 @pytest.fixture
 def historical_commands(disposable_url):
     engine = create_engine(normalize_url(disposable_url))
