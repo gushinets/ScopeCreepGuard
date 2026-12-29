@@ -74,6 +74,43 @@ it.each([
   expect(keys[0] === keys[1]).toBe(resume)
 })
 
+it.each(['denied', 'lost'])('shares a pending recovery with a manual check when the response is %s', async outcome => {
+  const { fetcher } = workflowFixture()
+  document.cookie = 'locale=en; Path=/'
+  const parameters = { expectedRevision: '3', locale: 'en', documentLanguage: 'es' }
+  const signature = JSON.stringify(['POST', 'drafts/d1/analyses', parameters])
+  const command = { ...parameters, operationId: crypto.randomUUID() }
+  const ledger = 'scg:llm-commands:u1'
+  sessionStorage.setItem(ledger, JSON.stringify([[signature, command]]))
+  const fallback = fetcher.getMockImplementation()!
+  const posts: unknown[] = []
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  fetcher.mockImplementation(async (input, init) => {
+    if (String(input) !== '/api/v2/drafts/d1/analyses') return fallback(input, init)
+    const first = !posts.length
+    posts.push(JSON.parse(String(init?.body)))
+    await pending
+    if (first) {
+      if (outcome === 'lost') throw new TypeError('Response lost')
+      return Response.json({ error: 'errors.paidAccessRequired' }, { status: 403 })
+    }
+    return fallback(input, init)
+  })
+  const editor = await openEditor()
+  expect(posts).toEqual([command])
+  clickAction('analyses', en.check.checkScope)
+  await screen.findByText(en.result.loading)
+  await act(async () => { release() })
+  expect(posts).toEqual([command])
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    outcome === 'lost' ? en.errors.requestFailed : en.errors.paidAccessRequired,
+  )
+  editor.unmount()
+  await openEditor()
+  expect(posts).toEqual(outcome === 'lost' ? [command, command] : [command])
+})
+
 for (const [action, [label, failure]] of Object.entries(editorActions)) {
   it.each(['lost POST', 'unreadable storage', 'full storage'])('C01/C08 ' + action + ' recovers from %s', async fault => {
     const { fetcher, state, draft } = workflowFixture()
