@@ -1,6 +1,10 @@
 import { tabStorage } from '@/shared/storage/browser'
 import { ERROR_CODES } from '@/shared/api/errors'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import { WorkflowApiError } from './workflow-client'
+
+// Recovery and manual submission share one request even if the workspace remounts.
+const inFlight = new Map<string, { requests: Map<number, Promise<unknown>>; uncertain: boolean }>()
 
 /** Keeps an uncertain request's key and parameters together until acknowledgement. */
 export class WorkflowOperations {
@@ -58,17 +62,38 @@ export class WorkflowOperations {
   }
 
   private async dispatch<T>(path: string, body: Record<string, unknown>, method: string, key: string | null, signature: string): Promise<T> {
+    const epoch = sessionEpoch.current()
+    const id = key && JSON.stringify([key, signature, body.operationId])
+    const command = id
+      ? inFlight.get(id) ?? { requests: new Map<number, Promise<unknown>>(), uncertain: false }
+      : null
+    const active = command?.requests.get(epoch)
+    if (active) return active as Promise<T>
     try {
-      const result = await this.send(path, structuredClone(body), method)
+      const request = this.send(path, structuredClone(body), method)
+      if (id && command) {
+        command.requests.set(epoch, request)
+        inFlight.set(id, command)
+      }
+      const result = await request
       this.acknowledge(key, signature, body.operationId)
       return result as T
     } catch (error) {
-      const { status, terminal, code } = error as Partial<WorkflowApiError>
+      const { status, terminal, code } = (error ?? {}) as Partial<WorkflowApiError>
       const denied = status === 403 && code === ERROR_CODES.paidAccessRequired
-      if (terminal || denied || status && status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)) {
+      const rejected = denied || (status && status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status))
+      // Another sign-in may have submitted the same key and lost the response.
+      if (command && !rejected && !terminal) command.uncertain = true
+      const unresolved = command && (command.uncertain || command.requests.size > 1)
+      if (terminal || (rejected && !unresolved)) {
         this.acknowledge(key, signature, body.operationId)
       }
       throw error
+    } finally {
+      if (id && command) {
+        command.requests.delete(epoch)
+        if (!command.requests.size) inFlight.delete(id)
+      }
     }
   }
 }

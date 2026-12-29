@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import { workflowApi } from '@/features/drafts/model/workflow-client'
 import { WorkflowOperations } from '@/features/drafts/model/operations'
 
-afterEach(() => { sessionStorage.clear(); vi.unstubAllGlobals() })
+afterEach(() => { sessionEpoch.advance(); sessionStorage.clear(); vi.unstubAllGlobals() })
 
 it('C03 keeps duplicate intent and separately restores changed inputs', async () => {
   const send = vi.fn().mockRejectedValue(new Error('offline'))
@@ -14,14 +15,16 @@ it('C03 keeps duplicate intent and separately restores changed inputs', async ()
   const duplicate = commands.run(path, parameters)
   parameters.language = 'ru'
   const second = commands.run(path, parameters)
-  await Promise.allSettled([first, duplicate, second])
+  const outcomes = await Promise.allSettled([first, duplicate, second])
+  expect(outcomes.map(outcome => outcome.status)).toEqual(['rejected', 'rejected', 'rejected'])
+  expect(send).toHaveBeenCalledTimes(2)
   const [, original] = send.mock.calls[0]
-  expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
   expect(original.language).toBe('es')
-  expect(send.mock.calls[2][1].operationId).not.toBe(original.operationId)
+  expect(send.mock.calls[1][1].language).toBe('ru')
+  expect(send.mock.calls[1][1].operationId).not.toBe(original.operationId)
   const recover = vi.fn(async () => ({}))
   await new WorkflowOperations(recover, 'owner').resume('drafts/d1/')
-  expect(recover.mock.calls).toEqual([send.mock.calls[0], send.mock.calls[2]])
+  expect(recover.mock.calls).toEqual(send.mock.calls)
 })
 
 it.each([false, true])('C05 preserves the replacement after late completion, failed %s', async failed => {
@@ -29,15 +32,16 @@ it.each([false, true])('C05 preserves the replacement after late completion, fai
   let reject!: (error: Error) => void
   const late = new Promise((ok, fail) => { resolve = ok; reject = fail })
   const send = vi.fn()
-    .mockResolvedValueOnce({})
     .mockReturnValueOnce(late)
+    .mockResolvedValueOnce({})
     .mockRejectedValueOnce(new Error('offline'))
   const path = 'drafts/d1/analyses'
   const parameters = { expectedRevision: '3', locale: 'en' }
   const commands = new WorkflowOperations(send, 'owner')
-  const first = commands.run(path, parameters)
+  sessionEpoch.advance('owner')
   const old = Promise.allSettled([commands.run(path, parameters)])
-  await first
+  sessionEpoch.advance('owner')
+  await commands.run(path, parameters)
   await expect(commands.run(path, parameters)).rejects.toThrow('offline')
   if (failed) reject(Object.assign(new Error('failed'), { terminal: true }))
   else resolve({})
@@ -50,6 +54,37 @@ it.each([false, true])('C05 preserves the replacement after late completion, fai
   expect(send.mock.calls[0]).toEqual(send.mock.calls[1])
   expect(send.mock.calls[2][1].operationId).not.toBe(send.mock.calls[0][1].operationId)
   expect(recover.mock.calls).toEqual([send.mock.calls[2]])
+})
+
+it.each([
+  { first: 'denied', retry: 'none', recover: false },
+  { first: 'denied', retry: 'lost', recover: true },
+  { first: 'lost', retry: 'denied', recover: true },
+  { first: 'denied', retry: 'denied', recover: false },
+])('reconciles overlapping sign-ins with a late $first response and a $retry retry', async ({ first, retry, recover }) => {
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const answer = (outcome: string) => {
+    if (outcome === 'lost') throw new Error('Response lost')
+    return Response.json({ error: 'errors.paidAccessRequired' }, { status: 403 })
+  }
+  const provider = vi.fn()
+    .mockImplementationOnce(async () => { await pending; return answer(first) })
+    .mockImplementationOnce(async () => answer(retry))
+    .mockResolvedValueOnce(Response.json({ applied: true }))
+  vi.stubGlobal('fetch', provider)
+  sessionEpoch.advance('owner')
+  const commands = new WorkflowOperations(workflowApi, 'owner')
+  const original = commands.run('drafts/d1/analyses', { expectedRevision: '3' })
+  sessionEpoch.advance('owner')
+  if (retry !== 'none') expect(await commands.resume('drafts/d1/')).toEqual([])
+  release()
+  await expect(original).rejects.toMatchObject({ status: first === 'lost' ? 0 : 403 })
+  const reopened = new WorkflowOperations(workflowApi, 'owner')
+  expect(await reopened.resume('drafts/d1/')).toEqual(recover ? [{ applied: true }] : [])
+  const bodies = provider.mock.calls.map(([, init]) => init.body)
+  expect(bodies).toHaveLength(retry === 'none' ? 1 : recover ? 3 : 2)
+  expect(new Set(bodies).size).toBe(1)
 })
 
 it.each([401, 403, 408, 429, 503, 200, 502])('C04 handles acknowledgement status %s through a reload', async status => {
