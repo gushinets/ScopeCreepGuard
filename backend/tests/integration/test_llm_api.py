@@ -88,7 +88,27 @@ def test_dev1062_d01_both_admission_paths(disposable_url, legacy):
 
 def test_dev1062_d02_d06_replay_and_account_boundary(disposable_url):
     from integration.support import prepare_alembic
-    from portal_stand import INBOUND, INVALIDATION_PATH, invalidation_body, paid_stand
+    from integration.test_llm_pipeline import output
+    from integration.test_portal_sessions import CARD
+    from portal_stand import (
+        INBOUND,
+        INVALIDATION_PATH,
+        invalidation_body,
+        paid_stand,
+        snapshot_body,
+    )
+
+    class Adapter:
+        async def request(self, request, timeout):
+            value = output(request.schema_name, "en", "en")
+            if request.schema_name == "analysis_v1":
+                value.update(
+                    citations=[CARD["scope"]],
+                    currency=CARD["currency"],
+                    estimatedHours=1,
+                    additionalCost=CARD["hourlyRate"],
+                )
+            return ProviderResponse(json.dumps(value), input_tokens=100, output_tokens=25)
 
     prepare_alembic(disposable_url, target="head")
 
@@ -137,21 +157,40 @@ def test_dev1062_d02_d06_replay_and_account_boundary(disposable_url):
             assert mismatch.json()["error"] == "errors.operationMismatch"
             url = first.headers["Location"]
             assert (await client.get(url)).status_code == 200
-            await stand.execute(
-                "UPDATE llm_operations SET status='succeeded', result=CAST(:result AS jsonb), "
-                "finished_at=now() WHERE id=:id",
-                {"id": UUID(first.json()["operationId"]), "result": json.dumps({"applied": False})},
+            database = stand.app.state.database
+            store = LlmSQLStore(database.new_uow)
+            worker = LlmWorker(
+                lambda: WorkflowUnitOfWork(database.new_uow()),
+                store,
+                StructuredStageRunner(ProviderGateway(store, Adapter()), store),
             )
+            assert await worker.process_one()
+            status = await client.get(url)
+            assert status.status_code == 200 and status.json()["status"] == "succeeded", status.text
             terminal = await client.post(stand.admit_path, json=command)
-            assert terminal.status_code == 200 and terminal.json() == {"applied": False}
-            assert (await client.get(url)).json()["result"] == terminal.json()
+            assert terminal.status_code == 200
+            result = terminal.json()
+            assert result == status.json()["result"]
+            history_url = f"/api/v2/projects/{stand.legacy_command['projectId']}/history"
+            history = await client.get(history_url)
+            assert history.status_code == 200
+            entries = history.json()["entries"]
+            assert len(entries) == 1
+            assert entries[0]["id"] == result["historyEntryId"]
+            assert entries[0]["analysisRunId"] == result["analysisRun"]["id"]
             assert len(stand.snapshot_requests) == 1
-            denied = await client.post(
-                stand.admit_path, json=command | {"operationId": str(uuid4())}
-            )
-            assert denied.status_code == 503
+            fresh = command | {
+                "operationId": str(uuid4()),
+                "expectedRevision": result["draft"]["revision"],
+            }
+            assert (await client.post(stand.admit_path, json=fresh)).status_code == 503
+            stand.snapshot = snapshot_body(stand.account.user_id, revision=8, empty=True)
+            denied = await client.post(stand.admit_path, json=fresh)
+            assert denied.status_code == 403
+            assert denied.json()["error"] == "errors.paidAccessRequired"
             assert (await stand.login(client, unrelated)).status_code == 200
             assert (await client.get(url)).status_code == 404
+            assert (await client.get(history_url)).status_code == 404
 
     asyncio.run(exercise())
 
