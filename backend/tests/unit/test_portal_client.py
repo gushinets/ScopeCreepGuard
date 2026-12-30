@@ -149,6 +149,50 @@ def test_dev1062_b01_b03_get_and_bounded_retry(monkeypatch, transient):
         )
 
 
+@pytest.mark.parametrize(
+    "reply_at,closed_at,allowed",
+    [(1.99, 1.99, True), (1.99, 2.0, False), (2.05, 2.05, False)],
+)
+def test_dev1062_b03_retry_must_finish_before_deadline(monkeypatch, reply_at, closed_at, allowed):
+    from portal_stand import START, Clock, snapshot_body
+
+    from scope_guard.domain.auth.portal import PortalUnavailable, VerifiedOwner
+
+    config = settings(monkeypatch, overrides={"introspect_timeout": "2"}).portal
+    owner = VerifiedOwner("anytoolai", "ru", UUID(V2["user_id"]), 2, START)
+    clock = Clock(0)
+    starts = []
+
+    async def advance(seconds):
+        clock.advance(seconds)
+
+    class Reply(httpx.Response):
+        async def aclose(self):
+            await super().aclose()
+            clock.value = closed_at
+
+    def handler(request):
+        starts.append(clock())
+        if len(starts) == 1:
+            return httpx.Response(503)
+        clock.value = reply_at
+        return Reply(200, json=snapshot_body(owner.user_id))
+
+    async def exercise():
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", clock)
+        monkeypatch.setattr(asyncio, "sleep", advance)
+        async with aclosing(portal_client(config, httpx.MockTransport(handler))) as portal:
+            if allowed:
+                assert (await portal.access_snapshot(owner, lambda: START)).access_revision == 7
+            else:
+                with pytest.raises(PortalUnavailable):
+                    await portal.access_snapshot(owner, lambda: START)
+
+    asyncio.run(exercise())
+    assert starts == [0, 0.05]
+    assert clock() == closed_at
+
+
 V2 = {
     "schema_version": 2,
     "consumer_id": "scope-creep-guard",

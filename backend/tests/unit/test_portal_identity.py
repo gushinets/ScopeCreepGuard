@@ -32,7 +32,7 @@ CODE = "c" * 43
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 TOKEN = "synthetic-delegation-" + "t" * 43
 CONSUMER, TENANT, REGION = "scope-creep-guard", "anytoolai", "ru"
-USER_ID = "11111111-1111-4111-8111-111111111111"
+USER_ID = "1a2b3c4d-1111-4111-8111-111111111111"
 OTHER_USER_ID = "22222222-2222-4222-8222-222222222222"
 
 
@@ -55,7 +55,7 @@ def read_dev1062_snapshot(payload, *, policy=2):
         {"extra": 0},
         {"grants": {}},
         {"allowances": False},
-        {"user_id": USER_ID[:-1] + "A"},
+        {"user_id": USER_ID.upper()},
         {"user_id": OTHER_USER_ID},
         {"consumer_id": "other"},
         {"tenant_id": "other"},
@@ -72,10 +72,11 @@ def read_dev1062_snapshot(payload, *, policy=2):
         {"access_revision": "7"},
         {"access_revision": 7.5},
         {"access_revision": 0},
-        {"expires_at": "2026-12-21T12:00:00Z"},
+        {"refresh_after": "2026-12-21T11:59:58Z", "expires_at": "2026-12-21T11:59:59Z"},
+        {"refresh_after": "2026-12-21T11:59:59Z", "expires_at": "2026-12-21T12:00:00Z"},
         {"expires_at": "2026-12-21T12:01:00"},
         {"expires_at": "2026-12-21T15:00:00+02:00"},
-        {"expires_at": "2026-02-31T12:02:00Z"},
+        {"expires_at": "2027-02-31T12:02:00Z"},
         {"expires_at": "2026-12-21T12:00:30Z"},
     ],
 )
@@ -100,6 +101,7 @@ def test_dev1062_b05_b08_invalid_envelope(change):
         "empty_metric",
         "empty_unit",
         "bad_uuid",
+        "uppercase_uuid",
         "nested_extra",
         "missing_package_field",
         "negative",
@@ -137,6 +139,7 @@ def test_dev1062_b05_b07_b09_invalid_contents(mutation):
             "empty_metric": ("metric_key", ""),
             "empty_unit": ("unit", ""),
             "bad_uuid": ("allowance_id", "not-a-uuid"),
+            "uppercase_uuid": ("allowance_id", package["allowance_id"].upper()),
             "nested_extra": ("extra", True),
             "negative": ("quantity", -1),
             "too_high": ("quantity", 2**53),
