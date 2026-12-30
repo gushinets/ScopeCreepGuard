@@ -184,6 +184,7 @@ class PortalClient:
                 },
             )
             delay = 0.05 * (attempt + 1)
+            snapshot = None
             token = _snapshot_io.set(True)
             try:
                 async with asyncio.timeout_at(attempt_deadline):
@@ -191,14 +192,21 @@ class PortalClient:
                     try:
                         if response.status_code == 200:
                             data = await self._snapshot_body(response)
-                            return parse_snapshot(data, self._consumer_id, owner, clock())
-                        if response.status_code != 429 and not 500 <= response.status_code <= 599:
+                            snapshot = parse_snapshot(data, self._consumer_id, owner, clock())
+                        elif response.status_code == 429 or 500 <= response.status_code <= 599:
+                            delay = max(
+                                delay,
+                                _retry_delay(response.headers.get("Retry-After", ""), clock()),
+                            )
+                        else:
                             raise PortalUnavailable()
-                        delay = max(
-                            delay, _retry_delay(response.headers.get("Retry-After", ""), clock())
-                        )
                     finally:
                         await response.aclose()
+                if snapshot is not None:
+                    # Buffered reads and parsing can finish before the timeout callback runs.
+                    if loop.time() >= deadline:
+                        raise PortalUnavailable()
+                    return snapshot
             except (httpx.TransportError, TimeoutError) as error:
                 if _tls_verification_failed(error):
                     raise PortalUnavailable() from None
