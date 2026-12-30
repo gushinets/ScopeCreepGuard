@@ -56,7 +56,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const sessionEvents = useRef<AbortController | null>(null)
   const rejected = useRef(false)
   const replace = useCallback((next: Session) => {
-    // A second anonymous /me can finish while the guest action waits for the browser lock.
+    // A second anonymous /me can finish while guest entry is in flight.
     if (next.phase !== 'ready' || next.user || sessionEpoch.owner() || sessionEpoch.requestSignal().aborted) {
       sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
     }

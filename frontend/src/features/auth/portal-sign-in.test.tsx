@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router'
+import { mockBrowserLocks } from '@/test/browser-locks'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import en from '@/shared/i18n/messages/en.json'
 import { PortalSignIn } from './portal-sign-in'
@@ -187,27 +188,17 @@ it.each([
   expect(JSON.parse(String(started(fetcher)[0][1]?.body))).toEqual({ returnTo: expected })
 })
 
-function browserLocks() {
-  let queue = Promise.resolve()
-  const request = vi.fn((_name: string, run: () => Promise<unknown>) => {
-    const result = queue.then(run)
-    queue = result.then(() => undefined, () => undefined)
-    return result
-  })
-  vi.stubGlobal('navigator', { locks: { request } })
-  return request
-}
-
 const guestResponse = (target: string) => Response.json({ user: { id: 'guest' }, guest: true },
   { headers: { 'X-SCG-Logout-Target': target } })
 
-it('keeps guest navigation after a preceding anonymous focus check releases the lock', async () => {
-  const request = browserLocks()
+it('keeps guest navigation when an anonymous focus check finishes during guest entry', async () => {
+  mockBrowserLocks()
   let release!: () => void
+  let finishGuest!: () => void
   let checks = 0
-  const fetcher = serve(path => {
+  serve(path => {
     if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
-    if (path === '/api/auth/guest') return guestResponse('selected')
+    if (path === '/api/auth/guest') return new Promise(resolve => { finishGuest = () => resolve(guestResponse('selected')) })
     if (path === '/api/auth/me' && ++checks === 2) return new Promise(resolve => { release = () => resolve(guest(path)) })
     return guest(path)
   })
@@ -215,9 +206,9 @@ it('keeps guest navigation after a preceding anonymous focus check releases the 
   await screen.findByRole('button', { name: en.auth.guestAction })
   fireEvent.focus(window)
   fireEvent.click(await screen.findByRole('button', { name: en.auth.guestAction }))
-  expect(request).toHaveBeenCalledTimes(3)
-  expect(fetcher.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
-  release()
+  await waitFor(() => expect(finishGuest).toBeTypeOf('function'))
+  await act(async () => release())
+  finishGuest()
   await screen.findByText('history page')
 })
 
@@ -248,7 +239,7 @@ it.each(['selected', 'replacement'])('only follows the same guest after focus ad
 })
 
 it('moves guest entry to the callback origin with the requested destination', async () => {
-  browserLocks()
+  mockBrowserLocks()
   serve(path => path === '/api/auth/entry' ? Response.json({ guestEnabled: true })
     : path === '/api/auth/guest' ? Response.json({ startUrl: 'http://localhost:3000/login' }) : guest(path))
   const leave = renderSignIn('/login?returnTo=/history')
