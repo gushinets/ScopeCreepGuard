@@ -12,18 +12,21 @@ from fastapi import APIRouter, Request
 from scope_guard.domain.auth.portal import (
     CALLBACK_PATH,
     MAX_DELEGATION_SECONDS,
-    SESSION_TOKEN,
     digest,
     local_destination,
 )
 from scope_guard.domain.auth.validation import AuthError
 from scope_guard.services.activity.context import browser_key
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
+from scope_guard.services.auth.use_cases import GUEST_SESSION_TOKEN, SessionOwner, has_session_token
 from starlette.responses import JSONResponse
 
+from scope_guard_api.client_source import client_source
 from scope_guard_api.contracts import (
     AuthCallbackResponse,
+    AuthEntryResponse,
     AuthLogoutResponse,
+    AuthModeResponse,
     AuthResponse,
     AuthStartResponse,
     ErrorResponse,
@@ -108,6 +111,54 @@ def refuse(error: ApiError) -> JSONResponse:
     return JSONResponse({"error": error.code.value}, error.status, headers=NO_STORE)
 
 
+@router.get("/entry", response_model=AuthModeResponse)
+async def entry(request: Request):
+    return JSONResponse(
+        {"guestEnabled": request.app.state.settings.guest_enabled}, headers=NO_STORE
+    )
+
+
+def entry_url(request: Request) -> str | None:
+    callback = request.app.state.settings.portal_callback_url
+    origin = request.headers.get("origin")
+    if callback and origin and origin != callback.removesuffix(CALLBACK_PATH):
+        return callback.removesuffix(CALLBACK_PATH) + ENTRY_PATH
+    return None
+
+
+@router.post(
+    "/guest",
+    response_model=AuthResponse | AuthEntryResponse,
+    responses={200: TARGET_RESPONSE, 429: {"model": ErrorResponse}},
+)
+async def guest(request: Request, service: AuthDependency):
+    try:
+        await body(request, set())
+    except ApiError as error:
+        return refuse(error)
+    settings = request.app.state.settings
+    if not settings.guest_enabled:
+        return refuse(ApiError(ErrorCode.guest_disabled, 403))
+    if entry := entry_url(request):
+        return JSONResponse({"startUrl": entry}, headers=NO_STORE)
+    source = await client_source(request)
+    source_key = hmac.digest(
+        settings.auth_secret.get_secret_value().encode(), f"guest:{source}".encode(), "sha256"
+    ).hex()
+    current = request.cookies.get(SESSION_COOKIE_NAME)
+    owner, token, expires_at = await service.start_guest(
+        current, source_key, settings.guest_sessions_per_ip_hour
+    )
+    response = owner_response(owner)
+    if token and expires_at is not None:
+        now = datetime.fromtimestamp(request.app.state.clock(), UTC)
+        session_cookie(response, request, token, max(1, int((expires_at - now).total_seconds())))
+    selected = token or current
+    if selected and has_session_token(selected):
+        response.headers[TARGET_HEADER] = logout_target(selected)
+    return response
+
+
 @router.post("/start", response_model=AuthStartResponse, openapi_extra=START_REQUEST)
 async def start(request: Request, service: AuthDependency):
     try:
@@ -115,12 +166,7 @@ async def start(request: Request, service: AuthDependency):
     except ApiError as error:
         return refuse(error)
     return_to = local_destination(values.get("returnTo"))
-    callback = request.app.state.settings.portal_callback_url
-    callback_origin = callback.removesuffix(CALLBACK_PATH) if callback else None
-    origin = request.headers.get("origin")
-    if callback_origin and origin and origin != callback_origin:
-        # Only the callback host's cookie can redeem the state, so its page starts the attempt.
-        entry = callback_origin + ENTRY_PATH
+    if entry := entry_url(request):
         destination = quote(return_to, safe="")
         return JSONResponse({"startUrl": f"{entry}?returnTo={destination}"}, headers=NO_STORE)
     url, attempt_id = await service.start(browser_key.get(), return_to)
@@ -169,6 +215,13 @@ def auth_failure(error: AuthError) -> JSONResponse:
     return JSONResponse({"error": ErrorCode(error.code).value}, error.status, headers=headers)
 
 
+def owner_response(owner: SessionOwner) -> JSONResponse:
+    return JSONResponse(
+        {"user": {"id": owner["id"]}, **({"guest": True} if owner.get("guest") else {})},
+        headers=NO_STORE,
+    )
+
+
 @router.get(
     "/me",
     response_model=AuthResponse,
@@ -177,13 +230,13 @@ def auth_failure(error: AuthError) -> JSONResponse:
 async def me(request: Request, service: AuthDependency):
     token = request.cookies.get(SESSION_COOKIE_NAME)
     try:
-        response = JSONResponse({"user": await session_owner(request, service)}, headers=NO_STORE)
+        response = owner_response(await session_owner(request, service))
     except AuthError as error:
         if error.status != 503:
             raise
         response = auth_failure(error)
     # Even when Portal is unavailable the tab can identify which cookie to sign out.
-    if token and SESSION_TOKEN.fullmatch(token):
+    if token and has_session_token(token):
         response.headers[TARGET_HEADER] = logout_target(token)
     return response
 
@@ -222,13 +275,18 @@ def issue_logout_retry(
     attempt = request.cookies.get(LOGIN_ATTEMPT, "")
     if not re.fullmatch(r"[a-f0-9]{32}", attempt):
         attempt = ""
-    deadline = ceil(request.app.state.clock()) + MAX_DELEGATION_SECONDS
+    lifetime = (
+        request.app.state.settings.guest_ttl_seconds
+        if GUEST_SESSION_TOKEN.fullmatch(token)
+        else MAX_DELEGATION_SECONDS
+    )
+    deadline = ceil(request.app.state.clock()) + lifetime
     reference = f"{session_hash}.{browser}.{attempt}.{deadline}"
     response.headers[TARGET_HEADER] = target
     response.set_cookie(
         LOGOUT_RETRY + target,
         f"{reference}.{retry_signature(secret, reference)}",
-        max_age=MAX_DELEGATION_SECONDS,
+        max_age=lifetime,
         path=LOGOUT_PATH,
         secure=request.app.state.settings.production,
         httponly=True,
@@ -272,7 +330,7 @@ async def logout(request: Request, service: AuthDependency):
         except Exception:
             return JSONResponse({"error": ErrorCode.request_failed.value}, 503, headers=NO_STORE)
         # A different cookie warrants a check, but only /me can identify its owner.
-        check_session = bool(token and SESSION_TOKEN.fullmatch(token))
+        check_session = has_session_token(token)
         response = JSONResponse({"ok": True, "checkSession": check_session}, headers=NO_STORE)
         response.delete_cookie(
             LOGOUT_RETRY + target,
@@ -287,7 +345,7 @@ async def logout(request: Request, service: AuthDependency):
         await service.logout(token, browser)
     except Exception:
         response = JSONResponse({"error": ErrorCode.request_failed.value}, 503, headers=NO_STORE)
-        if secret and browser and token and SESSION_TOKEN.fullmatch(token):
+        if secret and browser and token and has_session_token(token):
             issue_logout_retry(response, request, secret, token, browser)
     else:
         response = JSONResponse({"ok": True}, headers=NO_STORE)

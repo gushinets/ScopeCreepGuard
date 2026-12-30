@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 from scope_guard.domain.auth.validation import AuthError
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
-from scope_guard.services.auth.use_cases import AuthService
+from scope_guard.services.auth.use_cases import AuthService, GuestSession, SessionOwner
 
 import scope_guard_api.bootstrap as bootstrap
 
@@ -42,7 +42,7 @@ def profile_service(request: Request):
     return bootstrap.profile_service(request)
 
 
-async def session_owner(request: Request, service: AuthService) -> dict[str, str]:
+async def session_owner(request: Request, service: AuthService) -> SessionOwner:
     return await service.owner(request.cookies.get(SESSION_COOKIE_NAME))
 
 
@@ -52,7 +52,10 @@ async def current_owner(request: Request, service: AuthDependency) -> dict[str, 
     # A tab can still display A after another tab has switched the shared cookie to B.
     if request.headers.get("X-SCG-Owner", owner["id"]) != owner["id"]:
         raise AuthError("errors.authRequired", 401)
-    request.state.verified_session = verified
+    if isinstance(verified, GuestSession):
+        request.state.guest_session = verified.session_hash
+    else:
+        request.state.verified_session = verified
     return owner
 
 

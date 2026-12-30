@@ -73,7 +73,7 @@ def test_dev1062_a01_new_head_empty_and_populated(
     with engine.begin() as connection:
         migrate(connection, target="head")
         migrate(connection, target="head")
-        assert current_revision(connection) == "0015_portal_access"
+        assert current_revision(connection) == "0017_guest_limits"
         assert [connection.exec_driver_sql(statement).all() for statement in statements] == before
 
     async def verify_preserved_floors():
@@ -94,7 +94,7 @@ def test_dev1062_a01_new_head_empty_and_populated(
             with fresh.begin() as connection:
                 migrate(connection, target="head")
                 migrate(connection, target="head")
-                assert current_revision(connection) == "0015_portal_access"
+                assert current_revision(connection) == "0017_guest_limits"
                 assert (
                     connection.exec_driver_sql(
                         "SELECT count(*) FROM portal_access_revisions"
@@ -249,11 +249,15 @@ def test_b08_upgrade_reserves_existing_keys_or_rejects_ambiguity(historical_comm
         ).one() == (key, operation, "alias")
 
 
-def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposable_url):
+@pytest.mark.parametrize(
+    "release",
+    ["0007_nonblocking_llm", "0014_llm_command_keys", "0015_portal_access", "0016_guest_sessions"],
+)
+def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposable_url, release):
     engine = create_engine(normalize_url(disposable_url))
     try:
         with engine.begin() as connection:
-            migrate(connection, target="0007_nonblocking_llm")
+            migrate(connection, target=release)
             connection.exec_driver_sql("SET LOCAL search_path TO public")
             connection.exec_driver_sql(
                 "INSERT INTO users(email,password_hash) VALUES ('upgrade@example.test','synthetic')"
@@ -272,13 +276,55 @@ def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposabl
                 "check_snapshot,schema_version,source_kind) SELECT id,'2026-10-01',"
                 "'preserved','in_scope','original','{}',1,'legacy_unverified' FROM projects"
             )
+            tables = ["users", "projects", "drafts", "history_entries"]
+            if release != "0007_nonblocking_llm":
+                portal_user = uuid4()
+                owner = connection.exec_driver_sql(
+                    "INSERT INTO users(portal_tenant_id,portal_region,portal_user_id) "
+                    "VALUES('anytoolai','ru',%s) RETURNING id",
+                    (portal_user,),
+                ).scalar_one()
+                connection.exec_driver_sql("INSERT INTO profiles(user_id) SELECT id FROM users")
+                connection.exec_driver_sql(
+                    "INSERT INTO profile_preferences(profile_id) SELECT id FROM profiles"
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO llm_operations(owner_id,project_id,draft_id,source_revision,kind,"
+                    "command_key,request_hash,frozen_input,input_hash,policy,status,deadline_at) "
+                    "SELECT p.user_id,p.id,d.id,d.revision,'check',gen_random_uuid(),"
+                    "repeat('d',64),"
+                    "'{}',repeat('e',64),'{}','queued',now()+interval '1 hour' FROM projects p "
+                    "JOIN drafts d ON d.project_id=p.id"
+                )
+                assert (
+                    connection.exec_driver_sql("SELECT count(*) FROM llm_command_keys").scalar_one()
+                    == 1
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO portal_sessions(browser_key_hash,session_hash,portal_token,"
+                    "user_id,consumer_id,tenant_id,region,portal_user_id,expires_at) "
+                    "VALUES(repeat('a',64),repeat('b',64),repeat('c',43),%s,"
+                    "'scope-creep-guard','anytoolai','ru',%s,now()+interval '30 minutes')",
+                    (owner, portal_user),
+                )
+                tables += [
+                    "profiles",
+                    "profile_preferences",
+                    "portal_sessions",
+                    "llm_operations",
+                    "llm_command_keys",
+                ]
             before = {
-                table: connection.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t").all()
-                for table in ("users", "projects", "drafts", "history_entries")
+                table: connection.exec_driver_sql(
+                    f"SELECT to_jsonb(t) FROM {table} t ORDER BY to_jsonb(t)"
+                ).all()
+                for table in tables
             }
         with engine.begin() as connection:
             migrate(connection, target="head")
             assert current_revision(connection) == current_head(connection)
+            migrate(connection, target="head")
+            assert current_revision(connection) == "0017_guest_limits"
             for table, expected in before.items():
                 if table == "users":
                     # 0009 and 0011 add historical columns; 0012 adds the unbound Portal
@@ -288,22 +334,31 @@ def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposabl
                         (
                             {
                                 **row,
-                                "email_verified_at": None,
-                                "password_changed_at": None,
-                                "portal_tenant_id": None,
-                                "portal_region": None,
-                                "portal_user_id": None,
+                                **(
+                                    {
+                                        "email_verified_at": None,
+                                        "password_changed_at": None,
+                                        "portal_tenant_id": None,
+                                        "portal_region": None,
+                                        "portal_user_id": None,
+                                    }
+                                    if release == "0007_nonblocking_llm"
+                                    else {}
+                                ),
+                                "is_guest": False,
                             },
                         )
                         for (row,) in expected
                     ]
                 assert (
-                    connection.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t").all()
+                    connection.exec_driver_sql(
+                        f"SELECT to_jsonb(t) FROM {table} t ORDER BY to_jsonb(t) - 'is_guest'"
+                    ).all()
                     == expected
                 )
         with engine.begin() as connection:
             with pytest.raises(ValueError, match="migration_downgrade_refused"):
-                migrate(connection, target="0007_nonblocking_llm")
+                migrate(connection, target=release)
         with engine.begin() as connection:
             migrate(connection, target="head")
     finally:
@@ -368,6 +423,7 @@ def test_populated_recovery_upgrade_drops_local_auth_and_keeps_history(disposabl
                 "portal_tenant_id": None,
                 "portal_region": None,
                 "portal_user_id": None,
+                "is_guest": False,
             }
             assert connection.exec_driver_sql("SELECT count(*) FROM projects").scalar_one() == 1
             # An unbound historical owner can never receive a server session.
@@ -397,6 +453,7 @@ def test_head_drift_is_detected_before_any_change(disposable_url):
             with pytest.raises(SchemaCompatibilityError):
                 verify_runtime_schema(connection)
         for ddl in (
+            "ALTER TABLE guest_sessions DROP CONSTRAINT guest_sessions_is_guest_check",
             "ALTER TABLE portal_sessions DROP CONSTRAINT portal_sessions_portal_token_check",
             "CREATE TABLE unexpected_table(id integer)",
             "ALTER TABLE users DROP CONSTRAINT users_portal_identity_check",
@@ -409,6 +466,21 @@ def test_head_drift_is_detected_before_any_change(disposable_url):
                 assert current_revision(connection) == current_head(connection)
     finally:
         engine.dispose()
+
+
+def test_dev1061_b02_damaged_previous_head_cannot_advance(disposable_url):
+    engine = create_engine(normalize_url(disposable_url))
+    with engine.begin() as connection:
+        migrate(connection, target="0015_portal_access")
+        connection.exec_driver_sql("ALTER TABLE users DROP CONSTRAINT users_portal_identity_check")
+        with pytest.raises(SchemaCompatibilityError):
+            migrate(connection, target="head")
+        assert current_revision(connection) == "0015_portal_access"
+        assert (
+            connection.exec_driver_sql("SELECT to_regclass('public.guest_sessions')").scalar()
+            is None
+        )
+    engine.dispose()
 
 
 def test_database_lock_timeout_is_bounded_and_retryable(disposable_url, monkeypatch, caplog):

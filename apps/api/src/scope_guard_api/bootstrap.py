@@ -92,6 +92,8 @@ def auth_service(request: Request) -> AuthService:
         getattr(state, "portal", None),
         state.settings.portal_consumer_id or "",
         lambda: datetime.fromtimestamp(state.clock(), UTC),
+        guest_enabled=state.settings.guest_enabled,
+        guest_ttl_seconds=state.settings.guest_ttl_seconds,
     )
 
 
@@ -305,6 +307,10 @@ def llm_operations_service(request: Request):
         )
         if metered
         else None,
+        guest_session=getattr(request.state, "guest_session", None),
+        guest_limit=state.settings.guest_max_operations,
+        guest_daily_limit=state.settings.guest_operations_per_day,
+        clock=lambda: datetime.fromtimestamp(state.clock(), UTC),
     )
 
 

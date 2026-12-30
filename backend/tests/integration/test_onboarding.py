@@ -3,7 +3,8 @@
 import asyncio
 
 import pytest
-from integration.support import portal_owner
+from integration.support import portal_owner, prepare_alembic
+from portal_stand import portal_app, start_guest
 from sqlalchemy import create_engine, text
 
 from scope_guard.database.migrations import migrate
@@ -12,6 +13,36 @@ from scope_guard.database.session import Database, normalize_url
 from scope_guard.services.profiles.service import ProfileService
 
 pytestmark = pytest.mark.integration
+
+
+def test_dev1061_b06_guest_onboarding_is_independent_and_survives_restart(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        path = "/api/v2/profile/onboarding"
+        async with portal_app(disposable_url, guest_enabled=True, workflow_v2=True) as (stand, g1):
+            await start_guest(g1)
+            for event in ("form_opened", "project_saved"):
+                assert (await g1.post(path, json={"event": event})).status_code == 200
+            async with stand.browser() as g2:
+                await start_guest(g2)
+                assert (await g2.post(path, json={"event": "skip"})).status_code == 200
+                cookies = [client.cookies["scg_session"] for client in (g1, g2)]
+        async with portal_app(disposable_url, guest_enabled=True, workflow_v2=True) as (
+            stand,
+            portal,
+        ):
+            assert (await stand.login(portal, stand.double.account())).status_code == 200
+            assert (await portal.get(path)).json() == {"status": "not_started", "step": 0}
+            for cookie, status, step in zip(
+                cookies, ("in_progress", "skipped"), (2, 0), strict=True
+            ):
+                async with stand.browser(scg_session=cookie) as guest:
+                    response = await guest.get(path)
+                    assert response.status_code == 200
+                    assert response.json() == {"status": status, "step": step}
+
+    asyncio.run(exercise())
 
 
 def test_existing_profiles_are_exempt_new_profiles_are_eligible(disposable_url):

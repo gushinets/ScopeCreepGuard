@@ -1,4 +1,5 @@
 import { apiFetch } from '@/shared/api/client'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import type { components } from '@/shared/api/generated'
 import type { Locale } from '@/shared/i18n/config'
 
@@ -47,8 +48,10 @@ export async function fetchDraftCollection(filters: DraftFilters, page: { limit:
   return (await apiFetch(`/api/v2/drafts?${query}`, { cache: 'no-store' })).json() as Promise<DraftCollection>
 }
 async function download(path: string, filename: string, stillCurrent: () => boolean = () => true) {
+  const session = sessionEpoch.requestSignal()
   const response = await apiFetch(path, { cache: 'no-store' })
   const blob = await response.blob()
+  session.throwIfAborted()
   if (!stillCurrent()) throw new Error('Draft changed during export')
   const url = URL.createObjectURL(blob)
   try {

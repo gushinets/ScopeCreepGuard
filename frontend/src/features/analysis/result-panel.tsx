@@ -8,7 +8,10 @@ import {
 } from 'lucide-react'
 import { useLocale, useTranslations } from 'use-intl'
 import { commercialSignature } from '@/features/change-orders/contracts'
-import { Button } from '@/shared/ui/button'
+import { Link } from 'react-router'
+import { ApiClientError } from '@/shared/api/client'
+import { ERROR_CODES } from '@/shared/api/errors'
+import { Button, buttonVariants } from '@/shared/ui/button'
 import { ScopeAssessment } from '@/features/analysis/scope-assessment'
 import { ClientReply } from '@/features/analysis/client-reply'
 import { ChangeOrder } from '@/features/change-orders'
@@ -71,6 +74,14 @@ function LoadingState() {
   )
 }
 
+function GuestQuotaNotice() {
+  const t = useTranslations()
+  return <>
+    <p role="alert" className="mt-4 text-sm text-outscope-text">{t(ERROR_CODES.guestQuotaExceeded)}</p>
+    <Link to="/login" className={buttonVariants({ className: 'mt-4' })}>{t('auth.portalAction')}</Link>
+  </>
+}
+
 function ErrorState({ onRetry }: { onRetry: () => void }) {
   const t = useTranslations()
   const { analysisError } = { ...useProjects(), ...useDrafts(), ...useAnalysis(), ...useSession(), ...useAgreements(), ...useWorkspaceNavigation() }
@@ -87,12 +98,12 @@ function ErrorState({ onRetry }: { onRetry: () => void }) {
         <h3 className="mt-4 text-base font-semibold text-foreground">
           {t('result.errorTitle')}
         </h3>
-        <p role="alert" className="mt-1.5 text-sm leading-relaxed text-muted-foreground text-pretty">
-          {analysisError ? t(analysisError) : t('result.errorDescription')}
-        </p>
-        <Button type="button" onClick={onRetry} className="mt-4 h-9">
-          {t('result.tryAgain')}
-        </Button>
+        {analysisError === ERROR_CODES.guestQuotaExceeded ? <GuestQuotaNotice /> : <>
+          <p role="alert" className="mt-1.5 text-sm leading-relaxed text-muted-foreground text-pretty">
+            {analysisError ? t(analysisError) : t('result.errorDescription')}
+          </p>
+          <Button type="button" onClick={onRetry} className="mt-4 h-9">{t('result.tryAgain')}</Button>
+        </>}
       </div>
     </PanelFrame>
   )
@@ -134,7 +145,9 @@ function ResultState() {
   useEffect(() => { setDocumentLanguage(result?.clientLanguage ?? '') }, [result?.clientLanguage])
   const languageError = documentLanguage && !supportedClientLanguage(documentLanguage) ? t('errors.clientLanguageUnsupported') : ''
   const [generating, setGenerating] = useState(false)
-  const [estimateError, setEstimateError] = useState('')
+  type ActionError = 'result.changeOrderError' | 'result.clientLanguageError' | 'reply.regenerateError'
+  const [actionError, setActionError] = useState<ActionError | typeof ERROR_CODES.guestQuotaExceeded | ''>('')
+  const quotaExceeded = actionError === ERROR_CODES.guestQuotaExceeded
 
   if (!result || !selectedProject) return null
 
@@ -142,34 +155,22 @@ function ResultState() {
 
   const needsEstimate = !!draftDocument?.changeOrder && (invalidAiEstimate(draftDocument.changeOrder, material.hasAdditionalWork) || !material.estimateValid || material.commercialSignature !== commercialSignature(currentProject ?? selectedProject, draftDocument.changeOrder.endDate || selectedProject.endDate || ''))
 
-  async function refreshEstimate() {
-    if (!selectedProject) return
+  async function generate(action: () => Promise<unknown>, fallback: ActionError = 'result.changeOrderError') {
     setGenerating(true)
-    setEstimateError('')
-    try { await createEstimate() }
-    catch { setEstimateError(t('result.changeOrderError')) }
-    finally { setGenerating(false) }
+    setActionError('')
+    try { await action() }
+    catch (error) {
+      setActionError(error instanceof ApiClientError && error.code === ERROR_CODES.guestQuotaExceeded ? error.code : fallback)
+    } finally { setGenerating(false) }
   }
 
-  async function openChangeOrder() {
-    if (!selectedProject) return
-    setGenerating(true)
-    setEstimateError('')
-    try { await prepareAgreement() }
-    catch { setEstimateError(t('result.changeOrderError')) }
-    finally { setGenerating(false) }
-  }
-
-  async function applyClientLanguage() {
+  function applyClientLanguage() {
     const code = supportedClientLanguage(documentLanguage)
-    if (!code || !selectedProject) return
-    setGenerating(true)
-    setEstimateError('')
-    try {
+    if (!code) return
+    return generate(async () => {
       const cancelled = await changeClientLanguage(code)
       setDocumentLanguage(cancelled ? material.clientLanguage ?? '' : code)
-    } catch { setEstimateError(t('result.clientLanguageError')) }
-    finally { setGenerating(false) }
+    }, 'result.clientLanguageError')
   }
 
   return (
@@ -202,7 +203,8 @@ function ResultState() {
         result={material}
         document={draftDocument?.reply}
         onDocumentChange={updateReply}
-        onRegenerate={regenerate}
+        onRegenerate={() => generate(regenerate, 'reply.regenerateError')}
+        regenerationDisabled={quotaExceeded}
         disabled={generating || !!workflow?.archived || false}
         projectId={selectedProject.id}
         request={analyzedRequest ?? ''}
@@ -214,7 +216,7 @@ function ResultState() {
           <select id="co-document-language" aria-invalid={!!languageError} aria-describedby="client-language-feedback" disabled={generating || isSavingDraft || !!workflow?.archived} value={documentLanguage} onChange={(e) => setDocumentLanguage(e.target.value)} className="min-w-0 rounded-lg border border-input bg-background px-3 py-2 text-sm">
             {[...new Set<string>([...PDF_CLIENT_LANGUAGES, 'pt-BR', ...(supportedClientLanguage(documentLanguage) ? [documentLanguage] : [])])].map(code => <option key={code} value={code}>{languageName(code)}</option>)}
           </select>
-          <Button type="button" variant="outline" disabled={generating || isSavingDraft || !!workflow?.archived || !supportedClientLanguage(documentLanguage)} onClick={() => void applyClientLanguage()}>{generating ? t('result.generatingClientMaterials') : t('result.applyClientLanguage')}</Button>
+          <Button type="button" variant="outline" disabled={quotaExceeded || generating || isSavingDraft || !!workflow?.archived || !supportedClientLanguage(documentLanguage)} onClick={() => void applyClientLanguage()}>{generating ? t('result.generatingClientMaterials') : t('result.applyClientLanguage')}</Button>
         </div>
         <p id="client-language-feedback" role={languageError ? 'alert' : undefined} className="mt-2 text-xs text-muted-foreground">{languageError || t('result.supportedClientLanguages')}</p>
       </section>
@@ -222,16 +224,16 @@ function ResultState() {
       <div id="result-panel-agreement" role="tabpanel" aria-labelledby="result-tab-agreement" hidden={tab !== 'agreement'} tabIndex={0}>
       <OnboardingSlot step={6} />
       <div className="result-content">
-      {needsEstimate && <Button type="button" variant="outline" className="self-start" disabled={generating || !!workflow?.archived} onClick={() => void refreshEstimate()}>{generating ? t('result.generatingChangeOrder') : t('result.refreshEstimate')}</Button>}
+      {needsEstimate && <Button type="button" variant="outline" className="self-start" disabled={quotaExceeded || generating || !!workflow?.archived} onClick={() => void generate(createEstimate)}>{generating ? t('result.generatingChangeOrder') : t('result.refreshEstimate')}</Button>}
       {user && draftDocument?.changeOrder ? (
         <ChangeOrder result={material} projectName={selectedProject.name} projectId={selectedProject.id} historyId={currentHistoryEntryId ?? draftSessionId} userId={user.id} draft={draftDocument.changeOrder} onDraftChange={updateChangeOrder} disabled={generating || !!workflow?.archived || false} draftId={currentDraftId} savedUnchanged={!isDraftDirty} durableWorkflow onDownloadPdf={downloadAgreementPdf} />
       ) : (
-        <Button type="button" variant="outline" className="h-9 self-start" onClick={() => void openChangeOrder()} disabled={generating || !!workflow?.archived}>
+        <Button type="button" variant="outline" className="h-9 self-start" onClick={() => void generate(prepareAgreement)} disabled={quotaExceeded || generating || !!workflow?.archived}>
           {generating ? t('result.generatingChangeOrder') : t('result.prepareAgreement')}
         </Button>
       )}
       </div></div>
-      {estimateError && <p role="alert" className="mt-4 text-sm text-outscope-text">{estimateError}</p>}
+      {quotaExceeded ? <GuestQuotaNotice /> : actionError && <p role="alert" className="mt-4 text-sm text-outscope-text">{t(actionError)}</p>}
     </div>
   )
 }

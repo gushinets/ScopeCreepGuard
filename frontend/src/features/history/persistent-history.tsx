@@ -1,4 +1,5 @@
 import { apiFetch } from '@/shared/api/client'
+import { sessionEpoch } from '@/shared/api/session-epoch'
 import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'use-intl'
@@ -27,9 +28,12 @@ function ExportItem({ initial }: { initial: DocumentExport }) {
     try { setItem((await workflowApi<{ export: DocumentExport }>(`exports/${item.id}/retry`, { operationId: retryKey.current })).export); retryKey.current = crypto.randomUUID(); setError(false) } catch { setError(true) }
   }
   async function download() {
+    const session = sessionEpoch.requestSignal()
     try {
       const response = await apiFetch(`/api/v2/exports/${item.id}/download`, { cache: 'no-store' })
-      const url = URL.createObjectURL(await response.blob())
+      const blob = await response.blob()
+      session.throwIfAborted()
+      const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a'); anchor.href = url; anchor.download = `change-order-${item.id}.pdf`; anchor.click()
       setTimeout(() => URL.revokeObjectURL(url), 10000)
       setError(false)

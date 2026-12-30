@@ -37,6 +37,8 @@ from scope_guard_api.workflow_boundary import WorkflowBoundary
 
 def create_app(settings: Settings | None = None, clock: Callable[[], float] = time.time) -> FastAPI:
     settings = settings if settings is not None else Settings()
+    if settings.guest_enabled and not settings.portal_authorize_url:
+        raise ValueError("Portal must be configured when guest access is enabled")
 
     application = FastAPI(
         title="Scope Creep Guard API",

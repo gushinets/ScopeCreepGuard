@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { PublicAuthLayout } from '@/app/layout'
+import { mockBrowserLocks } from '@/test/browser-locks'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import en from '@/shared/i18n/messages/en.json'
 import { CALLBACK_PATH, captureCallback, clearCallback, currentCallback, type PortalCallback } from './portal'
@@ -62,6 +63,7 @@ function renderRoutes(leave: (url: string) => void, entry = CALLBACK_PATH) {
             <Route path={CALLBACK_PATH} element={<PortalCallbackPage />} />
             <Route element={<PublicAuthLayout />}>
               <Route path="/login" element={<PortalSignIn leave={leave} />} />
+              <Route path="/register" element={<PortalSignIn leave={leave} />} />
             </Route>
             <Route path="/" element={<p>workspace home</p>} />
           </Routes>
@@ -79,6 +81,45 @@ afterEach(() => {
   cleanup(); clearCallback(); vi.unstubAllGlobals()
   window.history.replaceState(null, '', '/')
   document.cookie = 'locale=; Max-Age=0; Path=/'
+})
+
+it.each(['/login', '/register'])('DEV-1061 E03 lets an active guest open %s for Portal', async path => {
+  const fetcher = serve(url => {
+    if (url === '/api/auth/me') return Response.json({ user: { id: 'guest' }, guest: true })
+    if (url === '/api/auth/start') return Response.json({ authorizeUrl: AUTHORIZE })
+    return anonymous(url)
+  })
+  const leave = vi.fn()
+  renderRoutes(leave, path)
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  await waitFor(() => expect(leave).toHaveBeenCalledWith(AUTHORIZE))
+  expect(screen.getByTestId('owner').textContent).toBe('guest')
+  expect(fetcher.mock.calls.some(([url]) => url === '/api/auth/guest')).toBe(false)
+})
+
+it.each([200, 401])('DEV-1061 E03 switches from a guest only on a successful callback (%s)', async status => {
+  seed(pair('guest'))
+  let guest = true
+  const fetcher = serve(path => {
+    if (path === '/api/auth/me') return Response.json({ user: { id: guest ? 'guest' : 'A' }, ...(guest ? { guest: true } : {}) })
+    if (path === '/api/auth/callback') {
+      if (status === 401) return Response.json({ error: 'errors.portalLoginInvalid' }, { status })
+      guest = false
+      return Response.json({ user: { id: 'A' }, returnTo: '/' })
+    }
+    return anonymous(path)
+  })
+  renderRoutes(vi.fn())
+  if (status === 401) {
+    fireEvent.click(await screen.findByRole('button', { name: en.auth.portalRetry }))
+    await screen.findByRole('button', { name: en.auth.portalAction })
+    expect(screen.getByTestId('owner').textContent).toBe('guest')
+  } else {
+    await screen.findByText('workspace home')
+    expect(screen.getByTestId('owner').textContent).toBe('A')
+  }
+  expect(exchanged(fetcher)).toHaveLength(1)
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
 })
 
 it('exchanges the erased pair once and resumes the saved destination', async () => {
@@ -186,4 +227,76 @@ it('ignores an answer that arrives after the visitor left the callback page', as
   view.unmount()
   await act(async () => { release(Response.json({ user: { id: 'owner' }, returnTo: '/history' })); await Promise.resolve() })
   expect(screen.queryByText('history page')).toBeNull()
+})
+
+it.each(['guest', 'callback'])('serializes cookie writes when %s starts first in another tab', async first => {
+  const request = mockBrowserLocks()
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const writes: string[] = []
+  serve(async path => {
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    if (path === '/api/auth/guest' || path === '/api/auth/callback') {
+      writes.push(path)
+      if (writes.length === 1) await pending
+      return Response.json({ user: { id: 'portal' }, returnTo: '/history' })
+    }
+    return anonymous(path)
+  })
+  renderRoutes(vi.fn(), '/login')
+  const guest = await screen.findByRole('button', { name: en.auth.guestAction })
+  const startGuest = () => fireEvent.click(guest)
+  const callback = () => { seed(pair('race')); renderCallback() }
+  const [start, other] = first === 'guest' ? [startGuest, callback] : [callback, startGuest]
+  start()
+  await waitFor(() => expect(writes).toEqual(['/api/auth/' + first]))
+  await act(async () => { other() })
+  expect(request).toHaveBeenCalledTimes(4)
+  expect(writes).toHaveLength(1)
+  release()
+  await waitFor(() => expect(writes).toHaveLength(2))
+  await screen.findByText('history page')
+})
+
+it.each(['broadcast', 'focus'])('DEV-1061 E05 invalidates a delayed guest read in another tab on %s', async via => {
+  mockBrowserLocks()
+  if (via === 'focus') vi.stubGlobal('BroadcastChannel', undefined)
+  const guest = () => Response.json({ user: { id: 'G1' }, guest: true })
+  let signedIn = false
+  let delay = false
+  let release!: () => void
+  let guestRead: AbortSignal | undefined
+  const fetcher = serve((path, init) => {
+    if (path === '/api/auth/me') {
+      if (signedIn) return Response.json({ user: { id: 'A' } })
+      if (delay) {
+        guestRead = init?.signal ?? undefined
+        return new Promise(resolve => { release = () => resolve(guest()) })
+      }
+      return guest()
+    }
+    if (path === '/api/auth/callback') {
+      signedIn = true
+      return Response.json({ user: { id: 'A' }, returnTo: '/history' })
+    }
+    return anonymous(path)
+  })
+  renderRoutes(vi.fn(), '/login')
+  await screen.findByText('G1')
+  delay = true
+  fireEvent(window, new Event('focus'))
+  await waitFor(() => expect(release).toBeTypeOf('function'))
+  seed(pair('delayed'))
+  renderCallback()
+  try {
+    await screen.findByText('history page')
+    expect(screen.getByText('A')).toBeTruthy()
+    if (via === 'focus') fireEvent(window, new Event('focus'))
+    await waitFor(() => expect(guestRead?.aborted).toBe(true))
+  } finally {
+    await act(async () => release())
+  }
+  await waitFor(() => expect(screen.getAllByText('A')).toHaveLength(2))
+  expect(screen.queryByText('G1')).toBeNull()
+  expect(exchanged(fetcher)).toHaveLength(1)
 })

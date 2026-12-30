@@ -5,9 +5,11 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
+from integration.test_llm_api import LEGACY, legacy_command
 from integration.test_llm_api import llm_http as llm_http
 from integration.test_llm_pipeline import output
 from scope_guard_api.draft_input import parse_editor
@@ -16,7 +18,7 @@ from sqlalchemy.exc import OperationalError
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.llm import LlmSQLStore
-from scope_guard.database.repositories.workflow import WorkflowUnitOfWork
+from scope_guard.database.repositories.workflow import WorkflowSQLRepository, WorkflowUnitOfWork
 from scope_guard.database.session import Database, normalize_url
 from scope_guard.domain.drafts.workflow import WorkflowError
 from scope_guard.domain.llm.runtime import ProviderResponse, digest
@@ -29,6 +31,90 @@ from scope_guard.services.llm.operations import LlmOperations
 from scope_guard.services.llm.worker import LlmWorker
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("llm_http", [1], indirect=True)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_dev1061_d06_guest_last_unit_serializes_across_projects(llm_http, legacy, monkeypatch):
+    test = llm_http
+    drafts = [test.prepare("analyses"), test.prepare("analyses")]
+    calls = [
+        (f"/api/v2/drafts/{draft['id']}/analyses", test.command(draft, "analyses"))
+        for draft in drafts
+    ]
+    if legacy:
+        calls[1] = (LEGACY["analyses"], legacy_command(test, drafts[1], "analyses"))
+    gate = asyncio.Barrier(2)
+    connections = set()
+    project = WorkflowSQLRepository.project
+
+    async def concurrent(self, owner, identifier, *, lock=False):
+        if lock and len(connections) < 2:
+            connections.add(await self.session.scalar(text("SELECT pg_backend_pid()")))
+            await asyncio.wait_for(gate.wait(), 10)
+        return await project(self, owner, identifier, lock=lock)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
+        patch.setattr(WorkflowSQLRepository, "project", concurrent)
+        futures = [pool.submit(test.client.post, path, json=body) for path, body in calls]
+        responses = [future.result(timeout=30) for future in futures]
+    assert len(connections) == 2
+    assert sorted(response.status_code for response in responses) == [202, 403]
+    denied = next(response for response in responses if response.status_code == 403)
+    assert denied.json() == {"error": "errors.guestQuotaExceeded"}
+    assert len(test.operation_rows()) == len(test.snapshot()["analysis_runs"]) == 1
+    assert test.client.portal.call(test.worker().process_one)
+    assert len(test.control.calls) == 2
+    assert not test.client.portal.call(test.worker().process_one)
+    test.client.cookies.clear()
+    second = test.client.post("/api/auth/guest", json={})
+    assert second.status_code == 200 and second.json()["user"]["id"] != str(test.control.owner)
+    other = test.prepare("analyses")
+    assert (
+        test.client.post(
+            f"/api/v2/drafts/{other['id']}/analyses", json=test.command(other, "analyses")
+        ).status_code
+        == 202
+    )
+
+
+@pytest.mark.parametrize("llm_http", [2], indirect=True)
+def test_dev1061_d05_guest_agreement_alias_does_not_spend_quota(llm_http):
+    test = llm_http
+    draft = test.prepare("agreement")
+    path = f"/api/v2/drafts/{draft['id']}/agreement"
+    commands = [test.command(draft, "agreement"), test.command(draft, "agreement")]
+    first = test.client.post(path, json=commands[0])
+    assert first.status_code == 202
+    reached, release = Event(), asyncio.Event()
+
+    async def hold(_request):
+        test.control.on_request = None
+        reached.set()
+        await asyncio.wait_for(release.wait(), 10)
+
+    test.control.on_request = hold
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(test.client.portal.call, test.worker().process_one)
+        try:
+            assert reached.wait(10)
+            alias = test.client.post(path, json=commands[1])
+            assert alias.status_code == 202
+            assert alias.json()["operationId"] == first.json()["operationId"]
+            assert alias.json()["status"] == "running"
+        finally:
+            test.client.portal.call(release.set)
+        assert running.result(timeout=15)
+    finished = [test.client.post(path, json=command) for command in commands]
+    assert finished[0].status_code == finished[1].status_code == 200
+    assert finished[0].json() == finished[1].json()
+    assert len([row for row in test.operation_rows() if row["kind"] != "diagnostic"]) == 2
+    fresh = test.prepare("analyses")
+    refused = test.client.post(
+        f"/api/v2/drafts/{fresh['id']}/analyses", json=test.command(fresh, "analyses")
+    )
+    assert refused.status_code == 403
+    assert refused.json() == {"error": "errors.guestQuotaExceeded"}
 
 
 @pytest.mark.parametrize("running", [False, True])

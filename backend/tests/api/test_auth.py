@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
+from scope_guard_api import contracts
 from scope_guard_api.contracts import AuthStartResponse
 from scope_guard_api.main import create_app
 
@@ -19,7 +20,14 @@ REMOVED = (
     "/api/auth/password/request",
     "/api/auth/password/reset",
 )
-AUTH_PATHS = {"/api/auth/start", "/api/auth/callback", "/api/auth/me", "/api/auth/logout"}
+AUTH_PATHS = {
+    "/api/auth/start",
+    "/api/auth/callback",
+    "/api/auth/me",
+    "/api/auth/logout",
+    "/api/auth/entry",
+    "/api/auth/guest",
+}
 JSON_HEADERS = {"content-type": "application/json"}
 
 
@@ -184,12 +192,31 @@ def test_logout_without_configuration_expires_the_cookie():
     assert "Secure" not in cookie
 
 
+def test_dev1061_c02_guest_does_not_accept_client_identity_or_mode():
+    path = "/api/auth/guest"
+    origin = ("origin", "https://app.test")
+    for headers in ([("origin", "https://other.test")], [origin, origin]):
+        response = exercise(
+            "POST", path, content="{", headers=headers, guest_enabled=True, **PORTAL
+        )
+        assert response.status_code == 403
+        assert response.json() == {"error": "errors.requestFailed"}
+        assert "set-cookie" not in response.headers
+    for content in ("[1]", "{", '{"ownerId":"A"}', '{"guestEnabled":true}', '{"limit":99}'):
+        response = exercise(
+            "POST", path, content=content, headers=[origin], guest_enabled=True, **PORTAL
+        )
+        assert response.status_code == 400
+        assert response.json() == {"error": "errors.requestBodyInvalid"}
+        assert "set-cookie" not in response.headers
+
+
 def test_production_logout_cookie_is_secure():
     response = exercise("POST", "/api/auth/logout", production=True, auth_secret=SecretStr("x"))
     assert "Secure" in response.headers["set-cookie"]
 
 
-def test_auth_schema_declares_only_portal_entry_points():
+def test_dev1061_a05_auth_schema_preserves_portal_and_describes_guest():
     schema = create_app(Settings(_env_file=None)).openapi()
     start = schema["paths"]["/api/auth/start"]["post"]["requestBody"]["content"][
         "application/json"
@@ -207,6 +234,11 @@ def test_auth_schema_declares_only_portal_entry_points():
         assert callback["properties"][name]["pattern"] == "^[A-Za-z0-9_-]{43}$"
         assert callback["properties"][name]["writeOnly"] is True
     assert set(schema["components"]["schemas"]["UserResponse"]["properties"]) == {"id"}
+    assert set(schema["paths"]["/api/auth/entry"]) == {"get"}
+    assert set(schema["paths"]["/api/auth/guest"]) == {"post"}
+    old = {"user": {"id": "c70ab2bb-2a7f-4baa-904a-a27a9bdaaff8"}}
+    for payload in (old, {**old, "guest": True}):
+        assert contracts.AuthResponse.model_validate(payload).to_wire() == payload
     codes = schema["components"]["schemas"]["ErrorCode"]["enum"]
     assert {"errors.portalLoginInvalid", "errors.portalUnavailable"} <= set(codes)
     auth = json.dumps({path: schema["paths"][path] for path in AUTH_PATHS})

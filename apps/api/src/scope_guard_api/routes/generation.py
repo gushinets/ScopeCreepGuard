@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Request
 from scope_guard.core.telemetry import correlation_id, log_event
 from scope_guard.domain.analysis.domain import GenerationError
+from scope_guard.domain.auth.validation import AuthError
 from scope_guard.domain.drafts.workflow import WorkflowError
 from scope_guard.domain.shared.js_compat import stringify
 from starlette.responses import JSONResponse
@@ -120,6 +121,8 @@ async def execute(request, owner, operation):
         response = JSONResponse({"error": error.code}, status_code=error.status)
     except ApiError as error:
         response = JSONResponse({"error": error.code.value}, status_code=error.status)
+    except AuthError:
+        raise
     except Exception:
         log_event("workflow_failed", operation=operation, category="request_failed", status=500)
         response = JSONResponse({"error": "errors.requestFailed"}, status_code=500)

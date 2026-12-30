@@ -9,7 +9,10 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from integration.support import prepare_alembic
+from integration.test_llm_api import LEGACY, legacy_command, legacy_fields
+from integration.test_llm_api import llm_http as llm_http
 from integration.test_llm_pipeline import PROSE, REQUESTS, output, provider_response
+from portal_stand import portal_app, saved_draft, start_guest
 from portal_stand_server import Handler, Stand, StandServer, control
 from pydantic import SecretStr
 from pypdf import PdfReader
@@ -305,7 +308,9 @@ class PortalStand:
         return answer["body"]
 
 
-def settings(url: str, origin: str, *, workflow_v2: bool = True, llm_workflow: bool = True):
+def settings(
+    url: str, origin: str, *, workflow_v2: bool = True, llm_workflow: bool = True, **extra
+):
     """One application whose Portal calls reach the stand over real HTTP."""
     return Settings(
         _env_file=None,
@@ -325,6 +330,7 @@ def settings(url: str, origin: str, *, workflow_v2: bool = True, llm_workflow: b
         portal_tenant_id=TENANT_ID,
         portal_region=REGION,
         portal_service_key=SecretStr(SERVICE_KEY),
+        **extra,
     )
 
 
@@ -347,7 +353,9 @@ async def sign_in(stand: PortalStand, client, account, return_to=None) -> str:
     return entered.json()["user"]["id"]
 
 
-async def journey(stand: PortalStand, url: str, root) -> None:
+async def journey(
+    stand: PortalStand, url: str, root, guest_pair: tuple[bool, bool] | None = None
+) -> None:
     wire: list[dict] = []
 
     def provider(request: httpx.Request) -> httpx.Response:
@@ -367,7 +375,13 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             value.pop("labels", None)
         return httpx.Response(200, json=provider_response(value, len(wire), True))
 
-    app = create_app(settings(url, stand.origin))
+    app = create_app(
+        settings(
+            url,
+            stand.origin,
+            **({"guest_enabled": True} if guest_pair else {}),
+        )
+    )
     app.state.export_storage = FilesystemObjectStorage(root)
     async with app.router.lifespan_context(app):
         database = app.state.database
@@ -409,13 +423,23 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as bob,
         ):
             account_a = stand.call("/__stand/account", {})
-            owner_a = await sign_in(stand, alice, account_a, "/projects")
+            owner_a = (
+                (await start_guest(alice)).json()["user"]["id"]
+                if guest_pair and guest_pair[0]
+                else await sign_in(stand, alice, account_a, "/projects")
+            )
             account_b = stand.call("/__stand/account", {})
-            owner_b = await sign_in(stand, bob, account_b)
+            owner_b = (
+                (await start_guest(bob)).json()["user"]["id"]
+                if guest_pair and guest_pair[1]
+                else await sign_in(stand, bob, account_b)
+            )
             assert owner_a != owner_b
             assert await scalar("SELECT count(*) FROM users") == 2
             assert await scalar("SELECT count(*) FROM profiles") == 2
-            assert await scalar("SELECT count(*) FROM portal_sessions") == 2
+            assert await scalar("SELECT count(*) FROM portal_sessions") == (
+                2 - sum(guest_pair or ())
+            )
 
             # Owner A: profile, project, draft and the request under review.
             created = await alice.post(
@@ -433,10 +457,11 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             assert draft["requestText"] == REQUESTS["en"]
 
             # Analysis through the durable LLM workflow.
+            check_command = operation(draft["revision"], locale="en")
             check_id, checked = await operate(
                 alice,
                 f"/api/v2/drafts/{draft['id']}/analyses",
-                operation(draft["revision"], locale="en"),
+                check_command,
             )
             run = checked["analysisRun"]
             assert checked["applied"] is True
@@ -444,6 +469,15 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             assert run["requestText"] == REQUESTS["en"]
             assert run["resultSnapshot"]["verdict"] == "out_of_scope"
             draft = checked["draft"]
+            if guest_pair and guest_pair[0]:
+                assert (await alice.get("/api/auth/me")).json() == {
+                    "user": {"id": owner_a},
+                    "guest": True,
+                }
+                assert (
+                    await scalar("SELECT count(*) FROM llm_operations WHERE kind<>'diagnostic'")
+                    == 1
+                )
             assert draft["analysisIsStale"] is False
             assert draft["lastAnalysisRunId"] == run["id"]
             assert draft["draftDocument"]["changeOrder"] is None
@@ -451,13 +485,14 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             assert draft["draftDocument"]["reply"]["text"] == PROSE["en"]
 
             # Reply.
-            _, regenerated = await operate(
-                alice, f"/api/v2/drafts/{draft['id']}/regenerate", operation(draft["revision"])
-            )
-            draft = regenerated["draft"]
-            reply = draft["draftDocument"]["reply"]
-            assert reply["text"] == REPLY
-            assert reply["generated"][reply["tone"]] == REPLY
+            if not (guest_pair and guest_pair[0]):
+                _, regenerated = await operate(
+                    alice, f"/api/v2/drafts/{draft['id']}/regenerate", operation(draft["revision"])
+                )
+                draft = regenerated["draft"]
+                reply = draft["draftDocument"]["reply"]
+                assert reply["text"] == REPLY
+                assert reply["generated"][reply["tone"]] == REPLY
 
             # Change Order.
             _, prepared = await operate(
@@ -588,6 +623,61 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             for table, before in counts.items():
                 assert await scalar(f"SELECT count(*) FROM {table}") == before, table
             assert len(wire) == calls_before
+            if guest_pair:
+                for method, path, body in (
+                    ("GET", f"/api/v2/drafts/{draft['id']}/revisions", None),
+                    ("GET", f"/api/v2/drafts/{draft['id']}/export.csv", None),
+                    (
+                        "PATCH",
+                        f"/api/v2/projects/{project['id']}",
+                        operation(revision, **(CARD | {"name": "Foreign edit"})),
+                    ),
+                    (
+                        "POST",
+                        f"/api/v2/drafts/{draft['id']}/revisions/1/restore",
+                        operation(revision),
+                    ),
+                    ("POST", f"/api/v2/drafts/{draft['id']}/analyses", check_command),
+                    (
+                        "POST",
+                        f"/api/v2/exports/{export['id']}/retry",
+                        {"operationId": str(uuid4())},
+                    ),
+                ):
+                    refused = await bob.request(method, path, json=body)
+                    assert refused.status_code == 404, (path, refused.text)
+                assert (
+                    await alice.get(f"/api/v2/drafts/{draft['id']}/export.csv")
+                ).status_code == 200
+                for method, path, body in (
+                    ("GET", "/api/v2/profile", None),
+                    ("POST", "/api/v2/projects", {**CARD, "operationId": str(uuid4())}),
+                ):
+                    refused = await bob.request(
+                        method, path, json=body, headers={"X-SCG-Owner": owner_a}
+                    )
+                    assert refused.status_code == 401
+                    assert refused.json() == {"error": "errors.authRequired"}
+                assert await scalar("SELECT count(*) FROM projects") == 1
+                assert (
+                    await scalar("SELECT count(*) FROM llm_operations") == counts["llm_operations"]
+                )
+                assert len(wire) == calls_before
+                assert (await alice.get(f"/api/v2/drafts/{draft['id']}")).json()["draft"][
+                    "revision"
+                ] == revision
+                assert (
+                    await alice.get(f"/api/v2/drafts/{draft['id']}/revisions")
+                ).status_code == 200
+                for browser, owner in ((alice, owner_a), (bob, owner_b)):
+                    profile = await browser.get("/api/v2/profile")
+                    assert profile.status_code == 200
+                    assert profile.json()["profile"]["id"] == str(
+                        await scalar("SELECT id FROM profiles WHERE user_id=:id", {"id": owner})
+                    )
+                    assert (await browser.get("/api/v2/projects?archived=true")).json() == {
+                        "projects": []
+                    }
 
             # Owner B has its own project and draft.
             b_created = await bob.post(
@@ -606,6 +696,16 @@ async def journey(stand: PortalStand, url: str, root) -> None:
             assert [
                 item["id"] for item in (await bob.get("/api/v2/projects")).json()["projects"]
             ] == [b_project["id"]]
+
+            if guest_pair:
+                for browser, own, other in ((alice, project, b_project), (bob, b_project, project)):
+                    collection = (await browser.get("/api/v2/drafts")).json()
+                    assert [row["projectId"] for row in collection["drafts"]] == [own["id"]]
+                    csv = await browser.get("/api/v2/drafts/export.csv")
+                    assert csv.status_code == 200
+                    assert own["name"] in csv.text and other["name"] not in csv.text
+                await adapter.close()
+                return
 
             # Owner A returns from another device and signs in again without duplicates.
             async with httpx.AsyncClient(
@@ -756,3 +856,157 @@ def test_two_portal_owners_from_sign_in_to_change_order_pdf(disposable_url, tmp_
     finally:
         if stand.server is not None:
             stand.stop()
+
+
+@pytest.mark.parametrize("guest_pair", [(True, True), (True, False), (False, True)])
+def test_dev1061_c05_c06_d01_guest_journey_and_isolation(disposable_url, tmp_path, guest_pair):
+    prepare_alembic(disposable_url, target="head")
+    stand = PortalStand()
+    try:
+        asyncio.run(journey(stand, disposable_url, tmp_path / "exports", guest_pair))
+    finally:
+        if stand.server is not None:
+            stand.stop()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_dev1061_c12_d08_guest_cookie_and_quota_after_restart(disposable_url, limit):
+    prepare_alembic(disposable_url, target="head")
+    runtime = dict(
+        workflow_v2=True,
+        llm_workflow=True,
+        openai_model="gpt-5.4-nano",
+        llm_input_rate_bound=".000001",
+        llm_output_rate_bound=".000002",
+        guest_max_operations=limit,
+    )
+
+    async def draft(client):
+        return await saved_draft(client, CARD, REQUESTS["en"])
+
+    async def admit(client, row):
+        return await client.post(
+            f"/api/v2/drafts/{row['id']}/analyses",
+            json={
+                "expectedRevision": row["revision"],
+                "operationId": str(uuid4()),
+                "locale": "en",
+            },
+        )
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True, **runtime) as (stand, client):
+            owner = (await start_guest(client)).json()
+            cookie = client.cookies["scg_session"]
+            for _ in range(limit):
+                row = await draft(client)
+                assert (await admit(client, row)).status_code == 202
+            unused = await draft(client)
+        async with portal_app(disposable_url, guest_enabled=True, **runtime) as (stand, other):
+            async with stand.browser(scg_session=cookie) as resumed:
+                assert (await resumed.get("/api/auth/me")).json() == owner
+                assert (await start_guest(resumed)).json() == owner
+                denied = await admit(resumed, unused)
+                assert denied.status_code == 403
+                assert denied.json() == {"error": "errors.guestQuotaExceeded"}
+            await start_guest(other)
+            assert (await admit(other, await draft(other))).status_code == 202
+            async with stand.browser() as member:
+                assert (await stand.login(member, stand.double.account())).status_code == 200
+                for _ in range(limit + 1):
+                    assert (await admit(member, await draft(member))).status_code == 202
+            async with stand.browser() as fresh:
+                await start_guest(fresh)
+                spare_draft = await draft(fresh)
+                spare = fresh.cookies["scg_session"]
+        async with portal_app(disposable_url, **runtime) as (stand, client):
+            tables = (
+                "projects",
+                "draft_revisions",
+                "llm_operations",
+                "llm_steps",
+                "llm_command_keys",
+                "analysis_runs",
+                "document_exports",
+                "provider_calls",
+            )
+            before = [await stand.scalar(f"SELECT count(*) FROM {table}") for table in tables]
+            async with stand.browser(scg_session=spare) as old:
+                version = {"operationId": str(uuid4()), "expectedRevision": spare_draft["revision"]}
+                draft_path = f"/api/v2/drafts/{spare_draft['id']}"
+                foreign = str(uuid4())
+                for method, path, data in (
+                    ("GET", "/api/auth/me", None),
+                    ("GET", "/api/v2/profile", None),
+                    ("POST", "/api/v2/session/interaction", None),
+                    ("POST", "/api/v2/projects", {**CARD, "operationId": str(uuid4())}),
+                    ("PUT", draft_path, {**version, "changes": {"requestText": "Blocked"}}),
+                    ("POST", draft_path + "/history", version),
+                    ("GET", "/api/v2/drafts/export.csv", None),
+                    (
+                        "POST",
+                        f"/api/v2/change-orders/{foreign}/exports",
+                        {"operationId": str(uuid4())},
+                    ),
+                    ("POST", f"/api/v2/exports/{foreign}/retry", {"operationId": str(uuid4())}),
+                    ("GET", f"/api/v2/exports/{foreign}/download", None),
+                    *(
+                        ("POST", draft_path + "/" + action, {**version, **extra})
+                        for action, extra in (
+                            ("analyses", {"locale": "en"}),
+                            ("regenerate", {}),
+                            ("agreement", {}),
+                            ("estimate", {}),
+                            ("translate", {"language": "es"}),
+                        )
+                    ),
+                    *(
+                        ("POST", legacy, {**version, **legacy_fields(spare_draft)})
+                        for legacy in LEGACY.values()
+                    ),
+                ):
+                    if data is not None:
+                        data = {**data, "operationId": str(uuid4())}
+                    refused = await old.request(method, path, json=data)
+                    assert refused.status_code == 401, (path, refused.text)
+                    assert refused.json() == {"error": "errors.authRequired"}
+                assert (
+                    await old.post(
+                        "/api/scope/extract", files={"file": ("scope.txt", b"Original scope")}
+                    )
+                ).status_code == 401
+                assert (await old.post("/api/auth/guest", json={})).status_code == 403
+            assert (await client.post("/api/auth/guest", json={})).status_code == 403
+            assert (await stand.login(client, stand.double.account())).status_code == 200
+            assert (await client.get("/api/auth/me")).status_code == 200
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 2 * (limit + 1)
+            assert [
+                await stand.scalar(f"SELECT count(*) FROM {table}") for table in tables
+            ] == before
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("llm_http", [1], indirect=True)
+def test_dev1061_d09_invalid_command_and_provider_failure_are_distinct_from_guest_limit(llm_http):
+    test = llm_http
+    draft = test.prepare("analyses")
+    path = LEGACY["analyses"]
+    body = legacy_command(test, draft, "analyses")
+    refused = test.client.post(path, json=body, headers={"Idempotency-Key": str(uuid4())})
+    assert refused.status_code == 400
+    assert refused.json() == {"error": "errors.operationMismatch"}
+    assert not test.operation_rows()
+    accepted = test.client.post(path, json=body)
+    assert accepted.status_code == 202, accepted.text
+    test.control.reject = True
+    assert test.client.portal.call(test.worker().process_one)
+    repeated = test.client.post(path, json=body)
+    assert repeated.status_code == 502
+    assert repeated.json()["error"] == "errors.providerTransportFailed"
+    assert test.read_status(accepted.headers["location"])["status"] == "failed"
+    body = {**body, "operationId": str(uuid4())}
+    limited = test.client.post(path, json=body)
+    assert limited.status_code == 403
+    assert limited.json() == {"error": "errors.guestQuotaExceeded"}
+    assert len(test.operation_rows()) == 1

@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from scope_guard.database.repositories.activity import llm_event, profiles_supported
+from scope_guard.database.repositories.guest_limits import consume
 from scope_guard.domain.drafts.workflow import WorkflowError
 from scope_guard.domain.llm.runtime import (
     LOCAL_DIAGNOSTIC_VERSION,
@@ -636,6 +637,30 @@ class LlmTransactionRepository:
 
     def __init__(self, session):
         self.session = session
+
+    async def lock_guest_session(self, owner, session_hash):
+        return await self.session.scalar(
+            text(
+                "SELECT expires_at FROM guest_sessions WHERE user_id=:owner "
+                "AND session_hash=:hash FOR UPDATE"
+            ),
+            {"owner": owner, "hash": session_hash},
+        )
+
+    async def allow_guest_operation(self, now: datetime, maximum: int) -> bool:
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        return await consume(self.session, "operations", end, maximum)
+
+    async def guest_operations(self, owner):
+        # A worker claim increments epoch. Only a budget refusal before the first claim is free.
+        return await self.session.scalar(
+            text(
+                "SELECT count(*) FROM llm_operations WHERE owner_id=:owner AND kind<>'diagnostic' "
+                "AND (status='failed' AND epoch=0 "
+                "AND error->>'code'='errors.providerBudgetUnavailable') IS NOT TRUE"
+            ),
+            {"owner": owner},
+        )
 
     async def fence(self, operation):
         # Alias admission holds the project lock and may take an FK key-share lock.

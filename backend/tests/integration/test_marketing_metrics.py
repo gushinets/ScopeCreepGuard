@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from integration.support import portal_owner
+from portal_stand import portal_app, start_guest
 from sqlalchemy import create_engine, text
 
 from scope_guard.database.migrations import migrate
@@ -24,6 +25,32 @@ def prepare(url, target="head"):
     with engine.begin() as connection:
         migrate(connection, target=target)
     engine.dispose()
+
+
+def test_dev1061_b05_guest_profiles_do_not_count_as_registrations(disposable_url):
+    prepare(disposable_url)
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            today = await stand.scalar("SELECT CURRENT_DATE")
+            service = MetricsService(stand.app.state.database.new_metrics_uow)
+
+            async def registrations():
+                rows = await service.read(today, today + timedelta(days=1))
+                return rows[0]["registered_profiles"]
+
+            await start_guest(client)
+            async with stand.browser() as other:
+                await start_guest(other)
+            assert await stand.scalar("SELECT count(*) FROM profiles WHERE analytics_excluded") == 2
+            assert await registrations() == 0
+            account = stand.double.account()
+            one = await stand.login(client, account)
+            assert one.status_code == 200 and await registrations() == 1
+            again = await stand.login(client, account)
+            assert again.json() == one.json() and await registrations() == 1
+
+    asyncio.run(exercise())
 
 
 async def seed(database, when, *, excluded=False):

@@ -4,6 +4,7 @@ import { useTranslations } from 'use-intl'
 import { ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
 import type { components } from '@/shared/api/generated'
+import { publishSession } from '@/shared/storage/browser-bootstrap'
 import { Button } from '@/shared/ui/button'
 import { AuthShell } from './auth-shell'
 import { clearCallback, currentCallback, exchangeOnce, portalDestination } from './portal'
@@ -26,11 +27,11 @@ export function PortalCallbackPage() {
     }
     let active = true
     void exchangeOnce(pair, () =>
-      sessionResponse<components['schemas']['AuthCallbackResponse']>('/api/auth/callback', {
+      publishSession('portal', () => sessionResponse<components['schemas']['AuthCallbackResponse']>('/api/auth/callback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pair),
-      }),
+      })),
     )
       .then((result) => {
         if (!active) return

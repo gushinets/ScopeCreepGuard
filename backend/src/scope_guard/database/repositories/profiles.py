@@ -77,14 +77,14 @@ class Profiles:
             },
         }
 
-    async def create(self, owner):
+    async def create(self, owner, *, analytics_excluded=False):
         row = await self.session.scalar(
             text(
-                "INSERT INTO profiles(user_id,created_at,updated_at) SELECT "
-                "id,created_at,created_at "
+                "INSERT INTO profiles(user_id,created_at,updated_at,analytics_excluded) SELECT "
+                "id,created_at,created_at,:analytics_excluded "
                 "FROM users WHERE id=:owner RETURNING id"
             ),
-            {"owner": owner},
+            {"owner": owner, "analytics_excluded": analytics_excluded},
         )
         await self.session.execute(
             text("INSERT INTO profile_preferences(profile_id) VALUES(:id)"), {"id": row}

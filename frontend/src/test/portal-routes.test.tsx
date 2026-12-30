@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { routes } from '@/app/router'
 import { SessionProvider } from '@/features/auth'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import en from '@/shared/i18n/messages/en.json'
+import { workflowFixture } from './workflow-fixture'
 
 type Handler = (path: string, init?: RequestInit) => Response | Promise<Response>
 const guest: Handler = path => path === '/api/auth/me'
@@ -32,6 +33,66 @@ const workspace = (path: string) => path === '/api/v2/projects'
   ? Response.json({ projects: [] })
   : Response.json({ status: 'completed', step: 4 })
 const button = (name: string) => screen.findByRole('button', { name })
+
+it.each(['/projects/new?src=test#private', '/register'])('DEV-1061 E02 shows Portal when guests are disabled at %s', async entry => {
+  const api = vi.fn((path: string, _init?: RequestInit) => path === '/api/auth/entry'
+    ? Response.json({ guestEnabled: false }) : guest(path))
+  const router = renderAt(entry, api)
+  fireEvent.click(await button(en.auth.portalAction))
+  const [, request] = api.mock.calls.find(([path]) => path === '/api/auth/start')!
+  expect(JSON.parse(String(request?.body))).toEqual({ returnTo: entry === '/register' ? '/' : '/projects/new?src=test' })
+  expect(router.state.location.pathname).toBe(entry === '/register' ? '/register' : '/login')
+  expect(screen.queryByRole('button', { name: 'Start without registering' })).toBeNull()
+})
+
+it.each([true, false])('DEV-1061 E02 restores a guest or Portal workspace (%s)', async isGuest => {
+  const api = vi.fn((path: string) => {
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    if (path === '/api/auth/me') {
+      return Response.json({ user: { id: 'existing' }, ...(isGuest ? { guest: true } : {}) })
+    }
+    if (path.startsWith('/api/v2/drafts?')) return Response.json({
+      drafts: [{ id: 'saved', projectName: 'G1', requestPreview: 'Saved guest draft' }], total: 1, hasDrafts: true,
+    })
+    return workspace(path)
+  })
+  const router = renderAt(isGuest ? '/drafts' : '/login?returnTo=/projects/new', api)
+  if (isGuest) await screen.findByText('Saved guest draft')
+  else await screen.findByRole('textbox', { name: /Project name/ })
+  expect(router.state.location.pathname).toBe(isGuest ? '/drafts' : '/projects/new')
+  expect(screen.queryByRole('link', { name: en.auth.portalAction }) !== null).toBe(isGuest)
+  expect(api.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
+})
+
+it('DEV-1061 E06 preserves the owner and offers Portal on a guest quota refusal', async () => {
+  let expired = false
+  const command = '/api/v2/drafts/d1/analyses'
+  const { fetcher } = workflowFixture()
+  const api = vi.fn((path: string, init?: RequestInit) => {
+    if (path === '/api/auth/me') return expired ? guest(path) : Response.json({ user: { id: 'G1' }, guest: true })
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    if (path === command) return expired
+      ? Response.json({ error: 'errors.authRequired' }, { status: 401 })
+      : Response.json({ error: 'errors.guestQuotaExceeded' }, { status: 403 })
+    return fetcher(path, init)
+  })
+  const router = renderAt('/', api)
+  fireEvent.click(await button(en.check.checkScope))
+  expect((await screen.findByRole('alert')).textContent).toBe(en.errors.guestQuotaExceeded)
+  expect(new Headers(api.mock.calls.find(([path]) => path === command)?.[1]?.headers).get('X-SCG-Owner')).toBe('G1')
+  expect(router.state.location.pathname).toBe('/')
+  expect(within(screen.getByRole('main')).getByRole('link', { name: en.auth.portalAction }).getAttribute('href')).toBe('/login')
+  expect(JSON.parse(sessionStorage.getItem('scg:llm-commands:G1') ?? '[]')).toEqual([])
+  expired = true
+  fireEvent.click(await button(en.check.checkScope))
+  await button(en.auth.portalAction)
+  expect(router.state.location.pathname).toBe('/login')
+  expect(screen.queryByDisplayValue('Add a page')).toBeNull()
+  expect(screen.queryByRole('link', { name: en.auth.portalAction })).toBeNull()
+  expect(api.mock.calls.filter(([path]) => path === command)).toHaveLength(2)
+  expect(api.mock.calls.filter(([path]) => path === '/api/auth/guest')).toHaveLength(0)
+  sessionStorage.removeItem('scg:llm-commands:G1')
+})
 
 it.each(['A2', 'B', 'guest', 'outage'])('rechecks after losing an unbound exit before %s', async next => {
   let checks = 0
@@ -372,15 +433,17 @@ it('returns keyboard focus to the sign-in action after leaving a failed callback
   await waitFor(() => expect(document.activeElement).toBe(signIn))
 })
 
-it('never offers guest actions while the session cannot be loaded', async () => {
+it('DEV-1061 E06 never offers guest actions while the session cannot be loaded', async () => {
   let available = false
   let release!: () => void
   const recovery = new Promise<Response>(resolve => { release = () => resolve(guest('/api/auth/me')) })
-  const router = renderAt('/', path => path === '/api/auth/me'
+  const api = vi.fn((path: string) => path === '/api/auth/me'
     ? (available ? recovery : Response.json({ error: 'errors.requestFailed' }, { status: 503 }))
-    : guest(path))
+    : path === '/api/auth/entry' ? Response.json({ guestEnabled: true }) : guest(path))
+  const router = renderAt('/', api)
   expect((await screen.findByRole('alert')).textContent).toBe(en.errors.authServiceUnavailable)
   expect(screen.queryByRole('button', { name: en.auth.portalAction })).toBeNull()
+  expect(screen.queryByRole('button', { name: en.auth.guestAction })).toBeNull()
   expect(router.state.location.pathname).toBe('/')
   available = true
   const retry = screen.getByRole('button', { name: en.drafts.retry })
@@ -391,7 +454,25 @@ it('never offers guest actions while the session cannot be loaded', async () => 
   expect(document.activeElement).toBe(retry)
   release()
   await screen.findByRole('button', { name: en.auth.portalAction })
+  await button(en.auth.guestAction)
+  expect(api.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
   expect(router.state.location.pathname).toBe('/login')
+})
+
+it('DEV-1061 E06 retries the failed guest logout without automatically starting another guest', async () => {
+  let exits = 0
+  const api = vi.fn((path: string) => {
+    if (path === '/api/auth/me') return Response.json({ user: { id: 'G1' }, guest: true }, { headers: { [target]: 'G1' } })
+    if (path === '/api/auth/logout') return ++exits === 1 ? outage('G1') : Response.json({ ok: true })
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    return workspace(path)
+  })
+  renderAt('/projects', api)
+  fireEvent.click(await button(en.nav.logout))
+  fireEvent.click(await button(en.drafts.retry))
+  await button(en.auth.guestAction)
+  expect(exits).toBe(2)
+  expect(api.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
 })
 
 it('signs out an existing session after reloading during a Portal outage', async () => {

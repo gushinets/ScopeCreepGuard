@@ -1,0 +1,326 @@
+{
+  "tables": {
+    "guest_sessions": {
+      "kind": "r",
+      "rls": false,
+      "force_rls": false,
+      "columns": [
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "is_guest",
+          "type": "boolean",
+          "not_null": true,
+          "default": "true",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "session_hash",
+          "type": "text",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "user_id",
+          "type": "uuid",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ],
+      "constraints": [
+        {
+          "name": "guest_sessions_check",
+          "type": "c",
+          "definition": "CHECK ((expires_at > created_at))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "guest_sessions_is_guest_check",
+          "type": "c",
+          "definition": "CHECK (is_guest)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "guest_sessions_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (session_hash)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "guest_sessions_session_hash_check",
+          "type": "c",
+          "definition": "CHECK ((session_hash ~ '^[0-9a-f]{64}$'::text))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "guest_sessions_user_id_is_guest_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (user_id, is_guest) REFERENCES users(id, is_guest) ON DELETE RESTRICT",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "guest_sessions_user_id_key",
+          "type": "u",
+          "definition": "UNIQUE (user_id)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "guest_sessions_cleanup_idx",
+          "definition": "CREATE INDEX guest_sessions_cleanup_idx ON public.guest_sessions USING btree (expires_at)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "guest_sessions_pkey",
+          "definition": "CREATE UNIQUE INDEX guest_sessions_pkey ON public.guest_sessions USING btree (session_hash)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "guest_sessions_user_id_key",
+          "definition": "CREATE UNIQUE INDEX guest_sessions_user_id_key ON public.guest_sessions USING btree (user_id)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        }
+      ],
+      "triggers": []
+    },
+    "users": {
+      "kind": "r",
+      "rls": false,
+      "force_rls": false,
+      "columns": [
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "email",
+          "type": "text",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "email_verified_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "id",
+          "type": "uuid",
+          "not_null": true,
+          "default": "gen_random_uuid()",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "is_guest",
+          "type": "boolean",
+          "not_null": true,
+          "default": "false",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "password_changed_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "password_hash",
+          "type": "text",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "portal_region",
+          "type": "text",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "portal_tenant_id",
+          "type": "text",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "portal_user_id",
+          "type": "uuid",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ],
+      "constraints": [
+        {
+          "name": "users_email_unique",
+          "type": "u",
+          "definition": "UNIQUE (email)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "users_guest_binding_key",
+          "type": "u",
+          "definition": "UNIQUE (id, is_guest)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "users_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (id)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "users_portal_binding_key",
+          "type": "u",
+          "definition": "UNIQUE (id, portal_tenant_id, portal_region, portal_user_id)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "users_portal_identity_check",
+          "type": "c",
+          "definition": "CHECK ((((NOT is_guest) AND (portal_tenant_id IS NOT NULL) AND (portal_region IS NOT NULL) AND (portal_user_id IS NOT NULL) AND ((length(portal_tenant_id) >= 1) AND (length(portal_tenant_id) <= 64)) AND ((length(portal_region) >= 1) AND (length(portal_region) <= 64)) AND (email IS NULL) AND (password_hash IS NULL) AND (email_verified_at IS NULL) AND (password_changed_at IS NULL)) OR ((portal_tenant_id IS NULL) AND (portal_region IS NULL) AND (portal_user_id IS NULL) AND (((NOT is_guest) AND (email IS NOT NULL) AND (password_hash IS NOT NULL)) OR (is_guest AND (email IS NULL) AND (password_hash IS NULL) AND (email_verified_at IS NULL) AND (password_changed_at IS NULL))))))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "users_portal_identity_key",
+          "type": "u",
+          "definition": "UNIQUE (portal_tenant_id, portal_region, portal_user_id)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "users_email_unique",
+          "definition": "CREATE UNIQUE INDEX users_email_unique ON public.users USING btree (email)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "users_guest_binding_key",
+          "definition": "CREATE UNIQUE INDEX users_guest_binding_key ON public.users USING btree (id, is_guest)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "users_pkey",
+          "definition": "CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "users_portal_binding_key",
+          "definition": "CREATE UNIQUE INDEX users_portal_binding_key ON public.users USING btree (id, portal_tenant_id, portal_region, portal_user_id)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "users_portal_identity_key",
+          "definition": "CREATE UNIQUE INDEX users_portal_identity_key ON public.users USING btree (portal_tenant_id, portal_region, portal_user_id)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        }
+      ],
+      "triggers": []
+    }
+  },
+  "enums": {
+    "currency": [
+      "RUB",
+      "USD",
+      "EUR"
+    ],
+    "evaluation_accuracy": [
+      "correct",
+      "wrong",
+      "debatable"
+    ],
+    "industry": [
+      "Development",
+      "Design",
+      "Marketing"
+    ],
+    "pricing_model": [
+      "hourly",
+      "fixed"
+    ],
+    "verdict": [
+      "in_scope",
+      "borderline",
+      "out_of_scope"
+    ]
+  }
+}

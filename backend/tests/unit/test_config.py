@@ -86,6 +86,57 @@ PORTAL = {
 }
 
 
+@pytest.mark.parametrize("value, expected", [(None, False), ("false", False), ("true", True)])
+def test_dev1061_a01_one_guest_switch(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv("SCOPE_GUARD_GUEST_ENABLED", value)
+    assert portal_settings().guest_enabled is expected
+    monkeypatch.setenv("SCOPE_GUARD_GUEST_ENABLED", "maybe")
+    with pytest.raises(ValidationError):
+        portal_settings()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dev1061_a02_guest_limits_and_portal_config(monkeypatch, enabled):
+    from scope_guard.core.config import Settings
+
+    initial = portal_settings(guest_enabled=enabled)
+    assert (initial.guest_max_operations, initial.guest_ttl_seconds) == (2, 3600)
+    assert (initial.guest_sessions_per_ip_hour, initial.guest_operations_per_day) == (5, 100)
+    for name, valid in (
+        ("GUEST_MAX_OPERATIONS", "1"),
+        ("GUEST_TTL_SECONDS", "60"),
+        ("GUEST_SESSIONS_PER_IP_HOUR", "3"),
+        ("GUEST_OPERATIONS_PER_DAY", "10"),
+    ):
+        for invalid in ("0", "-1", "abc"):
+            monkeypatch.setenv(f"SCOPE_GUARD_{name}", invalid)
+            with pytest.raises(ValidationError):
+                portal_settings(guest_enabled=enabled)
+        monkeypatch.setenv(f"SCOPE_GUARD_{name}", valid)
+    changed = portal_settings(guest_enabled=enabled)
+    assert (changed.guest_max_operations, changed.guest_ttl_seconds) == (1, 60)
+    assert (changed.guest_sessions_per_ip_hour, changed.guest_operations_per_day) == (3, 10)
+    assert changed.guest_enabled is enabled
+    incomplete = {key: value for key, value in PORTAL.items() if key != "portal_service_key"}
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, auth_secret="synthetic", guest_enabled=enabled, **incomplete)
+
+
+@pytest.mark.parametrize("role", ["llm", "exports"])
+def test_dev1061_a03_guest_flag_in_shared_dotenv_does_not_require_portal_in_workers(
+    monkeypatch, role
+):
+    from scope_guard_api.main import create_app
+
+    from scope_guard.core.config import Settings
+
+    monkeypatch.setenv("SCOPE_GUARD_GUEST_ENABLED", "true")
+    worker = Settings(_env_file=None, worker_role=role)
+    with pytest.raises(ValueError, match="Portal must be configured when guest access is enabled"):
+        create_app(worker)
+
+
 def portal_settings(**overrides):
     from scope_guard.core.config import Settings
 

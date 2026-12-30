@@ -1,10 +1,18 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createMemoryRouter, RouterProvider } from 'react-router'
+import { routes } from '@/app/router'
+import { downloadDraftCsv, workflowApi, WorkflowOperations } from '@/features/drafts'
 import { apiJson } from '@/shared/api/client'
+import { LocalizationProvider } from '@/shared/i18n/provider'
+import en from '@/shared/i18n/messages/en.json'
 import { SessionProvider, useSession } from './session'
 
-function Owner() { const { user, error } = useSession(); return <p data-testid="owner">{user?.id || error || 'anonymous'}</p> }
+function Owner() {
+  const { user, error } = useSession()
+  return <p data-testid="owner" data-guest={user && 'guest' in user && user.guest === true}>{user?.id || error || 'anonymous'}</p>
+}
 function Controls() {
   const { authenticated, logout } = useSession()
   return <>
@@ -86,6 +94,23 @@ it('clears the identity on sign-out and ignores refusals that were already in fl
   protectedRequest.resolve(refused())
   await expect(refusal).resolves.toMatchObject({ status: 401 })
   expect(screen.getByTestId('owner').textContent).toBe('anonymous')
+})
+
+it('DEV-1061 I10 rechecks the other tab after logout without a focus event', async () => {
+  let active = true
+  const me = vi.fn(() => active ? Response.json({ user: { id: 'A' } }) : refused())
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path === '/api/auth/me') return me()
+    if (path === '/api/auth/logout') active = false
+    return Response.json({ ok: true })
+  })
+  const first = renderHook(useSession, { wrapper: SessionProvider })
+  await waitFor(() => expect(first.result.current.user?.id).toBe('A'))
+  const second = renderHook(useSession, { wrapper: SessionProvider })
+  await waitFor(() => expect(second.result.current.user?.id).toBe('A'))
+  await act(() => first.result.current.logout())
+  await waitFor(() => expect(second.result.current.user).toBeNull())
+  expect(me).toHaveBeenCalledTimes(3)
 })
 
 it('does not let a stale session answer replace a newer owner', async () => {
@@ -218,4 +243,84 @@ it('rechecks the session when Back restores the page from cache', async () => {
   fireEvent(window, new PageTransitionEvent('pageshow', { persisted: true }))
   await screen.findByText('anonymous')
   expect(fetcher).toHaveBeenCalledTimes(2)
+})
+
+it.each([200, 401, 403, 503])('DEV-1061 E05 discards delayed guest work (%s) after a Portal sign-in', async status => {
+  const previous = pending()
+  const offscreen = pending()
+  let owner = 'G1'
+  let delayMe = false
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/auth/me') {
+      if (delayMe) return offscreen.promise
+      return Response.json({ user: { id: owner }, ...(owner === 'G1' ? { guest: true } : {}) })
+    }
+    if (new Headers(init?.headers).get('X-SCG-Owner') === 'G1') return (await previous.promise).clone()
+    return Response.json({ projects: [] })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  renderSession()
+  expect((await screen.findByText('G1')).dataset.guest).toBe('true')
+  const commands = new WorkflowOperations(workflowApi, owner)
+  const work = Promise.allSettled([
+    apiJson('/api/v2/projects'),
+    workflowApi('llm-operations/old'),
+    workflowApi('projects/guest/history'),
+    downloadDraftCsv('old', 'en', '1', () => true),
+    workflowApi('drafts/old', { changes: { requestText: 'G1-private' }, expectedRevision: '1' }, 'PUT'),
+    commands.run('drafts/old/analyses', { expectedRevision: '1', locale: 'en' }),
+  ])
+  delayMe = true
+  fireEvent(window, new Event('focus'))
+  // The shared cookie changed in the other tab while the last /me was pending.
+  delayMe = false
+  owner = 'owner-b'
+  fireEvent(window, new Event('focus'))
+  await screen.findByText(owner)
+  await act(async () => {
+    offscreen.resolve(Response.json({ user: { id: 'G1' }, guest: true }, { status }))
+    previous.resolve(Response.json({ projects: [{ id: 'G1-private' }] }, { status }))
+  })
+  const results = await work
+  expect(results.every(result => result.status === 'rejected')).toBe(true)
+  expect(results[0]).toMatchObject({ reason: status === 401 ? { status } : { name: 'AbortError' } })
+  expect(screen.getByTestId('owner').textContent).toBe(owner)
+  expect(screen.getByTestId('owner').dataset.guest).toBe('false')
+  commands.setOwner(owner)
+  await expect(commands.resume('drafts/old/')).resolves.toEqual([])
+  await apiJson('/api/v2/projects')
+  expect(fetcher.mock.calls.filter(([, init]) => new Headers(init?.headers).get('X-SCG-Owner') === owner)
+    .map(([path]) => path)).toEqual(['/api/v2/projects'])
+  sessionStorage.removeItem('scg:llm-commands:G1')
+})
+
+it.each(['focus', 'pageshow', '401'])('DEV-1061 E04 closes a stale guest workspace on %s and refreshes the mode', async method => {
+  document.cookie = 'locale=en; Path=/'
+  let enabled = true
+  let hasGuest = true
+  const fetcher = vi.fn(async (path: string) => {
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: enabled })
+    if (path === '/api/auth/me') {
+      return enabled && hasGuest ? Response.json({ user: { id: 'guest' }, guest: true }) : refused()
+    }
+    if (!enabled) return refused()
+    return Response.json(path === '/api/v2/projects' ? { projects: [] } : { status: 'completed', step: 4 })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const router = createMemoryRouter(routes, { initialEntries: ['/projects/new'] })
+  const view = render(<LocalizationProvider><SessionProvider><RouterProvider router={router} /></SessionProvider></LocalizationProvider>)
+  await screen.findByRole('textbox', { name: /Project name/ })
+  enabled = false
+  if (method === '401') await act(async () => { await expect(apiJson('/api/v2/projects')).rejects.toMatchObject({ status: 401 }) })
+  else fireEvent(window, method === 'focus' ? new Event(method) : new PageTransitionEvent(method, { persisted: true }))
+  await screen.findByRole('button', { name: en.auth.portalAction })
+  expect(screen.queryByRole('textbox', { name: /Project name/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Start without registering' })).toBeNull()
+  enabled = true
+  hasGuest = false
+  fireEvent(window, new Event('focus'))
+  await screen.findByRole('button', { name: 'Start without registering' })
+  expect(fetcher.mock.calls.filter(([path]) => path === '/api/auth/guest')).toHaveLength(0)
+  view.unmount()
+  document.cookie = 'locale=; Max-Age=0; Path=/'
 })

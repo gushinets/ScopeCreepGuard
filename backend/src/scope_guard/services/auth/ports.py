@@ -24,6 +24,8 @@ class PortalPort(Protocol):
 
 
 class PortalOwnersPort(Protocol):
+    async def create_guest(self) -> UUID: ...
+
     async def find(self, tenant_id: str, region: str, portal_user_id: UUID) -> UUID | None: ...
 
     async def resolve(
@@ -32,12 +34,22 @@ class PortalOwnersPort(Protocol):
 
 
 class PortalProfilesPort(Protocol):
-    async def create(self, owner: UUID) -> Any: ...
+    async def create(self, owner: UUID, *, analytics_excluded: bool = False) -> Any: ...
 
     async def observe(self, owner: UUID) -> UUID | None: ...
 
 
 class PortalSessionsPort(Protocol):
+    async def allow_guest_start(self, source: str, now: datetime, maximum: int) -> bool: ...
+
+    async def open_guest_session(
+        self, session_hash: str, user_id: UUID, now: datetime, expires_at: datetime
+    ) -> None: ...
+
+    async def find_guest_session(self, session_hash: str) -> tuple[UUID, datetime] | None: ...
+
+    async def close_guest_session(self, session_hash: str) -> None: ...
+
     async def begin_attempt(
         self,
         *,

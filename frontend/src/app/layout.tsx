@@ -1,5 +1,5 @@
 import { Activity, useState } from 'react'
-import { Navigate, Outlet, useLocation } from 'react-router'
+import { Link, Navigate, Outlet, useLocation } from 'react-router'
 import { useTranslations } from 'use-intl'
 import { LogOut, ScanLine, FolderOpen, History, FilePenLine, Menu, X, ChevronRight } from 'lucide-react'
 import { AuthShell, useSession, ProductSession } from '@/features/auth'
@@ -42,7 +42,7 @@ export function PublicAuthLayout() {
   </AuthShell>
   if (error) return <AuthShell title={t('auth.sessionUnavailable')}><SessionRetry allowSignOut /></AuthShell>
   // A retry after a failed callback must reach a new sign-in, not the previous workspace.
-  if (user && !location.state?.fromPortalCallback) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
+  if (user && !user.guest && !location.state?.fromPortalCallback) return <Navigate to={publicDestination(new URLSearchParams(location.search).get('returnTo'))} replace />
   return <Outlet />
 }
 
@@ -75,7 +75,7 @@ function SessionRetry({ allowSignOut = false }: { allowSignOut?: boolean }) {
 }
 
 function WorkspaceLayout() {
-  const { logout, error: sessionError } = useSession()
+  const { user, logout, error: sessionError } = useSession()
   const { view, setView, beforeLeave } = useWorkspaceNavigation()
   const { isLoadingProjects, projectError, selectedProject } = useProjects()
   const t = useTranslations()
@@ -110,6 +110,7 @@ function WorkspaceLayout() {
           })}
         </nav>
         <div className="workspace-account">
+          {user?.guest && <Link to="/login" className="text-sm underline">{t('auth.portalAction')}</Link>}
           <button type="button" onClick={() => { void leave() }} disabled={loggingOut} className="inline-flex items-center gap-2 text-sm text-muted-foreground disabled:opacity-60"><LogOut size={16} aria-hidden="true" />{t(loggingOut ? 'nav.loggingOut' : 'nav.logout')}</button>
         </div>
       </div>
