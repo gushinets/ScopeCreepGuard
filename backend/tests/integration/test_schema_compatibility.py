@@ -151,6 +151,8 @@ def test_b08_command_alias_catalog_and_scope_constraints(joined_agreement):
             "ALTER TABLE users DROP CONSTRAINT users_portal_identity_check",
             id="dev1061_b02_damaged_previous_head",
         ),
+        ("0016_guest_sessions", None),
+        ("head", "DROP TABLE guest_limits"),
         ("head", "DROP TABLE public.alembic_version"),
         ("head", "DROP TABLE llm_command_aliases"),
         ("head", "ALTER TABLE llm_operations DISABLE TRIGGER maintain_llm_command_key"),

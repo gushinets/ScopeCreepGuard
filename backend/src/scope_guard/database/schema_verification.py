@@ -266,6 +266,7 @@ LLM_ALIAS_REVISION = "0013_llm_command_aliases"
 LLM_COMMAND_REVISION = "0014_llm_command_keys"
 PORTAL_ACCESS_REVISION = "0015_portal_access"
 GUEST_REVISION = "0016_guest_sessions"
+LIMITS_REVISION = "0017_guest_limits"
 
 PROFILE_TABLES = TABLES + (
     "draft_revisions",
@@ -325,7 +326,7 @@ def verify_profile_schema(
     portal_sessions=False,
     command_revision=None,
     portal_access=False,
-    guest_sessions=False,
+    guest_revisions=(),
 ) -> None:
     verify_managed_schema(connection)
     expected = json.loads(
@@ -360,8 +361,8 @@ def verify_profile_schema(
         access_tables = json.loads(catalog.read_text(encoding="utf-8"))
         command_tables += tuple(access_tables)
         expected["tables"].update(access_tables)
-    if guest_sessions:
-        catalog = Path(__file__).with_name(f"{GUEST_REVISION}_schema.json")
+    for revision in guest_revisions:
+        catalog = Path(__file__).with_name(f"{revision}_schema.json")
         guest_tables = json.loads(catalog.read_text(encoding="utf-8"))["tables"]
         command_tables += tuple(guest_tables.keys() - expected["tables"].keys())
         expected["tables"].update(guest_tables)
@@ -411,8 +412,10 @@ def verify_llm_schema(connection: Connection) -> None:
     revisions = (
         connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
     )
-    if revisions == [GUEST_REVISION]:
+    if revisions == [LIMITS_REVISION]:
         verify_runtime_schema(connection)
+    elif revisions == [GUEST_REVISION]:
+        verify_guest_schema(connection)
     elif revisions == [PORTAL_ACCESS_REVISION]:
         verify_portal_access_schema(connection)
     elif revisions == [LLM_COMMAND_REVISION]:
@@ -439,8 +442,10 @@ def verify_llm_schema(connection: Connection) -> None:
 
 def verify_nonblocking_schema(connection):
     revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    if revision == GUEST_REVISION:
+    if revision == LIMITS_REVISION:
         verify_runtime_schema(connection)
+    elif revision == GUEST_REVISION:
+        verify_guest_schema(connection)
     elif revision == PORTAL_ACCESS_REVISION:
         verify_portal_access_schema(connection)
     elif revision == LLM_COMMAND_REVISION:
@@ -528,6 +533,10 @@ REVISION_VALIDATORS[LLM_ALIAS_REVISION] = verify_alias_schema
 
 
 def verify_runtime_schema(connection: Connection) -> None:
+    verify_command_schema(connection, revision=LIMITS_REVISION)
+
+
+def verify_guest_schema(connection: Connection) -> None:
     verify_command_schema(connection, revision=GUEST_REVISION)
 
 
@@ -545,11 +554,15 @@ def verify_command_schema(connection: Connection, *, revision: str = LLM_COMMAND
         connection,
         portal_sessions=True,
         command_revision=LLM_COMMAND_REVISION,
-        portal_access=revision in (PORTAL_ACCESS_REVISION, GUEST_REVISION),
-        guest_sessions=revision == GUEST_REVISION,
+        portal_access=revision in (PORTAL_ACCESS_REVISION, GUEST_REVISION, LIMITS_REVISION),
+        guest_revisions={
+            GUEST_REVISION: (GUEST_REVISION,),
+            LIMITS_REVISION: (GUEST_REVISION, LIMITS_REVISION),
+        }.get(revision, ()),
     )
 
 
 REVISION_VALIDATORS[LLM_COMMAND_REVISION] = verify_command_schema
 REVISION_VALIDATORS[PORTAL_ACCESS_REVISION] = verify_portal_access_schema
-REVISION_VALIDATORS[GUEST_REVISION] = verify_runtime_schema
+REVISION_VALIDATORS[GUEST_REVISION] = verify_guest_schema
+REVISION_VALIDATORS[LIMITS_REVISION] = verify_runtime_schema

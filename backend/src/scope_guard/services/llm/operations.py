@@ -51,12 +51,14 @@ class LlmOperations[Work]:
         paid_metered_operations: frozenset[str] = frozenset(),
         guest_session=None,
         guest_limit=2,
+        guest_daily_limit=100,
         clock=lambda: datetime.now(UTC),
     ):
         self.factory, self.store, self.policy, self.limiter = factory, store, policy, limiter
         self.language_selector = language_selector
         self.paid_access, self.paid_metered_operations = paid_access, paid_metered_operations
         self.guest_session, self.guest_limit, self.clock = guest_session, guest_limit, clock
+        self.guest_daily_limit = guest_daily_limit
 
     @staticmethod
     async def require_access(check: AccessCheck[Work], work: Work) -> None:
@@ -233,11 +235,16 @@ class LlmOperations[Work]:
                 )
                 if minimum * worst_call > Decimal(self.policy["maxCost"]):
                     error = {"code": "errors.providerBudgetUnavailable", "status": 503}
-            if (
-                self.guest_session is not None
-                and await work.llm.guest_operations(owner) >= self.guest_limit
-            ):
-                raise WorkflowError("guestQuotaExceeded", 403)
+            existing = kind == "agreement" and frozen["document"].get("changeOrder") is not None
+            if self.guest_session is not None:
+                if await work.llm.guest_operations(owner) >= self.guest_limit:
+                    raise WorkflowError("guestQuotaExceeded", 403)
+                if (existing or error is None) and not await work.llm.allow_guest_operation(
+                    self.clock(), self.guest_daily_limit
+                ):
+                    raise WorkflowError("guestQuotaExceeded", 403)
+                if expires_at <= self.clock():
+                    raise AuthError("errors.authRequired", 401)
             if self.limiter and not self.limiter.allow(
                 str(owner), int(timestamp.timestamp() * 1000)
             ):
@@ -257,7 +264,6 @@ class LlmOperations[Work]:
                     command,
                     request_hash,
                 )
-            existing = kind == "agreement" and frozen["document"].get("changeOrder") is not None
             row = await work.llm.insert(
                 {
                     "owner": owner,

@@ -18,11 +18,13 @@ from scope_guard.domain.auth.portal import (
 from scope_guard.domain.auth.validation import AuthError
 from scope_guard.services.activity.context import browser_key
 from scope_guard.services.auth.ports import SESSION_COOKIE_NAME
-from scope_guard.services.auth.use_cases import SessionOwner, has_session_token
+from scope_guard.services.auth.use_cases import GUEST_SESSION_TOKEN, SessionOwner, has_session_token
 from starlette.responses import JSONResponse
 
+from scope_guard_api.client_source import client_source
 from scope_guard_api.contracts import (
     AuthCallbackResponse,
+    AuthEntryResponse,
     AuthLogoutResponse,
     AuthModeResponse,
     AuthResponse,
@@ -116,14 +118,37 @@ async def entry(request: Request):
     )
 
 
-@router.post("/guest", response_model=AuthResponse, responses={200: TARGET_RESPONSE})
+def entry_url(request: Request) -> str | None:
+    callback = request.app.state.settings.portal_callback_url
+    origin = request.headers.get("origin")
+    if callback and origin and origin != callback.removesuffix(CALLBACK_PATH):
+        return callback.removesuffix(CALLBACK_PATH) + ENTRY_PATH
+    return None
+
+
+@router.post(
+    "/guest",
+    response_model=AuthResponse | AuthEntryResponse,
+    responses={200: TARGET_RESPONSE, 429: {"model": ErrorResponse}},
+)
 async def guest(request: Request, service: AuthDependency):
     try:
         await body(request, set())
     except ApiError as error:
         return refuse(error)
+    settings = request.app.state.settings
+    if not settings.guest_enabled:
+        return refuse(ApiError(ErrorCode.guest_disabled, 403))
+    if entry := entry_url(request):
+        return JSONResponse({"startUrl": entry}, headers=NO_STORE)
+    source = await client_source(request)
+    source_key = hmac.digest(
+        settings.auth_secret.get_secret_value().encode(), f"guest:{source}".encode(), "sha256"
+    ).hex()
     current = request.cookies.get(SESSION_COOKIE_NAME)
-    owner, token, expires_at = await service.start_guest(current)
+    owner, token, expires_at = await service.start_guest(
+        current, source_key, settings.guest_sessions_per_ip_hour
+    )
     response = owner_response(owner)
     if token and expires_at is not None:
         now = datetime.fromtimestamp(request.app.state.clock(), UTC)
@@ -141,12 +166,7 @@ async def start(request: Request, service: AuthDependency):
     except ApiError as error:
         return refuse(error)
     return_to = local_destination(values.get("returnTo"))
-    callback = request.app.state.settings.portal_callback_url
-    callback_origin = callback.removesuffix(CALLBACK_PATH) if callback else None
-    origin = request.headers.get("origin")
-    if callback_origin and origin and origin != callback_origin:
-        # Only the callback host's cookie can redeem the state, so its page starts the attempt.
-        entry = callback_origin + ENTRY_PATH
+    if entry := entry_url(request):
         destination = quote(return_to, safe="")
         return JSONResponse({"startUrl": f"{entry}?returnTo={destination}"}, headers=NO_STORE)
     url, attempt_id = await service.start(browser_key.get(), return_to)
@@ -255,13 +275,18 @@ def issue_logout_retry(
     attempt = request.cookies.get(LOGIN_ATTEMPT, "")
     if not re.fullmatch(r"[a-f0-9]{32}", attempt):
         attempt = ""
-    deadline = ceil(request.app.state.clock()) + MAX_DELEGATION_SECONDS
+    lifetime = (
+        request.app.state.settings.guest_ttl_seconds
+        if GUEST_SESSION_TOKEN.fullmatch(token)
+        else MAX_DELEGATION_SECONDS
+    )
+    deadline = ceil(request.app.state.clock()) + lifetime
     reference = f"{session_hash}.{browser}.{attempt}.{deadline}"
     response.headers[TARGET_HEADER] = target
     response.set_cookie(
         LOGOUT_RETRY + target,
         f"{reference}.{retry_signature(secret, reference)}",
-        max_age=MAX_DELEGATION_SECONDS,
+        max_age=lifetime,
         path=LOGOUT_PATH,
         secure=request.app.state.settings.production,
         httponly=True,

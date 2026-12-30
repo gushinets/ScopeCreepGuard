@@ -227,3 +227,39 @@ it('ignores an answer that arrives after the visitor left the callback page', as
   await act(async () => { release(Response.json({ user: { id: 'owner' }, returnTo: '/history' })); await Promise.resolve() })
   expect(screen.queryByText('history page')).toBeNull()
 })
+
+it.each(['guest', 'callback'])('serializes cookie writes when %s starts first in another tab', async first => {
+  let queue = Promise.resolve()
+  const request = vi.fn((name: string, run: () => Promise<unknown>) => {
+    expect(name).toBe('scg-browser-identity')
+    const result = queue.then(run)
+    queue = result.then(() => undefined, () => undefined)
+    return result
+  })
+  vi.stubGlobal('navigator', { locks: { request } })
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const writes: string[] = []
+  serve(async path => {
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    if (path === '/api/auth/guest' || path === '/api/auth/callback') {
+      writes.push(path)
+      if (writes.length === 1) await pending
+      return Response.json({ user: { id: 'portal' }, returnTo: '/history' })
+    }
+    return anonymous(path)
+  })
+  renderRoutes(vi.fn(), '/login')
+  const guest = await screen.findByRole('button', { name: en.auth.guestAction })
+  const startGuest = () => fireEvent.click(guest)
+  const callback = () => { seed(pair('race')); renderCallback() }
+  const [start, other] = first === 'guest' ? [startGuest, callback] : [callback, startGuest]
+  start()
+  await waitFor(() => expect(writes).toEqual(['/api/auth/' + first]))
+  other()
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(4))
+  expect(writes).toHaveLength(1)
+  release()
+  await waitFor(() => expect(writes).toHaveLength(2))
+  await screen.findByText('history page')
+})

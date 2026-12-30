@@ -5,11 +5,11 @@ import { apiJson, ApiClientError } from '@/shared/api/client'
 import { ERROR_CODES, type ErrorCode } from '@/shared/api/errors'
 import type { components } from '@/shared/api/generated'
 import { sessionEpoch } from '@/shared/api/session-epoch'
-import { withBrowserIdentity } from '@/shared/storage/browser-bootstrap'
+import { publishSession, SessionLockUnavailable } from '@/shared/storage/browser-bootstrap'
 import { Button } from '@/shared/ui/button'
 import { AuthShell } from './auth-shell'
 import { authorizePage, entryPage, portalDestination } from './portal'
-import { sessionResponse, useSession } from './session'
+import { sessionResponse, useSession, type AuthUser } from './session'
 
 type Status = 'idle' | 'waiting' | 'failed'
 type Entry = 'checking' | 'enabled' | 'disabled' | 'unavailable'
@@ -96,14 +96,30 @@ export function PortalSignIn({ leave = leaveForPortal }: { leave?: (url: string)
     setGuestError('')
     setStatus('idle')
     try {
-      const response = await withBrowserIdentity(() => sessionResponse<components['schemas']['AuthResponse']>('/api/auth/guest', {
+      const response = await publishSession('guest', () => sessionResponse<{ user: AuthUser } | components['schemas']['AuthEntryResponse']>('/api/auth/guest', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: request.signal,
       }))
-      if (request.signal.aborted || epoch !== sessionEpoch.current()) return
-      authenticated(response.user)
+      if (request.signal.aborted) return
+      if ('startUrl' in response) {
+        if (epoch !== sessionEpoch.current()) return
+        if (Object.keys(response).length !== 1) throw new ApiClientError(ERROR_CODES.requestFailed, 0)
+        const url = entryPage(response.startUrl)
+        if (!url) throw new ApiClientError(ERROR_CODES.requestFailed, 0)
+        const target = new URL(url)
+        target.searchParams.set('returnTo', returnTo)
+        leave(target.toString())
+        return
+      }
+      const { user: selected } = response
+      if (epoch === sessionEpoch.current()) authenticated(selected)
+      else if (!selected.logoutTarget || selected.id !== sessionEpoch.owner() || selected.logoutTarget !== sessionEpoch.target()) return
       void navigate(returnTo, { replace: true })
     } catch (failure) {
       if (request.signal.aborted || epoch !== sessionEpoch.current()) return
+      if (failure instanceof SessionLockUnavailable) {
+        setEntry('unavailable')
+        return
+      }
       const code = failure instanceof ApiClientError ? failure.code : ERROR_CODES.requestFailed
       if (code === ERROR_CODES.guestDisabled) setEntry('disabled')
       setGuestError(code)

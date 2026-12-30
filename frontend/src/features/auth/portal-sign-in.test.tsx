@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { LocalizationProvider } from '@/shared/i18n/provider'
 import en from '@/shared/i18n/messages/en.json'
 import { PortalSignIn } from './portal-sign-in'
@@ -23,7 +23,7 @@ function serve(handler: Handler) {
 
 function renderSignIn(entry = '/login') {
   const leave = vi.fn()
-  render(<LocalizationProvider><SessionProvider><MemoryRouter initialEntries={[entry]}><PortalSignIn leave={leave} /></MemoryRouter></SessionProvider></LocalizationProvider>)
+  render(<LocalizationProvider><SessionProvider><MemoryRouter initialEntries={[entry]}><Routes><Route path="/login" element={<PortalSignIn leave={leave} />} /><Route path="/history" element={<p>history page</p>} /></Routes></MemoryRouter></SessionProvider></LocalizationProvider>)
   return leave
 }
 
@@ -59,6 +59,7 @@ it.each([true, false, 'false', 'unavailable', 'offline'])('DEV-1061 E01 uses onl
   if (mode === true) {
     const action = await screen.findByRole('button', { name: 'Start without registering' })
     expect(requests()).toHaveLength(0)
+    vi.stubGlobal('navigator', { locks: { request: (_name: string, send: () => Promise<unknown>) => send() } })
     fireEvent.click(action)
     fireEvent.click(action)
     expect(requests()).toHaveLength(1)
@@ -184,4 +185,83 @@ it.each([
   fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
   await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
   expect(JSON.parse(String(started(fetcher)[0][1]?.body))).toEqual({ returnTo: expected })
+})
+
+function browserLocks() {
+  let queue = Promise.resolve()
+  const request = vi.fn((_name: string, run: () => Promise<unknown>) => {
+    const result = queue.then(run)
+    queue = result.then(() => undefined, () => undefined)
+    return result
+  })
+  vi.stubGlobal('navigator', { locks: { request } })
+  return request
+}
+
+const guestResponse = (target: string) => Response.json({ user: { id: 'guest' }, guest: true },
+  { headers: { 'X-SCG-Logout-Target': target } })
+
+it('keeps guest navigation after a preceding anonymous focus check releases the lock', async () => {
+  const request = browserLocks()
+  let release!: () => void
+  let checks = 0
+  const fetcher = serve(path => {
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    if (path === '/api/auth/guest') return guestResponse('selected')
+    if (path === '/api/auth/me' && ++checks === 2) return new Promise(resolve => { release = () => resolve(guest(path)) })
+    return guest(path)
+  })
+  renderSignIn('/login?returnTo=/history')
+  await screen.findByRole('button', { name: en.auth.guestAction })
+  fireEvent.focus(window)
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.guestAction }))
+  expect(request).toHaveBeenCalledTimes(3)
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
+  release()
+  await screen.findByText('history page')
+})
+
+it.each(['selected', 'replacement'])('only follows the same guest after focus adopted the %s session', async target => {
+  const close = vi.fn()
+  vi.stubGlobal('indexedDB', { open: () => {
+    const request = { result: { close }, onupgradeneeded: vi.fn(), onsuccess: vi.fn() }
+    queueMicrotask(() => { request.onupgradeneeded(); request.onsuccess() })
+    return request
+  } })
+  let release!: () => void
+  const json = vi.fn(() => new Promise(resolve => { release = () => resolve({ user: { id: 'guest' }, guest: true }) }))
+  serve(path => {
+    if (path === '/api/auth/entry') return Response.json({ guestEnabled: true })
+    if (path === '/api/auth/guest') return Object.assign(guestResponse('selected'), { json })
+    if (path === '/api/auth/me' && json.mock.calls.length) return guestResponse(target)
+    return guest(path)
+  })
+  renderSignIn('/login?returnTo=/history')
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.guestAction }))
+  await waitFor(() => expect(json).toHaveBeenCalled())
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(screen.queryByRole('button', { name: en.auth.guestAction })).toBeNull()
+  expect(close).not.toHaveBeenCalled()
+  await act(async () => release())
+  expect(close).toHaveBeenCalledTimes(1)
+  expect(!!screen.queryByText('history page')).toBe(target === 'selected')
+})
+
+it('moves guest entry to the callback origin with the requested destination', async () => {
+  browserLocks()
+  serve(path => path === '/api/auth/entry' ? Response.json({ guestEnabled: true })
+    : path === '/api/auth/guest' ? Response.json({ startUrl: 'http://localhost:3000/login' }) : guest(path))
+  const leave = renderSignIn('/login?returnTo=/history')
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.guestAction }))
+  await waitFor(() => expect(leave).toHaveBeenCalledWith('http://localhost:3000/login?returnTo=%2Fhistory'))
+})
+
+it('keeps Portal available when the browser cannot coordinate guest cookies', async () => {
+  vi.stubGlobal('indexedDB', undefined)
+  const fetcher = serve(path => path === '/api/auth/entry' ? Response.json({ guestEnabled: true }) : guest(path))
+  renderSignIn()
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.guestAction }))
+  await screen.findByText(en.auth.entryUnavailable)
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
+  expect((screen.getByRole('button', { name: en.auth.portalAction }) as HTMLButtonElement).disabled).toBe(false)
 })

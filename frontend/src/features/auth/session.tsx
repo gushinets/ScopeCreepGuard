@@ -10,9 +10,10 @@ const targetHeader = 'X-SCG-Logout-Target'
 export type AuthUser = components['schemas']['UserResponse'] & { logoutTarget?: string; guest?: true }
 
 /** Retain the tab's selection even if the first logout response is lost. */
-export async function sessionResponse<T extends { user: AuthUser }>(path: string, init: RequestInit): Promise<T & { user: AuthUser }> {
+export async function sessionResponse<T extends { user: AuthUser } | { startUrl: string }>(path: string, init: RequestInit): Promise<T> {
   const response = await apiFetch(path, init)
-  const result: T & { user: AuthUser } = await response.json()
+  const result: T = await response.json()
+  if ('startUrl' in result) return result
   const target = response.headers.get(targetHeader)
   if (target) result.user.logoutTarget = target
   if ('guest' in result && result.guest === true) result.user.guest = true
@@ -55,7 +56,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const sessionEvents = useRef<AbortController | null>(null)
   const rejected = useRef(false)
   const replace = useCallback((next: Session) => {
-    sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
+    // A second anonymous /me can finish while the guest action waits for the browser lock.
+    if (next.phase !== 'ready' || next.user || sessionEpoch.owner() || sessionEpoch.requestSignal().aborted) {
+      sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
+    }
     pending.current?.controller.abort()
     pending.current = null
     rejected.current = false
@@ -76,7 +80,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const controller = new AbortController()
     const run = sessionEpoch.current()
     const stale = () => controller.signal.aborted || signingOut.current || run !== sessionEpoch.current()
-    const task = withBrowserIdentity(async () => {
+    const task = withBrowserIdentity(async (): Promise<AuthUser> => {
       const result = await sessionResponse<components['schemas']['AuthResponse']>('/api/auth/me', { cache: 'no-store', signal: controller.signal })
       return result.user
     }).then(identity => {

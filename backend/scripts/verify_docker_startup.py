@@ -433,6 +433,8 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
         guest_settings = {
             "SCOPE_GUARD_GUEST_ENABLED": "false",
             "SCOPE_GUARD_GUEST_MAX_OPERATIONS": "1",
+            "SCOPE_GUARD_GUEST_SESSIONS_PER_IP_HOUR": "3",
+            "SCOPE_GUARD_GUEST_OPERATIONS_PER_DAY": "10",
             "SCOPE_GUARD_GUEST_TTL_SECONDS": "60",
         }
         for enabled in ("false", "true"):
@@ -665,7 +667,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                 == mounts
             )
             head = sql("SELECT version_num FROM alembic_version")
-            assert head == "0016_guest_sessions"
+            assert head == "0017_guest_limits"
             assert "migration_complete" in logs()
             # Migration may have been rerun as a no-op by later component commands.
             assert "migration_start" in logs()

@@ -896,7 +896,33 @@ def legacy_command(test, draft, action):
 
 
 @pytest.mark.parametrize("llm_http", [1], indirect=True)
+def test_guest_preflight_refusal_replays_without_spending_either_limit(llm_http):
+    from decimal import Decimal
+
+    settings = llm_http.app.state.settings
+    settings.guest_operations_per_day = 1
+    draft = llm_http.prepare("analyses")
+    path = f"/api/v2/drafts/{draft['id']}/analyses"
+    command = llm_http.command(draft, "analyses")
+    budget = settings.llm_max_cost
+    settings.llm_max_cost = Decimal("0.001")
+    refused = llm_http.client.post(path, json=command)
+    assert refused.status_code == 503
+    assert refused.json()["error"] == "errors.providerBudgetUnavailable"
+    settings.llm_max_cost = budget
+    assert llm_http.client.post(path, json=command).json() == refused.json()
+    assert llm_http.client.post(path, json=llm_http.command(draft, "analyses")).status_code == 202
+    settings.llm_max_cost = Decimal("0.001")
+    exhausted = llm_http.client.post(path, json=llm_http.command(draft, "analyses"))
+    assert exhausted.status_code == 403 and exhausted.json() == {
+        "error": "errors.guestQuotaExceeded"
+    }
+    assert len(llm_http.operation_rows()) == 2
+
+
+@pytest.mark.parametrize("llm_http", [1], indirect=True)
 def test_guest_quota_does_not_authorize_a_metered_check(llm_http):
+    llm_http.app.state.settings.guest_operations_per_day = 1
     draft = llm_http.prepare("analyses")
     path = f"/api/v2/drafts/{draft['id']}/analyses"
     command = llm_http.command(draft, "analyses")

@@ -279,6 +279,7 @@
     "requestBodyInvalid": "Request body must be a JSON object.",
     "invalidEmail": "Enter a valid email address.",
     "authRequired": "Authentication is required.",
+    "guestStartLimited": "Too many guest sessions have started from this address. Sign in with AnyToolAI or try again in an hour.",
     "guestDisabled": "Guest access is turned off. Sign in to continue.",
     "guestQuotaExceeded": "You’ve reached the guest limit. Sign in with AnyToolAI to start another check.",
     "portalLoginInvalid": "This sign-in attempt is invalid or has expired. Start a new sign-in.",

@@ -73,7 +73,7 @@ def test_dev1062_a01_new_head_empty_and_populated(
     with engine.begin() as connection:
         migrate(connection, target="head")
         migrate(connection, target="head")
-        assert current_revision(connection) == "0016_guest_sessions"
+        assert current_revision(connection) == "0017_guest_limits"
         assert [connection.exec_driver_sql(statement).all() for statement in statements] == before
 
     async def verify_preserved_floors():
@@ -94,7 +94,7 @@ def test_dev1062_a01_new_head_empty_and_populated(
             with fresh.begin() as connection:
                 migrate(connection, target="head")
                 migrate(connection, target="head")
-                assert current_revision(connection) == "0016_guest_sessions"
+                assert current_revision(connection) == "0017_guest_limits"
                 assert (
                     connection.exec_driver_sql(
                         "SELECT count(*) FROM portal_access_revisions"
@@ -250,7 +250,8 @@ def test_b08_upgrade_reserves_existing_keys_or_rejects_ambiguity(historical_comm
 
 
 @pytest.mark.parametrize(
-    "release", ["0007_nonblocking_llm", "0014_llm_command_keys", "0015_portal_access"]
+    "release",
+    ["0007_nonblocking_llm", "0014_llm_command_keys", "0015_portal_access", "0016_guest_sessions"],
 )
 def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposable_url, release):
     engine = create_engine(normalize_url(disposable_url))
@@ -323,7 +324,7 @@ def test_previous_release_upgrade_preserves_rows_and_refuses_downgrade(disposabl
             migrate(connection, target="head")
             assert current_revision(connection) == current_head(connection)
             migrate(connection, target="head")
-            assert current_revision(connection) == "0016_guest_sessions"
+            assert current_revision(connection) == "0017_guest_limits"
             for table, expected in before.items():
                 if table == "users":
                     # 0009 and 0011 add historical columns; 0012 adds the unbound Portal

@@ -471,6 +471,7 @@ def test_dev1061_b04_guest_creation_rolls_back_related_rows(disposable_url, monk
             async with stand.browser() as other:
                 second = (await start_guest(other)).json()["user"]["id"]
                 assert first != second
+                assert await stand.scalar("SELECT used FROM guest_limits") == 2
                 stored = await stand.one(
                     "SELECT session_hash,expires_at FROM guest_sessions WHERE user_id=:id",
                     {"id": second},

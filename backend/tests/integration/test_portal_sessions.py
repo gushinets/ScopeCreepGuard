@@ -341,6 +341,137 @@ def test_dev1061_c04_server_expiry_boundary(disposable_url):
     asyncio.run(exercise())
 
 
+def test_guest_entry_requires_the_callback_origin(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(
+            disposable_url,
+            guest_enabled=True,
+            allowed_origins=("https://app.test", "https://alias.test"),
+        ) as (stand, client):
+            moved = await client.post(
+                "/api/auth/guest", json={}, headers={"Origin": "https://alias.test"}
+            )
+            assert moved.json() == {"startUrl": "https://app.test/login"}
+            assert "scg_session" not in client.cookies
+            assert await stand.scalar("SELECT count(*) FROM users") == 0
+            started = await client.post(
+                "/api/auth/guest", json={}, headers={"Origin": "https://app.test"}
+            )
+            assert started.json()["guest"] is True
+
+    asyncio.run(exercise())
+
+
+def test_explicit_guest_entry_after_revocation_but_not_portal_outage(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            account = stand.double.account()
+            signed = await stand.login(client, account)
+            token = client.cookies["scg_session"]
+            stand.double.fail_next(INTROSPECT_PATH, status=503, code="backend_session_unavailable")
+            assert (await client.post("/api/auth/guest", json={})).status_code == 503
+            assert (await client.post("/api/auth/guest", json={})).json() == {
+                "user": signed.json()["user"]
+            }
+            stand.double.revoke(account)
+            assert (await client.get("/api/auth/me")).status_code == 401
+            assert client.cookies["scg_session"] == token
+            assert await stand.scalar("SELECT count(*) FROM guest_sessions") == 0
+            await start_guest(client)
+            assert client.cookies["scg_session"] != token
+
+    asyncio.run(exercise())
+
+
+def test_guest_start_limit_is_shared_and_survives_logout_and_restart(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+    settings = dict(guest_enabled=True, guest_sessions_per_ip_hour=1)
+
+    async def exercise():
+        async with (
+            portal_app(disposable_url, **settings) as (stand, client),
+            stand.browser() as other,
+        ):
+            replies = await asyncio.gather(
+                *(c.post("/api/auth/guest", json={}) for c in (client, other))
+            )
+            assert sorted(r.status_code for r in replies) == [200, 429]
+            winner = client if replies[0].status_code == 200 else other
+            await start_guest(winner)
+            assert (await winner.post("/api/auth/logout")).status_code == 200
+        async with portal_app(disposable_url, **settings) as (stand, client):
+            headers = {"X-Scope-Guard-Client-IP": "192.0.2.1"}
+            refused = await client.post("/api/auth/guest", json={}, headers=headers)
+            assert refused.status_code == 429
+            assert refused.json() == {"error": "errors.guestStartLimited"}
+            assert await stand.scalar("SELECT count(*) FROM users") == 1
+            stand.app.state.settings.trusted_proxy_hosts = ("127.0.0.1",)
+            allowed = await client.post("/api/auth/guest", json={}, headers=headers)
+            assert allowed.json()["guest"] is True
+            assert (
+                await stand.scalar("SELECT count(*) FROM guest_limits WHERE length(bucket)=64") == 2
+            )
+            stand.clock.advance(3600)
+            async with stand.browser() as fresh:
+                await start_guest(fresh)
+
+    asyncio.run(exercise())
+
+
+def test_daily_guest_limit_is_shared_across_owners_and_restarts(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+    settings = dict(
+        guest_enabled=True,
+        guest_operations_per_day=1,
+        workflow_v2=True,
+        llm_workflow=True,
+        llm_input_rate_bound=".000001",
+        llm_output_rate_bound=".000002",
+    )
+
+    async def check(client):
+        await start_guest(client)
+        draft = await saved_draft(client, CARD, "Add two more pages.")
+        path = f"/api/v2/drafts/{draft['id']}/analyses"
+        command = {
+            "operationId": str(uuid4()),
+            "expectedRevision": draft["revision"],
+            "locale": "en",
+        }
+        return path, command
+
+    async def exercise():
+        async with (
+            portal_app(disposable_url, **settings) as (stand, client),
+            stand.browser() as other,
+        ):
+            first, second = await check(client), await check(other)
+            replies = await asyncio.gather(
+                client.post(first[0], json=first[1]), other.post(second[0], json=second[1])
+            )
+            assert sorted(r.status_code for r in replies) == [202, 403]
+            winner, (path, command) = (
+                (client, first) if replies[0].status_code == 202 else (other, second)
+            )
+            assert (await winner.post(path, json=command)).status_code == 202
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 1
+        async with portal_app(disposable_url, **settings) as (stand, client):
+            path, command = await check(client)
+            refused = await client.post(path, json=command)
+            assert refused.status_code == 403 and refused.json() == {
+                "error": "errors.guestQuotaExceeded"
+            }
+            stand.clock.advance(86400)
+            path, command = await check(client)
+            assert (await client.post(path, json=command)).status_code == 202
+
+    asyncio.run(exercise())
+
+
 def test_dev1061_c07_only_confirmed_portal_login_replaces_guest(disposable_url):
     prepare_alembic(disposable_url, target="head")
 
@@ -471,6 +602,8 @@ def test_dev1061_c10_signed_retry_revokes_only_the_original_guest(disposable_url
                 failed = await client.post("/api/auth/logout", headers=selection)
             assert failed.status_code == 503
             assert failed.json() == {"error": "errors.requestFailed"}
+            assert "Max-Age=3600" in failed.headers["set-cookie"]
+            stand.clock.advance(3599)
             a = (await stand.login(client, stand.double.account())).json()["user"]
             async with stand.browser(scg_session=client.cookies["scg_session"]) as stranger:
                 assert (

@@ -44,6 +44,7 @@ export const ERROR_CODES = {
   draftLoadFailed: 'errors.draftLoadFailed',
   requestBodyInvalid: 'errors.requestBodyInvalid',
   authRequired: 'errors.authRequired',
+  guestStartLimited: 'errors.guestStartLimited',
   guestDisabled: 'errors.guestDisabled',
   guestQuotaExceeded: 'errors.guestQuotaExceeded',
   portalLoginInvalid: 'errors.portalLoginInvalid',

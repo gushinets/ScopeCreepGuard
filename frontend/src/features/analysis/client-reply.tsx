@@ -21,6 +21,7 @@ export function ClientReply({
   onDocumentChange,
   disabled = false,
   onRegenerate,
+  regenerationDisabled = false,
 }: {
   result: AnalysisResult
   projectId: string
@@ -29,6 +30,7 @@ export function ClientReply({
   onDocumentChange?: (reply: ReplyDocument) => void
   disabled?: boolean
   onRegenerate?: () => Promise<void>
+  regenerationDisabled?: boolean
 }) {
   const t = useTranslations()
   const [localDocument, setLocalDocument] = useState<ReplyDocument>({ tone: 'neutral', text: result.replies.neutral, generated: result.replies })
@@ -193,7 +195,7 @@ export function ClientReply({
           type="button"
           variant="outline"
           onClick={() => void regenerate()}
-          disabled={isRegenerating}
+          disabled={disabled || isRegenerating || regenerationDisabled}
           className="h-9"
         >
           {isRegenerating ? (

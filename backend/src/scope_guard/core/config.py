@@ -48,6 +48,8 @@ class Settings(PortalEnvironment):
     workflow_v2: bool = False
     llm_workflow: bool = False
     guest_enabled: bool = False
+    guest_sessions_per_ip_hour: int = Field(default=5, gt=0)
+    guest_operations_per_day: int = Field(default=100, gt=0)
     guest_max_operations: int = Field(default=2, gt=0)
     guest_ttl_seconds: int = Field(default=3600, gt=0)
     llm_semantic_review_enabled: bool = False

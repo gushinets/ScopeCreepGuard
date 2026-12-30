@@ -56,7 +56,7 @@ _manifest = json.loads(
     .joinpath("0012_portal_sessions_schema.json")
     .read_text(encoding="utf-8")
 )
-for _revision in ("0014_llm_command_keys", "0016_guest_sessions"):
+for _revision in ("0014_llm_command_keys", "0016_guest_sessions", "0017_guest_limits"):
     _manifest["tables"].update(
         json.loads(
             Path(__file__)
@@ -72,6 +72,7 @@ PRIMARY_KEYS = {
     "marketing_metrics": ("report_date",),
     "portal_policy_revisions": ("consumer_id", "user_id"),
     "guest_sessions": ("session_hash",),
+    "guest_limits": ("bucket",),
 }
 for _name, _table in _manifest["tables"].items():
     _primary_key = PRIMARY_KEYS.get(_name, ("id",))

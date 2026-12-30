@@ -48,8 +48,15 @@ server-side client lives in `scope_guard.integrations.anytoolai`; the domain
 module `scope_guard.domain.auth.portal` stays free of transport and persistence
 types. `AuthService` binds one short-lived attempt to a browser, redeems it once
 and introspects the delegation on every protected request. Startup requires
-revision `0016_guest_sessions` and its complete catalog. Run the existing
+revision `0017_guest_limits` and its complete catalog. Run the existing
 migration gate before starting the API.
+
+With guest access enabled, all API replicas must use the same session and
+operation limits and `AUTH_SECRET`. PostgreSQL reserves each new guest session
+per client address and each accepted guest operation service-wide in the same
+transaction as the corresponding write. Hourly and daily windows reset on UTC
+boundaries. See [guest settings](../README.md#гостевой-доступ) and
+[trusted proxies](../deploy/proxy/README.md#trusted-client-sources).
 
 There is no email process, SMTP adapter or local credential store. Historical
 `users` rows without a Portal identity stay unreachable for sign-in; no backfill

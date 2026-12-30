@@ -169,7 +169,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AuthResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/AuthResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AuthEntryResponse"
+                    }
+                  ],
+                  "title": "Response Guest Api Auth Guest Post"
                 }
               }
             }
@@ -216,6 +224,16 @@
           },
           "503": {
             "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too Many Requests",
             "content": {
               "application/json": {
                 "schema": {
@@ -10291,6 +10309,7 @@
           "errors.requestBodyInvalid",
           "errors.requestFailed",
           "errors.authRequired",
+          "errors.guestStartLimited",
           "errors.guestDisabled",
           "errors.guestQuotaExceeded",
           "errors.portalLoginInvalid",

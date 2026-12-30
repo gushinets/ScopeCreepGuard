@@ -65,19 +65,25 @@ class AuthService:
         return self.work, self.portal
 
     async def start_guest(
-        self, token: str | None
+        self, token: str | None, source: str, hourly_limit: int
     ) -> tuple[SessionOwner, str | None, datetime | None]:
         if not self.guest_enabled:
             raise AuthError("errors.guestDisabled", 403)
         work, _ = self.configured()
         if token and SESSION_TOKEN.fullmatch(token):
-            return await self.owner(token), None, None
+            try:
+                return await self.owner(token), None, None
+            except AuthError as error:
+                if error.status != 401 or error.code != "errors.authRequired":
+                    raise
         async with work() as unit:
             if token and GUEST_SESSION_TOKEN.fullmatch(token):
                 current = await unit.sessions.find_guest_session(digest(token))
                 if current is not None and current[1] > self.clock():
                     return {"id": str(current[0]), "guest": True}, None, None
             now = self.clock()
+            if not await unit.sessions.allow_guest_start(source, now, hourly_limit):
+                raise AuthError("errors.guestStartLimited", 429)
             expires = now + self.guest_ttl
             token = "g_" + secrets.token_urlsafe(32)
             owner = await unit.owners.create_guest()

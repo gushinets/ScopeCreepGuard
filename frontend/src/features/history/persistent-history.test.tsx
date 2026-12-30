@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render as testingRender, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render as testingRender, screen, waitFor, within } from '@testing-library/react'
 import { IntlProvider } from 'use-intl'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import en from '@/shared/i18n/messages/en.json'
 import ru from '@/shared/i18n/messages/ru.json'
+import { sessionEpoch } from '@/shared/api/session-epoch'
+import { downloadChangeOrder } from '@/features/change-orders'
+import { downloadDraftCsv } from '@/features/drafts'
 import { workflowApi } from '@/features/drafts/model/workflow-client'
 import type { ArchivedCheck, WorkingDraft } from '@/features/drafts/model/workflow-types'
 import { PersistentHistoryView as CompactHistory, HistoryProjectDetails as PersistentHistoryView } from '@/features/history/persistent-history'
@@ -51,7 +54,7 @@ it.each([{ locale: 'en', messages: en }, { locale: 'ru', messages: ru }] as cons
 import { StoreContext, type StoreValue } from '@/test/workspace'
 function render(ui: React.ReactNode) { return testingRender(ui, { wrapper: ({ children }) => <StoreContext.Provider value={({ selectedProject: { id: 'active', name: 'Active project', history: state.history }, projects: [{ id: 'active', name: 'Active project', history: state.history }], archivedProjects: state.archives, restoreProject: state.restore, draftDocument: { changeOrder: {} }, workflow: { complete: state.complete } }) as unknown as StoreValue}>{children}</StoreContext.Provider> }) }
 
-it.each([{ locale: 'en', messages: en }, { locale: 'ru', messages: ru }] as const)('opens an archived project directly in History without activating its draft in $locale', async ({ locale, messages }) => {
+function archivedCheckWithExport() {
  const entry = { id: 'archived-check', projectId: 'archived', request: 'Archived request', summary: 'Archived check', sourceKind: 'explicit', checkSnapshot: { version: 1, requestText: 'Archived request', draftDocument: { reply: { text: 'Preserved reply' }, changeOrder: {} } } } as ArchivedCheck
  state.archives.mockResolvedValue([{ id: 'archived', name: 'Archived project', archivedAt: '2026-10-22', history: [entry] }])
  vi.mocked(workflowApi).mockImplementation(async path => {
@@ -60,6 +63,10 @@ it.each([{ locale: 'en', messages: en }, { locale: 'ru', messages: ru }] as cons
   if (path.endsWith('/exports')) return { exports: [{ id: 'saved-pdf', status: 'ready', attemptCount: 1, errorCode: null }] }
   return { changeOrders: [{ id: 'preserved-agreement', reference: 'CO-preserved', revision: '1', status: 'finalized', contentSnapshot: { document: {} } }] }
  })
+}
+
+it.each([{ locale: 'en', messages: en }, { locale: 'ru', messages: ru }] as const)('opens an archived project directly in History without activating its draft in $locale', async ({ locale, messages }) => {
+ archivedCheckWithExport()
  render(<IntlProvider locale={locale} messages={messages}><PersistentHistoryView projectId="archived" /></IntlProvider>)
  await screen.findByRole('article', { name: messages.history.savedDraft })
  expect(screen.queryByRole('button', { name: messages.workflow.archiveEdits })).toBeNull()
@@ -104,4 +111,40 @@ it('does not substitute active history when the explicitly selected archive fail
  await screen.findByRole('alert')
  expect(screen.queryByText('Unrelated active request')).toBeNull()
  expect(screen.queryByRole('button', { name: en.workflow.viewCheck })).toBeNull()
+})
+
+it.each([false, true])('checks session ownership after reading PDF, CSV and archived export bodies (changed=%s)', async changed => {
+ archivedCheckWithExport()
+ sessionEpoch.advance('guest')
+ const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+ const create = vi.fn(() => 'blob:download')
+ vi.stubGlobal('URL', class extends URL { static createObjectURL = create; static revokeObjectURL = vi.fn() })
+ let release!: (value: Blob) => void
+ const body = new Promise<Blob>(resolve => { release = resolve })
+ const blob = vi.fn(() => body)
+ vi.stubGlobal('fetch', async () => Object.assign(new Response(null, { headers: { 'Content-Type': 'application/pdf' } }), { blob }))
+ try {
+  render(<IntlProvider locale="en" messages={en}><PersistentHistoryView projectId="archived" /></IntlProvider>)
+  fireEvent.click(await screen.findByRole('button', { name: en.workflow.viewCheck }))
+  fireEvent.click(await screen.findByRole('button', { name: en.workflow.download }))
+  const files = Promise.allSettled([
+   downloadChangeOrder({ draft: documentFixture.changeOrder!, projectId: 'active' }),
+   downloadDraftCsv('old', 'en', '1', () => true),
+  ])
+  await waitFor(() => expect(blob).toHaveBeenCalledTimes(3))
+  if (changed) sessionEpoch.advance('portal')
+  vi.useFakeTimers()
+  await act(async () => { release(new Blob()); await files })
+  vi.runOnlyPendingTimers()
+  for (const result of await files) {
+   expect(result).toMatchObject(changed ? { status: 'rejected', reason: { name: 'AbortError' } } : { status: 'fulfilled' })
+  }
+  expect(create).toHaveBeenCalledTimes(changed ? 0 : 2)
+  expect(click).toHaveBeenCalledTimes(changed ? 0 : 2)
+ } finally {
+  sessionEpoch.advance()
+  vi.useRealTimers()
+  click.mockRestore()
+  vi.unstubAllGlobals()
+ }
 })

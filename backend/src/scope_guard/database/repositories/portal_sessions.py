@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
+from scope_guard.database.repositories.guest_limits import consume
 from scope_guard.database.repositories.profiles import Profiles
 from scope_guard.database.unit_of_work import SqlAlchemyUnitOfWork
 from scope_guard.domain.auth.portal import PortalCredential, PortalUnavailable, VerifiedSession
@@ -71,6 +72,17 @@ class PortalOwners:
 class PortalSessions:
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    async def allow_guest_start(self, source: str, now: datetime, maximum: int) -> bool:
+        await self.session.execute(
+            text(
+                "DELETE FROM guest_limits WHERE bucket IN (SELECT bucket FROM guest_limits "
+                "WHERE resets_at<=:now ORDER BY resets_at LIMIT :batch FOR UPDATE SKIP LOCKED)"
+            ),
+            {"now": now, "batch": PURGE_BATCH},
+        )
+        end = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        return await consume(self.session, source, end, maximum)
 
     async def open_guest_session(
         self, session_hash: str, user_id: UUID, now: datetime, expires_at: datetime

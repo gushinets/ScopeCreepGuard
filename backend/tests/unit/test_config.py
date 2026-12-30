@@ -102,7 +102,13 @@ def test_dev1061_a02_guest_limits_and_portal_config(monkeypatch, enabled):
 
     initial = portal_settings(guest_enabled=enabled)
     assert (initial.guest_max_operations, initial.guest_ttl_seconds) == (2, 3600)
-    for name, valid in (("GUEST_MAX_OPERATIONS", "1"), ("GUEST_TTL_SECONDS", "60")):
+    assert (initial.guest_sessions_per_ip_hour, initial.guest_operations_per_day) == (5, 100)
+    for name, valid in (
+        ("GUEST_MAX_OPERATIONS", "1"),
+        ("GUEST_TTL_SECONDS", "60"),
+        ("GUEST_SESSIONS_PER_IP_HOUR", "3"),
+        ("GUEST_OPERATIONS_PER_DAY", "10"),
+    ):
         for invalid in ("0", "-1", "abc"):
             monkeypatch.setenv(f"SCOPE_GUARD_{name}", invalid)
             with pytest.raises(ValidationError):
@@ -110,6 +116,7 @@ def test_dev1061_a02_guest_limits_and_portal_config(monkeypatch, enabled):
         monkeypatch.setenv(f"SCOPE_GUARD_{name}", valid)
     changed = portal_settings(guest_enabled=enabled)
     assert (changed.guest_max_operations, changed.guest_ttl_seconds) == (1, 60)
+    assert (changed.guest_sessions_per_ip_hour, changed.guest_operations_per_day) == (3, 10)
     assert changed.guest_enabled is enabled
     incomplete = {key: value for key, value in PORTAL.items() if key != "portal_service_key"}
     with pytest.raises(ValidationError):

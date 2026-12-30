@@ -1,0 +1,96 @@
+{
+  "tables": {
+    "guest_limits": {
+      "kind": "r",
+      "rls": false,
+      "force_rls": false,
+      "columns": [
+        {
+          "name": "bucket",
+          "type": "text",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "resets_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "used",
+          "type": "bigint",
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ],
+      "constraints": [
+        {
+          "name": "guest_limits_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (bucket)",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        },
+        {
+          "name": "guest_limits_used_check",
+          "type": "c",
+          "definition": "CHECK ((used > 0))",
+          "validated": true,
+          "deferrable": false,
+          "deferred": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "guest_limits_cleanup_idx",
+          "definition": "CREATE INDEX guest_limits_cleanup_idx ON public.guest_limits USING btree (resets_at)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        },
+        {
+          "name": "guest_limits_pkey",
+          "definition": "CREATE UNIQUE INDEX guest_limits_pkey ON public.guest_limits USING btree (bucket)",
+          "valid": true,
+          "ready": true,
+          "nulls_not_distinct": false
+        }
+      ],
+      "triggers": []
+    }
+  },
+  "enums": {
+    "currency": [
+      "RUB",
+      "USD",
+      "EUR"
+    ],
+    "evaluation_accuracy": [
+      "correct",
+      "wrong",
+      "debatable"
+    ],
+    "industry": [
+      "Development",
+      "Design",
+      "Marketing"
+    ],
+    "pricing_model": [
+      "hourly",
+      "fixed"
+    ],
+    "verdict": [
+      "in_scope",
+      "borderline",
+      "out_of_scope"
+    ]
+  }
+}

@@ -309,6 +309,7 @@ def llm_operations_service(request: Request):
         else None,
         guest_session=getattr(request.state, "guest_session", None),
         guest_limit=state.settings.guest_max_operations,
+        guest_daily_limit=state.settings.guest_operations_per_day,
         clock=lambda: datetime.fromtimestamp(state.clock(), UTC),
     )
 

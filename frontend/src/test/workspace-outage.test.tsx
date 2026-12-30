@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { routes } from '@/app/router'
@@ -119,6 +119,25 @@ it.each(['denied', 'lost'])('shares a pending recovery with a manual check when 
 })
 
 for (const [action, [label, failure]] of Object.entries(editorActions)) {
+  it('DEV-1061 offers Portal sign-in when the guest quota blocks ' + action, async () => {
+    const { fetcher, draft } = workflowFixture()
+    if (action === 'agreement') draft.draftDocument.changeOrder = null
+    document.cookie = 'locale=en; Path=/'
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const fallback = fetcher.getMockImplementation()!
+    fetcher.mockImplementation(async (input, init) => {
+      if (String(input) === '/api/auth/me') return Response.json({ user: { id: 'guest' }, guest: true })
+      if (String(input) === '/api/v2/drafts/d1/' + action) return Response.json({ error: 'errors.guestQuotaExceeded' }, { status: 403 })
+      return fallback(input, init)
+    })
+    await openEditor()
+    clickAction(action, label)
+    expect((await screen.findByRole('alert')).textContent).toBe(en.errors.guestQuotaExceeded)
+    const main = within(screen.getByRole('main'))
+    expect(main.getByRole('link', { name: en.auth.portalAction }).getAttribute('href')).toBe('/login')
+    if (action !== 'analyses') expect((main.getByRole('button', { name: label }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
   it.each(['lost POST', 'unreadable storage', 'full storage'])('C01/C08 ' + action + ' recovers from %s', async fault => {
     const { fetcher, state, draft } = workflowFixture()
     if (action === 'agreement') draft.draftDocument.changeOrder = null

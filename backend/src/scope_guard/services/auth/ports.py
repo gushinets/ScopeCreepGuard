@@ -40,6 +40,8 @@ class PortalProfilesPort(Protocol):
 
 
 class PortalSessionsPort(Protocol):
+    async def allow_guest_start(self, source: str, now: datetime, maximum: int) -> bool: ...
+
     async def open_guest_session(
         self, session_hash: str, user_id: UUID, now: datetime, expires_at: datetime
     ) -> None: ...

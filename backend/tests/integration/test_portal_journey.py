@@ -858,20 +858,11 @@ def test_two_portal_owners_from_sign_in_to_change_order_pdf(disposable_url, tmp_
             stand.stop()
 
 
-@pytest.mark.parametrize(
-    ("owner", "stranger"),
-    [
-        (owner, stranger)
-        for owner in ("G1", "G2", "A", "B")
-        for stranger in ("G1", "G2", "A", "B")
-        if owner != stranger and (owner.startswith("G") or stranger.startswith("G"))
-    ],
-)
-def test_dev1061_c05_c06_d01_guest_journey_and_isolation(disposable_url, tmp_path, owner, stranger):
+@pytest.mark.parametrize("guest_pair", [(True, True), (True, False), (False, True)])
+def test_dev1061_c05_c06_d01_guest_journey_and_isolation(disposable_url, tmp_path, guest_pair):
     prepare_alembic(disposable_url, target="head")
     stand = PortalStand()
     try:
-        guest_pair = owner.startswith("G"), stranger.startswith("G")
         asyncio.run(journey(stand, disposable_url, tmp_path / "exports", guest_pair))
     finally:
         if stand.server is not None:
