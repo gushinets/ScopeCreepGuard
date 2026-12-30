@@ -258,16 +258,21 @@ it.each(['guest', 'callback'])('serializes cookie writes when %s starts first in
   await screen.findByText('history page')
 })
 
-it('DEV-1061 E05 completes Portal sign-in while another tab is still reading the guest session', async () => {
+it.each(['broadcast', 'focus'])('DEV-1061 E05 invalidates a delayed guest read in another tab on %s', async via => {
   mockBrowserLocks()
+  if (via === 'focus') vi.stubGlobal('BroadcastChannel', undefined)
   const guest = () => Response.json({ user: { id: 'G1' }, guest: true })
   let signedIn = false
   let delay = false
   let release!: () => void
-  const fetcher = serve(path => {
+  let guestRead: AbortSignal | undefined
+  const fetcher = serve((path, init) => {
     if (path === '/api/auth/me') {
       if (signedIn) return Response.json({ user: { id: 'A' } })
-      if (delay) return new Promise(resolve => { release = () => resolve(guest()) })
+      if (delay) {
+        guestRead = init?.signal ?? undefined
+        return new Promise(resolve => { release = () => resolve(guest()) })
+      }
       return guest()
     }
     if (path === '/api/auth/callback') {
@@ -286,7 +291,8 @@ it('DEV-1061 E05 completes Portal sign-in while another tab is still reading the
   try {
     await screen.findByText('history page')
     expect(screen.getByText('A')).toBeTruthy()
-    fireEvent(window, new Event('focus'))
+    if (via === 'focus') fireEvent(window, new Event('focus'))
+    await waitFor(() => expect(guestRead?.aborted).toBe(true))
   } finally {
     await act(async () => release())
   }

@@ -54,6 +54,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const pending = useRef<{ task: Promise<AuthUser | null>; controller: AbortController } | null>(null)
   const signingOut = useRef(false)
   const sessionEvents = useRef<AbortController | null>(null)
+  const changes = useRef<BroadcastChannel | null>(null)
   const rejected = useRef(false)
   const replace = useCallback((next: Session) => {
     // A second anonymous /me can finish while guest entry is in flight.
@@ -110,6 +111,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     pending.current = { task, controller }
     return task
   }, [adopt])
+  useEffect(() => {
+    try { changes.current = new BroadcastChannel('scg-session') }
+    catch { return } // Focus and pageshow still revalidate when channels are unavailable.
+    return () => { changes.current?.close(); changes.current = null }
+  }, [])
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => {
     if (logoutFailed) return
@@ -132,11 +138,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const controller = new AbortController()
     sessionEvents.current = controller
     const { signal } = controller
+    // The other tab only invalidates our view. Only /me can identify the new owner.
+    if (changes.current) changes.current.onmessage = () => {
+      if (!signal.aborted) recheck()
+    }
     window.addEventListener('focus', focus, { signal })
     window.addEventListener('pageshow', restored, { signal })
     window.addEventListener('scg:session-expired', expired, { signal })
     return () => controller.abort()
   }, [refresh, logoutFailed])
+  function authenticated(user: AuthUser) {
+    adopt(user)
+    changes.current?.postMessage(null)
+  }
   async function logout() {
     if (signingOut.current || phase === 'signedOut') return
     const target = logoutTarget(state)
@@ -151,6 +165,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         headers: target ? { [targetHeader]: target } : undefined,
       })
       if (answer?.ok !== true) throw new ApiClientError(ERROR_CODES.requestFailed, 0)
+      changes.current?.postMessage(null)
       if (answer.checkSession !== true) return replace({ phase: 'signedOut', user: null })
       replace({ phase: 'signedOut', user: null, check: 'pending' })
     } catch (failure) {
@@ -166,5 +181,5 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
     await refresh()
   }
-  return <SessionContext.Provider value={{ ...state, error, refresh, authenticated: adopt, logout }}>{children}</SessionContext.Provider>
+  return <SessionContext.Provider value={{ ...state, error, refresh, authenticated, logout }}>{children}</SessionContext.Provider>
 }

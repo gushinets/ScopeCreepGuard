@@ -96,6 +96,23 @@ it('clears the identity on sign-out and ignores refusals that were already in fl
   expect(screen.getByTestId('owner').textContent).toBe('anonymous')
 })
 
+it('DEV-1061 I10 rechecks the other tab after logout without a focus event', async () => {
+  let active = true
+  const me = vi.fn(() => active ? Response.json({ user: { id: 'A' } }) : refused())
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path === '/api/auth/me') return me()
+    if (path === '/api/auth/logout') active = false
+    return Response.json({ ok: true })
+  })
+  const first = renderHook(useSession, { wrapper: SessionProvider })
+  await waitFor(() => expect(first.result.current.user?.id).toBe('A'))
+  const second = renderHook(useSession, { wrapper: SessionProvider })
+  await waitFor(() => expect(second.result.current.user?.id).toBe('A'))
+  await act(() => first.result.current.logout())
+  await waitFor(() => expect(second.result.current.user).toBeNull())
+  expect(me).toHaveBeenCalledTimes(3)
+})
+
 it('does not let a stale session answer replace a newer owner', async () => {
   const me = pending()
   const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/auth/me' ? me.promise : Response.json({ ok: true }))
