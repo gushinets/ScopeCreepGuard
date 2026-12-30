@@ -1,7 +1,9 @@
 """ANY-663 state/accounting tests exclusively on owned disposable PostgreSQL."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,7 +13,7 @@ from sqlalchemy.exc import OperationalError
 
 from scope_guard.database.migrations import migrate
 from scope_guard.database.repositories.llm import LlmSQLStore
-from scope_guard.database.repositories.workflow import WorkflowUnitOfWork
+from scope_guard.database.repositories.workflow import WorkflowSQLRepository, WorkflowUnitOfWork
 from scope_guard.database.schema_verification import SchemaCompatibilityError
 from scope_guard.database.session import Database, normalize_url
 from scope_guard.integrations.llm.detection import select
@@ -274,7 +276,53 @@ def test_dev1062_e08_failed_write(disposable_url, phase):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("action", ["analyses", "estimate"])
+@pytest.mark.parametrize("llm_http", [1], indirect=True)
+@pytest.mark.parametrize("interrupt", ["expire", "revoke"])
+def test_dev1061_d07_guest_authority_changes_while_waiting_for_owner_lock(
+    llm_http, monkeypatch, interrupt
+):
+    test = llm_http
+    draft = test.prepare("analyses")
+    path = f"/api/v2/drafts/{draft['id']}/analyses"
+    command = test.command(draft, "analyses")
+    reached = Event()
+    project = WorkflowSQLRepository.project
+
+    async def observed(self, owner, identifier, *, lock=False):
+        if lock:
+            reached.set()
+        return await project(self, owner, identifier, lock=lock)
+
+    monkeypatch.setattr(WorkflowSQLRepository, "project", observed)
+    original = test.snapshot()
+    with ThreadPoolExecutor(1) as pool, test.engine.connect() as blocker:
+        blocker.execute(
+            text("SELECT id FROM profiles WHERE user_id=:owner FOR UPDATE"),
+            {"owner": test.control.owner},
+        )
+        response = pool.submit(test.client.post, path, json=command)
+        try:
+            assert reached.wait(timeout=10)
+            if interrupt == "expire":
+                after_deadline = test.app.state.clock() + 3601
+                monkeypatch.setattr(test.app.state, "clock", lambda: after_deadline)
+            else:
+                assert test.client.post("/api/auth/logout").status_code == 200
+        finally:
+            blocker.rollback()
+        refused = response.result(timeout=10)
+    assert refused.status_code == 401, refused.text
+    assert refused.json() == {"error": "errors.authRequired"}
+    for table in ("llm_operations", "llm_steps", "analysis_runs", "provider_calls"):
+        assert test.snapshot()[table] == original[table]
+    assert not test.control.calls
+
+
+@pytest.mark.parametrize(
+    ("action", "llm_http"),
+    [("analyses", None), ("estimate", None), pytest.param("analyses", 1, id="dev1061_d07_guest")],
+    indirect=["llm_http"],
+)
 def test_a10_admission_rollback_leaves_no_durable_work(llm_http, monkeypatch, action):
     test = llm_http
     draft = test.prepare(action)
@@ -302,6 +350,7 @@ def test_a10_admission_rollback_leaves_no_durable_work(llm_http, monkeypatch, ac
         patch.setattr(WorkflowUnitOfWork, "commit", unavailable)
         failure = test.client.post(url, json=command)
         assert failure.status_code == 500
+        assert failure.json() == {"error": "errors.requestFailed"}
     assert counts() == original
     accepted = test.client.post(url, json=command)
     assert accepted.status_code == 202, accepted.text

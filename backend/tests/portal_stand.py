@@ -8,6 +8,7 @@ V2 field sets are exercised as they would be against a stand.
 import hashlib
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import httpx
 from portal_double import (
@@ -27,6 +28,30 @@ from sqlalchemy import text
 from scope_guard.core.config import Settings
 
 START = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+
+
+async def start_guest(client):
+    response = await client.post("/api/auth/guest", json={})
+    assert response.status_code == 200, response.text
+    assert response.json()["guest"] is True
+    return response
+
+
+async def saved_draft(client, card, request_text):
+    project = await client.post("/api/v2/projects", json={**card, "operationId": str(uuid4())})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["project"]["id"]
+    row = (await client.get(f"/api/v2/projects/{project_id}/draft")).json()["draft"]
+    saved = await client.put(
+        f"/api/v2/drafts/{row['id']}",
+        json={
+            "expectedRevision": row["revision"],
+            "operationId": str(uuid4()),
+            "changes": {"requestText": request_text},
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    return saved.json()["draft"]
 
 
 class Clock:

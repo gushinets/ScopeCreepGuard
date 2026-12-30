@@ -140,6 +140,17 @@ def test_b08_command_alias_catalog_and_scope_constraints(joined_agreement):
             "head",
             "ALTER TABLE portal_access_revisions DROP CONSTRAINT portal_access_revision_bounds",
         ),
+        pytest.param("0015_portal_access", None, id="dev1061_b02_previous_head"),
+        pytest.param(
+            "head",
+            "ALTER TABLE guest_sessions DROP CONSTRAINT guest_sessions_is_guest_check",
+            id="dev1061_b02_missing_guest_constraint",
+        ),
+        pytest.param(
+            "0015_portal_access",
+            "ALTER TABLE users DROP CONSTRAINT users_portal_identity_check",
+            id="dev1061_b02_damaged_previous_head",
+        ),
         ("head", "DROP TABLE public.alembic_version"),
         ("head", "DROP TABLE llm_command_aliases"),
         ("head", "ALTER TABLE llm_operations DISABLE TRIGGER maintain_llm_command_key"),
@@ -171,7 +182,6 @@ def test_b08_api_and_worker_refuse_incomplete_command_schema(
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "Path", lambda path: tmp_path / Path(path).name)
-    monkeypatch.setattr(module, "Settings", lambda: settings)
 
     async def start_worker():
         database = Database(normalize_url(disposable_url))
@@ -182,7 +192,11 @@ def test_b08_api_and_worker_refuse_incomplete_command_schema(
         finally:
             await database.close()
 
-    asyncio.run(start_worker())
+    for role in ("llm", "exports"):
+        monkeypatch.setattr(
+            module, "Settings", lambda role=role: settings.model_copy(update={"worker_role": role})
+        )
+        asyncio.run(start_worker())
     with engine.connect() as connection:
         assert current_revision(connection) == previous
         assert (

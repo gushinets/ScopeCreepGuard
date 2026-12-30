@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from scope_guard.domain.auth.validation import AuthError
 from scope_guard.domain.drafts.workflow import WorkflowError, empty_document
 from scope_guard.domain.llm.commercial_terms import current_commercial_terms
 from scope_guard.domain.llm.runtime import PROMPT_VERSION, digest, encode
@@ -48,10 +49,14 @@ class LlmOperations[Work]:
         language_selector,
         paid_access: PaidAccessPort[Work] | None = None,
         paid_metered_operations: frozenset[str] = frozenset(),
+        guest_session=None,
+        guest_limit=2,
+        clock=lambda: datetime.now(UTC),
     ):
         self.factory, self.store, self.policy, self.limiter = factory, store, policy, limiter
         self.language_selector = language_selector
         self.paid_access, self.paid_metered_operations = paid_access, paid_metered_operations
+        self.guest_session, self.guest_limit, self.clock = guest_session, guest_limit, clock
 
     @staticmethod
     async def require_access(check: AccessCheck[Work], work: Work) -> None:
@@ -84,7 +89,7 @@ class LlmOperations[Work]:
         # Offline detector initialization/calibration can be slow; never hold row locks.
         selection, locale = await self.select_language(owner, draft, kind, body)
         async with self.factory() as work:
-            # Primary admissions and agreement aliases share this key namespace.
+            # The project lookup locks the owner's profile before any draft.
             project = await work.workflow.project(owner, UUID(draft["projectId"]), lock=True)
             draft = await work.workflow.draft(owner, identifier, lock=True)
             prior = await work.llm.prior(owner, UUID(project["id"]), command)
@@ -123,6 +128,10 @@ class LlmOperations[Work]:
                     raise WorkflowError("analysisStale", 409)
             if not draft["requestText"].strip() or not project["scope"].strip():
                 raise WorkflowError("requestBodyInvalid")
+            if self.guest_session is not None:
+                expires_at = await work.llm.lock_guest_session(owner, self.guest_session)
+                if expires_at is None or expires_at <= self.clock():
+                    raise AuthError("errors.authRequired", 401)
             timestamp = datetime.now(UTC)
             if kind in ("regenerate", "estimate") and draft["draftDocument"].get(
                 "languageSelection"
@@ -224,6 +233,11 @@ class LlmOperations[Work]:
                 )
                 if minimum * worst_call > Decimal(self.policy["maxCost"]):
                     error = {"code": "errors.providerBudgetUnavailable", "status": 503}
+            if (
+                self.guest_session is not None
+                and await work.llm.guest_operations(owner) >= self.guest_limit
+            ):
+                raise WorkflowError("guestQuotaExceeded", 403)
             if self.limiter and not self.limiter.allow(
                 str(owner), int(timestamp.timestamp() * 1000)
             ):

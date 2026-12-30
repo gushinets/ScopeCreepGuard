@@ -47,6 +47,9 @@ class Settings(PortalEnvironment):
     )
     workflow_v2: bool = False
     llm_workflow: bool = False
+    guest_enabled: bool = False
+    guest_max_operations: int = Field(default=2, gt=0)
+    guest_ttl_seconds: int = Field(default=3600, gt=0)
     llm_semantic_review_enabled: bool = False
     worker_role: Literal["exports", "llm"] = "exports"
     llm_max_cost: Decimal = Field(default=Decimal("1.00"), gt=0, le=100)

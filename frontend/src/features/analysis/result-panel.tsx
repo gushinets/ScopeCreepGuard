@@ -8,7 +8,9 @@ import {
 } from 'lucide-react'
 import { useLocale, useTranslations } from 'use-intl'
 import { commercialSignature } from '@/features/change-orders/contracts'
-import { Button } from '@/shared/ui/button'
+import { Link } from 'react-router'
+import { ERROR_CODES } from '@/shared/api/errors'
+import { Button, buttonVariants } from '@/shared/ui/button'
 import { ScopeAssessment } from '@/features/analysis/scope-assessment'
 import { ClientReply } from '@/features/analysis/client-reply'
 import { ChangeOrder } from '@/features/change-orders'
@@ -90,9 +92,9 @@ function ErrorState({ onRetry }: { onRetry: () => void }) {
         <p role="alert" className="mt-1.5 text-sm leading-relaxed text-muted-foreground text-pretty">
           {analysisError ? t(analysisError) : t('result.errorDescription')}
         </p>
-        <Button type="button" onClick={onRetry} className="mt-4 h-9">
-          {t('result.tryAgain')}
-        </Button>
+        {analysisError === ERROR_CODES.guestQuotaExceeded
+          ? <Link to="/login" className={buttonVariants({ className: 'mt-4' })}>{t('auth.portalAction')}</Link>
+          : <Button type="button" onClick={onRetry} className="mt-4 h-9">{t('result.tryAgain')}</Button>}
       </div>
     </PanelFrame>
   )

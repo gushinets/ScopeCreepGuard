@@ -40,6 +40,8 @@ def test_openapi_describes_the_liveness_response():
     assert [path for path in schema["paths"] if not path.startswith("/api/v2/")] == [
         "/health/live",
         "/health/ready",
+        "/api/auth/entry",
+        "/api/auth/guest",
         "/api/auth/start",
         "/api/auth/callback",
         "/api/auth/me",

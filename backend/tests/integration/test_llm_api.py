@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from portal_stand import portal_settings
 from scope_guard_api.dependencies import current_owner
 from scope_guard_api.main import create_app
 from sqlalchemy import create_engine, text
@@ -288,7 +289,7 @@ COMMAND_VARIANTS = [
 
 
 @pytest.fixture
-def llm_http(disposable_url):
+def llm_http(disposable_url, request):
     from integration.test_llm_pipeline import output
 
     engine = create_engine(normalize_url(disposable_url))
@@ -301,19 +302,30 @@ def llm_http(disposable_url):
             )
         ).all()
         migrate(connection, target="head")
-    app = create_app(
-        Settings(
-            _env_file=None,
-            database_url=disposable_url,
-            auth_secret="disposable-secret-at-least-32-characters",
-            openai_api_key="synthetic",
-            openai_model="gpt-5.4-nano",
-            workflow_v2=True,
-            llm_workflow=True,
-            llm_input_rate_bound=".000001",
-            llm_output_rate_bound=".000002",
-        )
+    guest_limit = getattr(request, "param", None)
+    runtime = dict(
+        openai_api_key="synthetic",
+        openai_model="gpt-5.4-nano",
+        workflow_v2=True,
+        llm_workflow=True,
+        llm_input_rate_bound=".000001",
+        llm_output_rate_bound=".000002",
     )
+    if guest_limit is not None:
+        app = create_app(
+            portal_settings(
+                disposable_url, guest_enabled=True, guest_max_operations=guest_limit, **runtime
+            )
+        )
+    else:
+        app = create_app(
+            Settings(
+                _env_file=None,
+                database_url=disposable_url,
+                auth_secret="disposable-secret-at-least-32-characters",
+                **runtime,
+            )
+        )
     control = SimpleNamespace(
         owner=owners[0],
         calls=[],
@@ -365,7 +377,8 @@ def llm_http(disposable_url):
                 value.pop("labels", None)
             return ProviderResponse(json.dumps(value), input_tokens=100, output_tokens=25)
 
-    app.dependency_overrides[current_owner] = lambda: {"id": str(control.owner)}
+    if guest_limit is None:
+        app.dependency_overrides[current_owner] = lambda: {"id": str(control.owner)}
     project_body = {
         "name": "Commands",
         "industry": "Development",
@@ -376,6 +389,11 @@ def llm_http(disposable_url):
         "hourlyRate": "30.00",
     }
     with TestClient(app) as client:
+        if guest_limit is not None:
+            guest = client.post("/api/auth/guest", json={})
+            assert guest.status_code == 200, guest.text
+            assert guest.json()["guest"] is True
+            control.owner = UUID(guest.json()["user"]["id"])
         database = app.state.database
         store = LlmSQLStore(database.new_uow)
 
@@ -507,6 +525,7 @@ def llm_http(disposable_url):
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app),
                     base_url="http://testserver",
+                    cookies=dict(client.cookies),
                     event_hooks={"response": [disconnect]},
                 ) as sender:
                     with pytest.raises(httpx.ReadError, match="response lost after commit"):
@@ -859,15 +878,110 @@ LEGACY = {
 }
 
 
-def legacy_command(test, draft, action):
+def legacy_fields(draft):
+    reply = draft["draftDocument"]["reply"]
     return {
-        **test.command(draft, action),
         "draftId": draft["id"],
         "projectId": draft["projectId"],
         "request": draft["requestText"],
-        "tone": draft["draftDocument"]["reply"]["tone"],
+        "tone": reply["tone"],
+        "previousReply": reply["text"],
+        "analysis": (draft.get("analysisRun") or {}).get("resultSnapshot") or {},
         "clientLanguage": "es",
     }
+
+
+def legacy_command(test, draft, action):
+    return {**test.command(draft, action), **legacy_fields(draft)}
+
+
+@pytest.mark.parametrize("llm_http", [1], indirect=True)
+def test_guest_quota_does_not_authorize_a_metered_check(llm_http):
+    draft = llm_http.prepare("analyses")
+    path = f"/api/v2/drafts/{draft['id']}/analyses"
+    command = llm_http.command(draft, "analyses")
+    llm_http.app.state.paid_metered_operations = frozenset({"check"})
+    assert llm_http.client.post(path, json=command).status_code == 401
+    assert not llm_http.operation_rows()
+    llm_http.app.state.paid_metered_operations = frozenset()
+    assert llm_http.client.post(path, json=command).status_code == 202
+
+
+@pytest.mark.parametrize(
+    ("action", "llm_http"), list(zip(COMMANDS, (1, 2, 2, 3, 2), strict=True)), indirect=["llm_http"]
+)
+def test_dev1061_d02_all_v2_commands_use_guest_quota(llm_http, action):
+    test = llm_http
+    draft = test.prepare(action)
+    control = test.prepare("analyses")
+    before = len(test.operation_rows())
+    admitted = test.client.post(
+        f"/api/v2/drafts/{draft['id']}/{action}", json=test.command(draft, action)
+    )
+    assert admitted.status_code == 202, admitted.text
+    assert len(test.operation_rows()) == before + 1
+    denied = test.client.post(
+        f"/api/v2/drafts/{control['id']}/analyses", json=test.command(control, "analyses")
+    )
+    assert denied.status_code == 403
+    assert denied.json() == {"error": "errors.guestQuotaExceeded"}
+    assert len(test.operation_rows()) == before + 1
+    assert test.client.get("/api/auth/me").json() == {
+        "user": {"id": str(test.control.owner)},
+        "guest": True,
+    }
+    assert test.client.get(admitted.headers["location"]).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("action", "llm_http"),
+    [("analyses", 1), ("regenerate", 2), ("translate", 2), ("estimate", 3)],
+    indirect=["llm_http"],
+)
+@pytest.mark.parametrize("legacy_first", [False, True])
+def test_dev1061_d03_legacy_and_v2_share_guest_quota(llm_http, action, legacy_first):
+    test = llm_http
+    draft = test.prepare(action)
+    url = f"/api/v2/drafts/{draft['id']}/{action}"
+    calls = [
+        (url, test.command(draft, action)),
+        (LEGACY[action], legacy_command(test, draft, action)),
+    ]
+    if legacy_first:
+        calls.reverse()
+    before = len(test.operation_rows())
+    first, second = [test.client.post(path, json=body) for path, body in calls]
+    assert first.status_code == 202, first.text
+    replay = test.client.post(calls[0][0], json=calls[0][1])
+    assert replay.status_code == 202 and replay.json() == first.json()
+    assert second.status_code == 403, second.text
+    assert second.json() == {"error": "errors.guestQuotaExceeded"}
+    assert len(test.operation_rows()) == before + 1
+
+
+@pytest.mark.parametrize("llm_http", [1], indirect=True)
+def test_dev1061_d04_guest_replay_and_status_after_quota_exhausted(llm_http):
+    test = llm_http
+    draft = test.prepare("analyses")
+    path = f"/api/v2/drafts/{draft['id']}/analyses"
+    command = test.command(draft, "analyses")
+    first = test.post_lost(path, command)
+    assert first.status_code == 202
+    pending = test.client.post(path, json=command)
+    assert pending.status_code == 202 and pending.json() == first.json()
+    assert test.client.portal.call(test.worker().process_one)
+    status = test.read_status(first.headers["location"])
+    assert status["status"] == "succeeded", status
+    before = len(test.control.calls)
+    replay = test.client.post(path, json=command)
+    assert replay.status_code == 200 and replay.json() == status["result"]
+    mismatch = test.client.post(
+        path, json={**command, "expectedRevision": str(int(draft["revision"]) + 1)}
+    )
+    assert mismatch.status_code == 409 and mismatch.json() == {"error": "errors.operationMismatch"}
+    assert len([row for row in test.operation_rows() if row["kind"] != "diagnostic"]) == 1
+    assert not test.client.portal.call(test.worker().process_one)
+    assert len(test.control.calls) == before
 
 
 @pytest.mark.parametrize("action", LEGACY)

@@ -7,7 +7,7 @@ import { featureContext } from '@/shared/ui/feature-context'
 import { withBrowserIdentity } from '@/shared/storage/browser-bootstrap'
 
 const targetHeader = 'X-SCG-Logout-Target'
-export type AuthUser = components['schemas']['UserResponse'] & { logoutTarget?: string }
+export type AuthUser = components['schemas']['UserResponse'] & { logoutTarget?: string; guest?: true }
 
 /** Retain the tab's selection even if the first logout response is lost. */
 export async function sessionResponse<T extends { user: AuthUser }>(path: string, init: RequestInit): Promise<T & { user: AuthUser }> {
@@ -15,6 +15,7 @@ export async function sessionResponse<T extends { user: AuthUser }>(path: string
   const result: T & { user: AuthUser } = await response.json()
   const target = response.headers.get(targetHeader)
   if (target) result.user.logoutTarget = target
+  if ('guest' in result && result.guest === true) result.user.guest = true
   return result
 }
 
@@ -49,12 +50,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const logoutFailed = phase === 'logoutFailed'
   const error = logoutFailed ? (state.target ? ERROR_CODES.logoutFailed : ERROR_CODES.logoutUnconfirmed)
     : phase === 'unavailable' || phase === 'suspended' ? ERROR_CODES.authServiceUnavailable : ''
-  const pending = useRef<Promise<AuthUser | null> | null>(null)
+  const pending = useRef<{ task: Promise<AuthUser | null>; controller: AbortController } | null>(null)
   const signingOut = useRef(false)
   const sessionEvents = useRef<AbortController | null>(null)
   const rejected = useRef(false)
   const replace = useCallback((next: Session) => {
     sessionEpoch.advance(next.user?.id, next.user?.logoutTarget)
+    pending.current?.controller.abort()
     pending.current = null
     rejected.current = false
     // A guest response confirms the exit. Only a verified new identity supersedes it.
@@ -66,13 +68,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (sameSession && !sessionEpoch.requestSignal().aborted) setState(next)
     else replace(next)
   }, [replace])
-  const refresh = useCallback(() => {
+  const refresh = useCallback((recheck = false) => {
     if (signingOut.current) return Promise.resolve(null)
-    if (pending.current) return pending.current
+    if (pending.current && !recheck) return pending.current.task
+    // A check started before the tab regained focus may still describe the old cookie.
+    pending.current?.controller.abort()
+    const controller = new AbortController()
     const run = sessionEpoch.current()
-    const stale = () => signingOut.current || run !== sessionEpoch.current()
+    const stale = () => controller.signal.aborted || signingOut.current || run !== sessionEpoch.current()
     const task = withBrowserIdentity(async () => {
-      const result = await sessionResponse<components['schemas']['AuthResponse']>('/api/auth/me', { cache: 'no-store' })
+      const result = await sessionResponse<components['schemas']['AuthResponse']>('/api/auth/me', { cache: 'no-store', signal: controller.signal })
       return result.user
     }).then(identity => {
       if (stale()) return null
@@ -97,21 +102,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setState(previous => checkingSession(previous, phase, target))
       }
       return null
-    }).finally(() => { if (pending.current === task) pending.current = null })
-    pending.current = task
+    }).finally(() => { if (pending.current?.task === task) pending.current = null })
+    pending.current = { task, controller }
     return task
   }, [adopt])
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => {
     if (logoutFailed) return
-    const focus = () => { void refresh() }
+    const focus = () => { void refresh(true) }
     const recheck = (refused = false) => {
       if (signingOut.current) return
       rejected.current ||= refused
       sessionEpoch.suspend()
-      pending.current = null
       setState(previous => checkingSession(previous, 'checking'))
-      void refresh()
+      void refresh(true)
     }
     const restored = (event: PageTransitionEvent) => {
       if (event.persisted) recheck()

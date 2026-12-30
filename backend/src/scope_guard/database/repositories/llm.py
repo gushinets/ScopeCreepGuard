@@ -637,6 +637,23 @@ class LlmTransactionRepository:
     def __init__(self, session):
         self.session = session
 
+    async def lock_guest_session(self, owner, session_hash):
+        return await self.session.scalar(
+            text(
+                "SELECT expires_at FROM guest_sessions WHERE user_id=:owner "
+                "AND session_hash=:hash FOR UPDATE"
+            ),
+            {"owner": owner, "hash": session_hash},
+        )
+
+    async def guest_operations(self, owner):
+        return await self.session.scalar(
+            text(
+                "SELECT count(*) FROM llm_operations WHERE owner_id=:owner AND kind<>'diagnostic'"
+            ),
+            {"owner": owner},
+        )
+
     async def fence(self, operation):
         # Alias admission holds the project lock and may take an FK key-share lock.
         row = await one(

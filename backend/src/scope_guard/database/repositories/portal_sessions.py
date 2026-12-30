@@ -28,6 +28,13 @@ class PortalOwners:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def create_guest(self) -> UUID:
+        return (
+            await self.session.execute(
+                text("INSERT INTO users(is_guest) VALUES(true) RETURNING id")
+            )
+        ).scalar_one()
+
     async def resolve(self, tenant_id: str, region: str, portal_user_id: UUID) -> tuple[UUID, bool]:
         """Return the internal owner for a verified triple and whether it was created."""
         parameters = {"tenant": tenant_id, "region": region, "portal_user": portal_user_id}
@@ -64,6 +71,31 @@ class PortalOwners:
 class PortalSessions:
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    async def open_guest_session(
+        self, session_hash: str, user_id: UUID, now: datetime, expires_at: datetime
+    ) -> None:
+        await self.session.execute(
+            text(
+                "INSERT INTO guest_sessions(session_hash,user_id,created_at,expires_at) "
+                "VALUES(:hash,:owner,:now,:expires)"
+            ),
+            {"hash": session_hash, "owner": user_id, "now": now, "expires": expires_at},
+        )
+
+    async def find_guest_session(self, session_hash: str) -> tuple[UUID, datetime] | None:
+        row = (
+            await self.session.execute(
+                text("SELECT user_id,expires_at FROM guest_sessions WHERE session_hash=:hash"),
+                {"hash": session_hash},
+            )
+        ).one_or_none()
+        return (row.user_id, row.expires_at) if row else None
+
+    async def close_guest_session(self, session_hash: str) -> None:
+        await self.session.execute(
+            text("DELETE FROM guest_sessions WHERE session_hash=:hash"), {"hash": session_hash}
+        )
 
     async def begin_attempt(
         self,
@@ -316,6 +348,13 @@ class PortalSessions:
                 "WHERE expires_at<:before ORDER BY expires_at LIMIT :batch)"
             ),
             {"before": now - SESSION_RETENTION, "batch": PURGE_BATCH},
+        )
+        await self.session.execute(
+            text(
+                "DELETE FROM guest_sessions WHERE session_hash IN (SELECT session_hash FROM "
+                "guest_sessions WHERE expires_at<=:now ORDER BY expires_at LIMIT :batch)"
+            ),
+            {"now": now, "batch": PURGE_BATCH},
         )
 
 

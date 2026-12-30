@@ -4,10 +4,13 @@ Every protected request proves its delegation again: a stored session only says
 which Portal credential to introspect, never that access is still allowed.
 """
 
+import re
 import secrets
 from asyncio import CancelledError
 from collections.abc import Callable
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Literal, NotRequired, TypedDict
 from uuid import UUID
 
 from scope_guard.domain.auth.portal import (
@@ -23,6 +26,23 @@ from scope_guard.domain.auth.portal import (
 from scope_guard.domain.auth.validation import AuthError
 from scope_guard.services.auth.ports import PortalPort, PortalWork
 
+GUEST_SESSION_TOKEN = re.compile(r"g_[A-Za-z0-9_-]{43}")
+
+
+@dataclass(frozen=True)
+class GuestSession:
+    owner_id: UUID
+    session_hash: str = field(repr=False)
+
+
+class SessionOwner(TypedDict):
+    id: str
+    guest: NotRequired[Literal[True]]
+
+
+def has_session_token(token: str | None) -> bool:
+    return bool(token and (SESSION_TOKEN.fullmatch(token) or GUEST_SESSION_TOKEN.fullmatch(token)))
+
 
 class AuthService:
     def __init__(
@@ -31,13 +51,40 @@ class AuthService:
         portal: PortalPort | None,
         consumer_id: str,
         clock: Callable[[], datetime],
+        *,
+        guest_enabled: bool = False,
+        guest_ttl_seconds: int = 3600,
     ):
         self.work, self.portal, self.consumer_id, self.clock = work, portal, consumer_id, clock
+        self.guest_enabled = guest_enabled
+        self.guest_ttl = timedelta(seconds=guest_ttl_seconds)
 
     def configured(self) -> tuple[Callable[[], PortalWork], PortalPort]:
         if self.work is None or self.portal is None:
             raise AuthError("errors.requestFailed", 503)
         return self.work, self.portal
+
+    async def start_guest(
+        self, token: str | None
+    ) -> tuple[SessionOwner, str | None, datetime | None]:
+        if not self.guest_enabled:
+            raise AuthError("errors.guestDisabled", 403)
+        work, _ = self.configured()
+        if token and SESSION_TOKEN.fullmatch(token):
+            return await self.owner(token), None, None
+        async with work() as unit:
+            if token and GUEST_SESSION_TOKEN.fullmatch(token):
+                current = await unit.sessions.find_guest_session(digest(token))
+                if current is not None and current[1] > self.clock():
+                    return {"id": str(current[0]), "guest": True}, None, None
+            now = self.clock()
+            expires = now + self.guest_ttl
+            token = "g_" + secrets.token_urlsafe(32)
+            owner = await unit.owners.create_guest()
+            await unit.profiles.create(owner, analytics_excluded=True)
+            await unit.sessions.open_guest_session(digest(token), owner, now, expires)
+            await unit.commit()
+        return {"id": str(owner), "guest": True}, token, expires
 
     async def start(self, browser_hash: str | None, return_to: str) -> tuple[str, UUID]:
         """Bind one short-lived attempt to this browser and return the authorize URL."""
@@ -134,9 +181,8 @@ class AuthService:
                         await unit.profiles.create(owner)
                     else:
                         await unit.profiles.observe(owner)
-                    if isinstance(previous_token, str) and SESSION_TOKEN.fullmatch(previous_token):
-                        # Switching accounts in one browser never leaves the old session usable.
-                        await unit.sessions.close_session(digest(previous_token))
+                    if previous_token and has_session_token(previous_token):
+                        await self._close_token(unit, previous_token)
                     await unit.sessions.close_browser(browser_hash)
                     await unit.sessions.open_session(
                         attempt_id=attempt_id,
@@ -162,23 +208,34 @@ class AuthService:
             await unit.commit()
         return {"id": str(owner)}, token
 
-    async def owner(self, token: str | None) -> dict[str, str]:
+    async def owner(self, token: str | None) -> SessionOwner:
         """Introspect the delegation and return the verified owner, or close access."""
         verified = await self.verified_session(token)
+        if isinstance(verified, GuestSession):
+            return {"id": str(verified.owner_id), "guest": True}
         return {"id": str(verified.owner_id)}
 
-    async def verified_session(self, token: str | None) -> VerifiedSession:
+    async def verified_session(self, token: str | None) -> VerifiedSession | GuestSession:
         try:
             return await self._verified_session(token)
         except PortalUnavailable as error:
             raise AuthError("errors.portalUnavailable", 503, error.retry_after) from None
 
-    async def _verified_session(self, token: str | None) -> VerifiedSession:
-        if not isinstance(token, str) or not SESSION_TOKEN.fullmatch(token):
+    async def _verified_session(self, token: str | None) -> VerifiedSession | GuestSession:
+        if not isinstance(token, str) or not has_session_token(token):
             # An absent or foreign cookie is refused before any dependency is consulted.
             raise AuthError("errors.authRequired", 401)
-        work, portal = self.configured()
         session_hash = digest(token)
+        if GUEST_SESSION_TOKEN.fullmatch(token):
+            if not self.guest_enabled:
+                raise AuthError("errors.authRequired", 401)
+            work, _ = self.configured()
+            async with work() as unit:
+                guest = await unit.sessions.find_guest_session(session_hash)
+            if guest is None or guest[1] <= self.clock():
+                raise AuthError("errors.authRequired", 401)
+            return GuestSession(guest[0], session_hash)
+        work, portal = self.configured()
         now = self.clock()
         async with work() as unit:
             session = await unit.sessions.find_session(session_hash)
@@ -227,8 +284,8 @@ class AuthService:
                 async with unit.savepoint():
                     if browser_hash:
                         await unit.sessions.close_browser(browser_hash)
-                    if isinstance(token, str) and SESSION_TOKEN.fullmatch(token):
-                        await unit.sessions.close_session(digest(token))
+                    if token and has_session_token(token):
+                        await self._close_token(unit, token)
             except (Exception, CancelledError):
                 # Keep the cancellation even if deleting the session failed.
                 await unit.commit()
@@ -245,7 +302,15 @@ class AuthService:
             if attempt_id is not None:
                 await unit.sessions.revoke_attempt(browser_hash, attempt_id)
             await unit.sessions.close_session(session_hash)
+            await unit.sessions.close_guest_session(session_hash)
             await unit.commit()
+
+    @staticmethod
+    async def _close_token(unit: PortalWork, token: str) -> None:
+        if GUEST_SESSION_TOKEN.fullmatch(token):
+            await unit.sessions.close_guest_session(digest(token))
+        else:
+            await unit.sessions.close_session(digest(token))
 
     async def _close(self, work: Callable[[], PortalWork], session_hash: str) -> None:
         async with work() as unit:

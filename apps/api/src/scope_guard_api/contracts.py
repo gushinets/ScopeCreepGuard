@@ -50,6 +50,11 @@ class AuthCallbackResponse(WireModel):
 
 class AuthResponse(WireModel):
     user: UserResponse
+    guest: Literal[True] | None = None
+
+
+class AuthModeResponse(WireModel):
+    guest_enabled: bool
 
 
 class ProjectEnvelope(WireModel):

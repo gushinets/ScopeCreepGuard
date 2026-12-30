@@ -265,6 +265,7 @@ PORTAL_TABLES = ("portal_login_attempts", "portal_sessions", "portal_policy_revi
 LLM_ALIAS_REVISION = "0013_llm_command_aliases"
 LLM_COMMAND_REVISION = "0014_llm_command_keys"
 PORTAL_ACCESS_REVISION = "0015_portal_access"
+GUEST_REVISION = "0016_guest_sessions"
 
 PROFILE_TABLES = TABLES + (
     "draft_revisions",
@@ -324,6 +325,7 @@ def verify_profile_schema(
     portal_sessions=False,
     command_revision=None,
     portal_access=False,
+    guest_sessions=False,
 ) -> None:
     verify_managed_schema(connection)
     expected = json.loads(
@@ -358,6 +360,11 @@ def verify_profile_schema(
         access_tables = json.loads(catalog.read_text(encoding="utf-8"))
         command_tables += tuple(access_tables)
         expected["tables"].update(access_tables)
+    if guest_sessions:
+        catalog = Path(__file__).with_name(f"{GUEST_REVISION}_schema.json")
+        guest_tables = json.loads(catalog.read_text(encoding="utf-8"))["tables"]
+        command_tables += tuple(guest_tables.keys() - expected["tables"].keys())
+        expected["tables"].update(guest_tables)
     if nonblocking:
         for constraint in expected["tables"]["llm_operations"]["constraints"]:
             if constraint["name"] == "llm_operations_kind_check":
@@ -404,8 +411,10 @@ def verify_llm_schema(connection: Connection) -> None:
     revisions = (
         connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
     )
-    if revisions == [PORTAL_ACCESS_REVISION]:
+    if revisions == [GUEST_REVISION]:
         verify_runtime_schema(connection)
+    elif revisions == [PORTAL_ACCESS_REVISION]:
+        verify_portal_access_schema(connection)
     elif revisions == [LLM_COMMAND_REVISION]:
         verify_command_schema(connection)
     elif revisions == [LLM_ALIAS_REVISION]:
@@ -430,8 +439,12 @@ def verify_llm_schema(connection: Connection) -> None:
 
 def verify_nonblocking_schema(connection):
     revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    if revision == LLM_COMMAND_REVISION:
+    if revision == GUEST_REVISION:
         verify_runtime_schema(connection)
+    elif revision == PORTAL_ACCESS_REVISION:
+        verify_portal_access_schema(connection)
+    elif revision == LLM_COMMAND_REVISION:
+        verify_command_schema(connection)
     elif revision == LLM_ALIAS_REVISION:
         verify_alias_schema(connection)
     elif revision == PORTAL_REVISION:
@@ -514,20 +527,29 @@ def verify_alias_schema(connection: Connection) -> None:
 REVISION_VALIDATORS[LLM_ALIAS_REVISION] = verify_alias_schema
 
 
-def verify_command_schema(connection: Connection) -> None:
-    verify_profile_schema(connection, portal_sessions=True, command_revision=LLM_COMMAND_REVISION)
-
-
 def verify_runtime_schema(connection: Connection) -> None:
+    verify_command_schema(connection, revision=GUEST_REVISION)
+
+
+def verify_portal_access_schema(connection: Connection) -> None:
+    verify_command_schema(connection, revision=PORTAL_ACCESS_REVISION)
+
+
+def verify_command_schema(connection: Connection, *, revision: str = LLM_COMMAND_REVISION) -> None:
     if connection.exec_driver_sql("SELECT to_regclass('public.alembic_version')").scalar() is None:
         raise SchemaCompatibilityError([SchemaDifference("missing_alembic_revision")])
     revisions = connection.exec_driver_sql("SELECT version_num FROM public.alembic_version")
-    if revisions.scalars().all() != [PORTAL_ACCESS_REVISION]:
-        raise SchemaCompatibilityError([SchemaDifference("expected_" + PORTAL_ACCESS_REVISION)])
+    if revisions.scalars().all() != [revision]:
+        raise SchemaCompatibilityError([SchemaDifference("expected_" + revision)])
     verify_profile_schema(
-        connection, portal_sessions=True, command_revision=LLM_COMMAND_REVISION, portal_access=True
+        connection,
+        portal_sessions=True,
+        command_revision=LLM_COMMAND_REVISION,
+        portal_access=revision in (PORTAL_ACCESS_REVISION, GUEST_REVISION),
+        guest_sessions=revision == GUEST_REVISION,
     )
 
 
 REVISION_VALIDATORS[LLM_COMMAND_REVISION] = verify_command_schema
-REVISION_VALIDATORS[PORTAL_ACCESS_REVISION] = verify_runtime_schema
+REVISION_VALIDATORS[PORTAL_ACCESS_REVISION] = verify_portal_access_schema
+REVISION_VALIDATORS[GUEST_REVISION] = verify_runtime_schema

@@ -22,7 +22,15 @@ from portal_double import (
     PortalDouble,
     pkce_challenge,
 )
-from portal_stand import START, Clock, portal_app, portal_settings, sign_in
+from portal_stand import (
+    START,
+    Clock,
+    portal_app,
+    portal_settings,
+    saved_draft,
+    sign_in,
+    start_guest,
+)
 from scope_guard_api.main import create_app
 
 from scope_guard.database.repositories.portal_sessions import ATTEMPT_TTL, PortalSessions, digest
@@ -199,6 +207,365 @@ CARD = {
 }
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dev1061_a04_public_entry_has_no_side_effects(disposable_url, enabled):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=enabled) as (stand, client):
+            for cookies in ({}, {"Cookie": "scg_session=" + "a" * 43}):
+                for _ in range(2):
+                    response = await client.get("/api/auth/entry", headers=cookies)
+                    assert response.status_code == 200
+                    assert response.json() == {"guestEnabled": enabled}
+                    assert response.headers["cache-control"] == "no-store"
+                    assert "set-cookie" not in response.headers
+            assert not stand.double.calls
+            for table in ("users", "profiles", "guest_sessions", "portal_sessions"):
+                assert await stand.scalar(f"SELECT count(*) FROM {table}") == 0
+            if enabled:
+                await start_guest(client)
+            else:
+                assert (await stand.login(client, stand.double.account())).status_code == 200
+            count = len(stand.double.calls)
+            response = await client.get("/api/auth/entry")
+            assert response.json() == {"guestEnabled": enabled}
+            assert response.headers["cache-control"] == "no-store"
+            assert "set-cookie" not in response.headers
+            assert len(stand.double.calls) == count
+            assert await stand.scalar("SELECT count(*) FROM users") == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("production", [False, True])
+def test_dev1061_c01_guest_is_explicit_and_resumes(disposable_url, production):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(
+            disposable_url, guest_enabled=True, base_url="https://test", production=production
+        ) as (stand, client):
+            assert (await client.get("/api/auth/me")).json() == {"error": "errors.authRequired"}
+            started = await start_guest(client)
+            owner = started.json()
+            cookie = started.headers["set-cookie"]
+            token = client.cookies["scg_session"]
+            assert not OPAQUE.fullmatch(token)
+            for part in ("HttpOnly", "SameSite=lax", "Path=/", "Max-Age=3600"):
+                assert part in cookie
+            assert ("Secure" in cookie) is production
+            stand.clock.advance(10)
+            repeat = await start_guest(client)
+            me = await client.get("/api/auth/me")
+            for response in (started, repeat, me):
+                assert response.json() == owner
+                assert response.headers["cache-control"] == "no-store"
+            assert client.cookies["scg_session"] == token
+            if "set-cookie" in repeat.headers:
+                assert int(re.search(r"Max-Age=(\d+)", repeat.headers["set-cookie"])[1]) <= 3590
+            for table in ("users", "profiles", "guest_sessions"):
+                assert await stand.scalar(f"SELECT count(*) FROM {table}") == 1
+            assert not stand.double.calls
+
+    asyncio.run(exercise())
+
+
+def test_dev1061_c03_no_other_browser_value_authorizes_access(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True, workflow_v2=True) as (
+            stand,
+            client,
+        ):
+            owner = (await start_guest(client)).json()["user"]["id"]
+            await stand.start(client)
+            assert (await client.post("/api/v2/session/interaction")).status_code == 204
+            assert await stand.scalar("SELECT count(*) FROM product_sessions") == 1
+            token = client.cookies["scg_session"]
+            for bad in (
+                None,
+                token[:-2] + ("a" if token[-2] != "a" else "b") + token[-1],
+                "a" * 43,
+            ):
+                cookies = {"scg_browser": client.cookies["scg_browser"]}
+                if bad is not None:
+                    cookies["scg_session"] = bad
+                async with stand.browser(**cookies) as stranger:
+                    for path in ("/api/auth/me", "/api/v2/projects"):
+                        response = await stranger.get(path, headers={"X-SCG-Owner": owner})
+                        assert response.status_code == 401
+                        assert response.json() == {"error": "errors.authRequired"}
+                        assert "set-cookie" not in response.headers
+            assert await stand.scalar("SELECT count(*) FROM guest_sessions") == 1
+
+    asyncio.run(exercise())
+
+
+def test_dev1061_c04_server_expiry_boundary(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(
+            disposable_url,
+            guest_enabled=True,
+            guest_ttl_seconds=60,
+            workflow_v2=True,
+            llm_workflow=True,
+            openai_model="gpt-5.4-nano",
+            llm_input_rate_bound=".000001",
+            llm_output_rate_bound=".000002",
+        ) as (stand, client):
+            owner = (await start_guest(client)).json()
+            token = client.cookies["scg_session"]
+            draft = await saved_draft(client, CARD, "Can you add two more pages?")
+            stand.clock.advance(59)
+            assert (await client.get("/api/auth/me")).json() == owner
+            for _ in range(2):
+                stand.clock.advance(1)
+                async with stand.browser(scg_session=token) as stale:
+                    assert (await stale.get("/api/auth/me")).status_code == 401
+                    refused = await stale.post(
+                        f"/api/v2/drafts/{draft['id']}/analyses",
+                        json={
+                            "operationId": str(uuid4()),
+                            "expectedRevision": draft["revision"],
+                            "locale": "en",
+                        },
+                    )
+                    assert refused.status_code == 401
+                    assert refused.json() == {"error": "errors.authRequired"}
+            assert await stand.scalar("SELECT count(*) FROM llm_operations") == 0
+
+    asyncio.run(exercise())
+
+
+def test_dev1061_c07_only_confirmed_portal_login_replaces_guest(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            guest = (await start_guest(client)).json()
+            token = client.cookies["scg_session"]
+            async with stand.browser() as other:
+                g2 = (await start_guest(other)).json()
+                signed_in = await stand.login(client, stand.double.account())
+                owner = signed_in.json()["user"]
+                assert signed_in.status_code == 200 and owner != guest["user"]
+                attempt = await client.post("/api/auth/guest", json={})
+                assert attempt.status_code in (200, 409)
+                assert (await client.get("/api/auth/me")).json() == {"user": owner}
+                assert (await other.get("/api/auth/me")).json() == g2
+            async with stand.browser(scg_session=token) as stale:
+                assert (await stale.get("/api/auth/me")).status_code == 401
+            assert await stand.scalar("SELECT count(*) FROM profiles") == 3
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failure", ["start", "state", "code", "timeout", "introspect", "write"])
+def test_dev1061_c08_failed_callback_preserves_existing_guest(disposable_url, monkeypatch, failure):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            guest = (await start_guest(client)).json()
+            if failure == "start":
+
+                async def fail_start(*args, **kwargs):
+                    raise RuntimeError("controlled attempt failure")
+
+                monkeypatch.setattr(PortalSessions, "begin_attempt", fail_start)
+                response = await client.post("/api/auth/start", json={})
+                assert response.status_code == 500
+                assert response.json() == {"error": "errors.requestFailed"}
+                assert not stand.double.calls
+                assert not await stand.scalar("SELECT count(*) FROM portal_login_attempts")
+                assert (await client.get("/api/auth/me")).json() == guest
+                return
+            begin = await stand.start(client)
+            code, state = stand.double.authorize(
+                begin.json()["authorizeUrl"], stand.double.account()
+            )
+            expected = (401, "errors.portalLoginInvalid")
+            if failure == "state":
+                state = "s" * 43
+            elif failure == "code":
+                stand.double.fail_next(
+                    EXCHANGE_PATH, status=401, code="backend_session_code_invalid"
+                )
+            elif failure == "introspect":
+                stand.double.fail_next(
+                    INTROSPECT_PATH, status=503, retry_after=7, code="backend_session_unavailable"
+                )
+                expected = (503, "errors.portalUnavailable")
+            elif failure == "timeout":
+
+                async def time_out(path):
+                    if path == INTROSPECT_PATH:
+                        raise httpx.ReadTimeout("controlled deadline")
+
+                stand.double.on_answer = time_out
+                expected = (503, "errors.portalUnavailable")
+            else:
+
+                async def fail(*args, **kwargs):
+                    raise RuntimeError("synthetic transaction failure")
+
+                monkeypatch.setattr(PortalSessions, "open_session", fail)
+                expected = (500, "errors.requestFailed")
+            response = await client.post("/api/auth/callback", json={"code": code, "state": state})
+            assert (response.status_code, response.json()["error"]) == expected
+            if failure == "introspect":
+                assert response.headers["retry-after"] == "7"
+            assert "set-cookie" not in response.headers
+            assert (await client.get("/api/auth/me")).json() == guest
+            assert await stand.scalar("SELECT count(*) FROM users") == 1
+            assert await stand.scalar(SESSIONS) == 0
+            if failure != "state":
+                calls = stand.double.count(EXCHANGE_PATH)
+                replay = await client.post(
+                    "/api/auth/callback", json={"code": code, "state": state}
+                )
+                assert replay.status_code == 401
+                assert stand.double.count(EXCHANGE_PATH) == calls
+
+    asyncio.run(exercise())
+
+
+def test_dev1061_c10_guest_logout_is_idempotent(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            await start_guest(client)
+            token = client.cookies["scg_session"]
+            for _ in range(2):
+                response = await client.post("/api/auth/logout")
+                assert response.status_code == 200 and response.json() == {"ok": True}
+                assert any(
+                    "scg_session=" in value and "Max-Age=0" in value
+                    for value in response.headers.get_list("set-cookie")
+                )
+            async with stand.browser(scg_session=token) as stale:
+                assert (await stale.get("/api/auth/me")).status_code == 401
+
+    asyncio.run(exercise())
+
+
+def test_dev1061_c10_signed_retry_revokes_only_the_original_guest(disposable_url, monkeypatch):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            guest = await start_guest(client)
+            token = client.cookies["scg_session"]
+            selection = {"X-SCG-Logout-Target": guest.headers["X-SCG-Logout-Target"]}
+
+            async def fail(*args, **kwargs):
+                raise RuntimeError("controlled rollback")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PortalSessions, "close_guest_session", fail)
+                failed = await client.post("/api/auth/logout", headers=selection)
+            assert failed.status_code == 503
+            assert failed.json() == {"error": "errors.requestFailed"}
+            a = (await stand.login(client, stand.double.account())).json()["user"]
+            async with stand.browser(scg_session=client.cookies["scg_session"]) as stranger:
+                assert (
+                    await stranger.post("/api/auth/logout", headers=selection)
+                ).status_code == 400
+                assert (await stranger.get("/api/auth/me")).json() == {"user": a}
+            repeat = await client.post("/api/auth/logout", headers=selection)
+            assert repeat.status_code == 200 and repeat.json() == {"ok": True, "checkSession": True}
+            assert (await client.get("/api/auth/me")).json() == {"user": a}
+            async with stand.browser(scg_session=token) as stale:
+                assert (await stale.get("/api/auth/me")).status_code == 401
+
+    asyncio.run(exercise())
+
+
+def test_dev1061_c11_guest_callback_consumed_once_under_parallel_delivery(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True) as (stand, client):
+            await start_guest(client)
+            token = client.cookies["scg_session"]
+            begin = await stand.start(client)
+            code, state = stand.double.authorize(
+                begin.json()["authorizeUrl"], stand.double.account()
+            )
+            results = await asyncio.gather(
+                *[
+                    client.post("/api/auth/callback", json={"code": code, "state": state})
+                    for _ in range(2)
+                ]
+            )
+            assert sorted(value.status_code for value in results) == [200, 401]
+            refused = next(value for value in results if value.status_code == 401)
+            assert "set-cookie" not in refused.headers
+            assert stand.double.count(EXCHANGE_PATH) == stand.double.count(INTROSPECT_PATH) == 1
+            async with stand.browser(scg_session=token) as stale:
+                assert (await stale.get("/api/auth/me")).status_code == 401
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_dev1061_c09_guest_mode_does_not_replace_portal_authority(disposable_url, method):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True, workflow_v2=True) as (
+            stand,
+            client,
+        ):
+            for reason in ("expired", "revoked", "owner", "consumer", "revision", "unavailable"):
+                account = stand.double.account(revision=2)
+                signed_in = await stand.login(client, account)
+                assert signed_in.status_code == 200
+                before = stand.double.count(INTROSPECT_PATH)
+                if reason == "expired":
+                    stand.clock.advance(DELEGATION_TTL.total_seconds() + 1)
+                elif reason == "revoked":
+                    stand.double.revoke(account)
+                elif reason == "owner":
+                    account.user_id = uuid4()
+                elif reason == "consumer":
+                    stand.double.consumer_id = "foreign-demo"
+                elif reason == "revision":
+                    stand.double.set_revision(account, 1)
+                else:
+                    stand.double.fail_next(
+                        INTROSPECT_PATH, status=503, code="backend_session_unavailable"
+                    )
+                response = (
+                    await client.get("/api/auth/me")
+                    if method == "GET"
+                    else await client.post(
+                        "/api/v2/projects", json={**CARD, "operationId": str(uuid4())}
+                    )
+                )
+                stand.double.consumer_id = CONSUMER_ID
+                if reason in ("expired", "revoked", "owner"):
+                    assert response.status_code == 401
+                    assert response.json() == {"error": "errors.authRequired"}
+                else:
+                    assert response.status_code == 503
+                    assert response.json() == {"error": "errors.portalUnavailable"}
+                assert stand.double.count(INTROSPECT_PATH) == before + (reason != "expired")
+                if reason == "unavailable":
+                    assert (await client.get("/api/auth/me")).json() == {
+                        "user": signed_in.json()["user"]
+                    }
+            for table in ("guest_sessions", "projects", "llm_operations", "provider_calls"):
+                assert await stand.scalar(f"SELECT count(*) FROM {table}") == 0
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("reason", ["logout", "expired", "revoked", "owner", "unavailable"])
 @pytest.mark.parametrize("method", ["POST", "GET"])
 def test_a12_portal_authority_is_rechecked_for_admitted_operations(disposable_url, reason, method):
@@ -218,28 +585,13 @@ def test_a12_portal_authority_is_rechecked_for_admitted_operations(disposable_ur
             assert signed_in.status_code == 200
             assert stand.double.count(EXCHANGE_PATH) == stand.double.count(INTROSPECT_PATH) == 1
             owner = signed_in.json()["user"]["id"]
-            project = await client.post(
-                "/api/v2/projects", json={**CARD, "operationId": str(uuid4())}
-            )
-            assert project.status_code == 201, project.text
-            project_id = project.json()["project"]["id"]
-            draft = (await client.get(f"/api/v2/projects/{project_id}/draft")).json()["draft"]
-            url = f"/api/v2/drafts/{draft['id']}"
-            saved = await client.put(
-                url,
-                json={
-                    "operationId": str(uuid4()),
-                    "expectedRevision": draft["revision"],
-                    "changes": {"requestText": "Can you add two more pages?"},
-                },
-            )
-            assert saved.status_code == 200, saved.text
+            draft = await saved_draft(client, CARD, "Can you add two more pages?")
+            url = f"/api/v2/drafts/{draft['id']}/analyses"
             command = {
                 "operationId": str(uuid4()),
-                "expectedRevision": saved.json()["draft"]["revision"],
+                "expectedRevision": draft["revision"],
                 "locale": "en",
             }
-            url += "/analyses"
             admitted = await client.post(url, json=command)
             assert admitted.status_code == 202, admitted.text
             assert stand.double.count(INTROSPECT_PATH) == 5
@@ -1838,21 +2190,37 @@ def test_production_session_cookie_is_secure_and_opaque(disposable_url):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("interrupt", ["logout", "replace", "expire"])
-def test_callback_rechecks_authority_after_exchange(disposable_url, interrupt):
+@pytest.mark.parametrize(
+    ("interrupt", "guest"),
+    [
+        ("logout", False),
+        ("replace", False),
+        ("expire", False),
+        pytest.param("logout", True, id="dev1061_c11_guest_logout"),
+        pytest.param("replace", True, id="dev1061_c11_guest_replace"),
+    ],
+)
+def test_callback_rechecks_authority_after_exchange(disposable_url, interrupt, guest):
     prepare_alembic(disposable_url, target="head")
 
     async def exercise():
-        async with portal_app(disposable_url) as (stand, client):
+        async with portal_app(disposable_url, guest_enabled=guest) as (stand, client):
+            if guest:
+                await start_guest(client)
+                old_token = client.cookies["scg_session"]
+
+            replacement = None
 
             async def interrupt_exchange(path):
-                if path != INTROSPECT_PATH:
+                nonlocal replacement
+                if path != (EXCHANGE_PATH if guest else INTROSPECT_PATH):
                     return
                 stand.double.on_answer = None
                 if interrupt == "logout":
                     assert (await client.post("/api/auth/logout")).status_code == 200
                 elif interrupt == "replace":
-                    assert (await stand.login(client, stand.double.account())).status_code == 200
+                    replacement = await stand.login(client, stand.double.account())
+                    assert replacement.status_code == 200
                 else:
                     stand.clock.advance(DELEGATION_TTL.total_seconds() + 1)
 
@@ -1861,7 +2229,19 @@ def test_callback_rechecks_authority_after_exchange(disposable_url, interrupt):
             assert late.status_code == 401
             assert "set-cookie" not in late.headers
             assert await stand.scalar(SESSIONS) == int(interrupt == "replace")
-            assert await stand.scalar("SELECT count(*) FROM users") == int(interrupt == "replace")
+            assert await stand.scalar("SELECT count(*) FROM users") == int(guest) + int(
+                interrupt == "replace"
+            )
+            if guest:
+                assert late.json() == {"error": "errors.portalLoginInvalid"}
+                async with stand.browser(scg_session=old_token) as stale:
+                    assert (await stale.get("/api/auth/me")).status_code == 401
+                current = await client.get("/api/auth/me")
+                if replacement is None:
+                    assert current.status_code == 401
+                else:
+                    assert current.status_code == 200
+                    assert current.json() == {"user": replacement.json()["user"]}
 
     asyncio.run(exercise())
 

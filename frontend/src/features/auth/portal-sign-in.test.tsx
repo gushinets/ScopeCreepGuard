@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router'
 import { LocalizationProvider } from '@/shared/i18n/provider'
@@ -32,6 +32,43 @@ const started = (fetcher: ReturnType<typeof serve>) => fetcher.mock.calls.filter
 beforeEach(() => { document.cookie = 'locale=en; Path=/' })
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); document.cookie = 'locale=; Max-Age=0; Path=/' })
 
+it.each([true, false, 'false', 'unavailable', 'offline'])('DEV-1061 E01 uses only a positive mode response (%s)', async mode => {
+  let release!: (response: Response) => void
+  let disconnect!: () => void
+  const entry = new Promise<Response>((resolve, reject) => {
+    release = resolve
+    disconnect = () => reject(new TypeError('offline'))
+  })
+  const fetcher = serve(path => {
+    if (path === '/api/auth/entry') return entry
+    if (path === '/api/auth/guest') return new Promise<Response>(() => {})
+    return guest(path)
+  })
+  const start = () => screen.queryByRole('button', { name: 'Start without registering' })
+  const requests = () => fetcher.mock.calls.filter(([path]) => path === '/api/auth/guest')
+  renderSignIn()
+  await screen.findByRole('status', { name: 'Checking sign-in options' })
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/auth/entry', expect.anything()))
+  expect(start()).toBeNull()
+  expect(requests()).toHaveLength(0)
+  await act(async () => {
+    if (mode === 'offline') disconnect()
+    else if (mode === 'unavailable') release(Response.json({}, { status: 503 }))
+    else release(Response.json({ guestEnabled: mode }))
+  })
+  if (mode === true) {
+    const action = await screen.findByRole('button', { name: 'Start without registering' })
+    expect(requests()).toHaveLength(0)
+    fireEvent.click(action)
+    fireEvent.click(action)
+    expect(requests()).toHaveLength(1)
+  } else {
+    expect(start()).toBeNull()
+    expect(requests()).toHaveLength(0)
+    await screen.findByRole('button', { name: en.auth.portalAction })
+  }
+})
+
 it('asks its own API for the Portal page and leaves the application for it', async () => {
   const fetcher = serve(path => path === '/api/auth/start' ? Response.json({ authorizeUrl: AUTHORIZE }) : guest(path))
   const leave = renderSignIn('/login?returnTo=/history')
@@ -60,14 +97,15 @@ it('waits for the start answer without sending a second request', async () => {
   await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
 })
 
-it('keeps the visitor here, explains a Portal outage and returns focus to the action', async () => {
+it('DEV-1061 E06 keeps the visitor here, explains a Portal outage and returns focus to the action', async () => {
   let attempt = 0
   const fetcher = serve(path => path === '/api/auth/start'
     ? (++attempt === 1
       ? Response.json({ error: 'errors.portalUnavailable' }, { status: 503, headers: { 'Retry-After': '30' } })
       : Response.json({ authorizeUrl: AUTHORIZE }))
-    : guest(path))
+    : path === '/api/auth/entry' ? Response.json({ guestEnabled: true }) : guest(path))
   const leave = renderSignIn()
+  await screen.findByRole('button', { name: en.auth.guestAction })
   fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
   expect((await screen.findByRole('alert')).textContent).toBe(en.errors.portalUnavailable)
   const retry = screen.getByRole('button', { name: en.auth.portalRetry })
@@ -76,6 +114,7 @@ it('keeps the visitor here, explains a Portal outage and returns focus to the ac
   fireEvent.click(retry)
   await waitFor(() => expect(leave).toHaveBeenCalledTimes(1))
   expect(started(fetcher)).toHaveLength(2)
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
 })
 
 it.each([

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from integration.support import prepare_alembic
+from portal_stand import portal_app, start_guest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
@@ -390,6 +391,100 @@ def test_owner_rows_hold_either_a_portal_identity_or_local_history(disposable_ur
             )
     finally:
         engine.dispose()
+
+
+def test_dev1061_b03_guest_identity_constraints(disposable_url):
+    prepare_alembic(disposable_url, target="head")
+    engine = create_engine(normalize_url(disposable_url))
+    with engine.begin() as connection:
+        guest = connection.exec_driver_sql(
+            "INSERT INTO users(is_guest) VALUES (true) RETURNING id"
+        ).scalar_one()
+        portal_user = uuid4()
+        account = connection.exec_driver_sql(
+            "INSERT INTO users(portal_tenant_id,portal_region,portal_user_id) "
+            "VALUES (%s,%s,%s) RETURNING id",
+            (TENANT, REGION, portal_user),
+        ).scalar_one()
+        for field, value in (
+            ("email", "guest@example.test"),
+            ("password_hash", "fixture"),
+            ("portal_user_id", uuid4()),
+        ):
+            with pytest.raises(IntegrityError), connection.begin_nested():
+                connection.exec_driver_sql(
+                    f"INSERT INTO users(is_guest,{field}) VALUES (true,%s)", (value,)
+                )
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.exec_driver_sql(
+                "INSERT INTO guest_sessions(session_hash,user_id,created_at,expires_at) "
+                "VALUES (%s,%s,%s,%s)",
+                (digest("fixture"), account, NOW, NOW + timedelta(hours=1)),
+            )
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.exec_driver_sql(
+                SESSION_INSERT,
+                (
+                    digest("fixture"),
+                    TOKEN,
+                    guest,
+                    CONSUMER,
+                    TENANT,
+                    REGION,
+                    portal_user,
+                    NOW,
+                    NOW + timedelta(hours=1),
+                ),
+            )
+    engine.dispose()
+
+
+def test_dev1061_b04_guest_creation_rolls_back_related_rows(disposable_url, monkeypatch, caplog):
+    prepare_alembic(disposable_url, target="head")
+
+    async def exercise():
+        async with portal_app(disposable_url, guest_enabled=True, workflow_v2=True) as (
+            stand,
+            client,
+        ):
+            first = (await start_guest(client)).json()["user"]["id"]
+            tables = ("users", "profiles", "profile_preferences", "guest_sessions")
+            for repository, method in (
+                (Profiles, "create"),
+                (PortalSessions, "open_guest_session"),
+            ):
+                original = getattr(repository, method)
+
+                async def fail_after_write(*args, original=original, **kwargs):
+                    await original(*args, **kwargs)
+                    raise RuntimeError("controlled rollback")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(repository, method, fail_after_write)
+                    async with stand.browser() as other:
+                        refused = await other.post("/api/auth/guest", json={})
+                        assert refused.status_code == 500
+                        assert "scg_session" not in other.cookies
+                assert [
+                    await stand.scalar(f"SELECT count(*) FROM {table}") for table in tables
+                ] == [1] * 4
+            async with stand.browser() as other:
+                second = (await start_guest(other)).json()["user"]["id"]
+                assert first != second
+                stored = await stand.one(
+                    "SELECT session_hash,expires_at FROM guest_sessions WHERE user_id=:id",
+                    {"id": second},
+                )
+                token = other.cookies["scg_session"]
+                assert stored["session_hash"] == digest(token)
+                assert token not in caplog.text
+                assert stored["expires_at"] == NOW + timedelta(hours=1)
+                assert (await other.get("/api/v2/profile/onboarding")).json() == {
+                    "status": "not_started",
+                    "step": 0,
+                }
+
+    asyncio.run(exercise())
 
 
 def test_sessions_bind_only_to_a_portal_owner(disposable_url):

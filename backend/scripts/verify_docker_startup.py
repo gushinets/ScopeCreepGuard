@@ -429,6 +429,24 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
             if service != "backend":
                 assert PORTAL_KEY not in json.dumps(definition), service
         verify_portal_environment("docker-compose.dokploy.yml")
+        # DEV-1061 A03: both entry modes use the same backend-only settings.
+        guest_settings = {
+            "SCOPE_GUARD_GUEST_ENABLED": "false",
+            "SCOPE_GUARD_GUEST_MAX_OPERATIONS": "1",
+            "SCOPE_GUARD_GUEST_TTL_SECONDS": "60",
+        }
+        for enabled in ("false", "true"):
+            guest_settings["SCOPE_GUARD_GUEST_ENABLED"] = enabled
+            environment.update(guest_settings)
+            for entrypoint in ("compose.yaml", "docker-compose.dokploy.yml"):
+                services = config(entrypoint)["services"]
+                for setting, value in guest_settings.items():
+                    assert str(services["backend"]["environment"][setting]).lower() == value
+                    for role in services.keys() - {"backend"}:
+                        assert setting not in json.dumps(services[role])
+                verify_portal_environment(entrypoint)
+        for setting in guest_settings:
+            environment.pop(setting)
         assert production["services"]["llm-worker"]["environment"][review_flag] == "false"
         environment[review_flag] = "true"
         assert (
@@ -647,7 +665,7 @@ def verify(*, api_image, frontend_image, worker_image, config_only=False, compos
                 == mounts
             )
             head = sql("SELECT version_num FROM alembic_version")
-            assert head == "0015_portal_access"
+            assert head == "0016_guest_sessions"
             assert "migration_complete" in logs()
             # Migration may have been rerun as a no-op by later component commands.
             assert "migration_start" in logs()

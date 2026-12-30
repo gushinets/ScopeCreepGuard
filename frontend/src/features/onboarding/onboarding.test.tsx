@@ -4,10 +4,15 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { IntlProvider } from 'use-intl'
 import { sessionEpoch } from '@/shared/api/session-epoch'
 import en from '@/shared/i18n/messages/en.json'
+import { SessionProvider } from '@/features/auth'
+import { createMemoryRouter, RouterProvider } from 'react-router'
+import { routes } from '@/app/router'
+import { LocalizationProvider } from '@/shared/i18n/provider'
+import { workflowFixture } from '@/test/workflow-fixture'
 import { OnboardingProvider, OnboardingGuide, OnboardingSlot, SkipOnboarding, useOnboarding } from './index'
 import { useEffect } from 'react'
 
-afterEach(() => { cleanup(); sessionEpoch.advance(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => { cleanup(); document.cookie = 'locale=; Max-Age=0; Path=/'; sessionStorage.clear(); sessionEpoch.advance(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 function Actions() {
   const { send } = useOnboarding()
@@ -27,6 +32,89 @@ function ResultTabs() {
 function mountResults() {
   return render(<IntlProvider locale="en" messages={en}><OnboardingProvider><ResultTabs /></OnboardingProvider></IntlProvider>)
 }
+
+function mountOwner() {
+  document.cookie = 'locale=en; Path=/'
+  const router = createMemoryRouter(routes, { initialEntries: ['/'] })
+  return render(<LocalizationProvider><SessionProvider><RouterProvider router={router} /></SessionProvider></LocalizationProvider>)
+}
+
+it.each([true, false])('DEV-1061 E07 follows the guide in the workspace for a guest or Portal owner (%s)', async guest => {
+  const { fetcher, state, draft } = workflowFixture()
+  state.projects = []
+  state.owner = guest ? 'G1' : 'A'
+  const fallback = fetcher.getMockImplementation()!
+  const events: string[] = []
+  fetcher.mockImplementation(async (input, init) => {
+    const path = String(input)
+    if (path === '/api/auth/me') return Response.json({ user: { id: state.owner }, ...(guest ? { guest: true } : {}) })
+    if (path === '/api/v2/profile/onboarding') {
+      expect(new Headers(init?.headers).get('X-SCG-Owner')).toBe(state.owner)
+      if (init?.method === 'POST') events.push(JSON.parse(String(init.body)).event)
+      return Response.json({ status: events.length === 4 ? 'completed' : events.length ? 'in_progress' : 'not_started', step: events.length })
+    }
+    if (path.endsWith('/analyses')) {
+      const current = state.drafts.get('d2')!
+      current.revision = String(BigInt(current.revision) + 1n)
+      current.analysisRun = draft.analysisRun
+      current.lastAnalysisRunId = draft.lastAnalysisRunId
+      return Response.json({ applied: true, draft: current, analysisRun: current.analysisRun })
+    }
+    return fallback(input, init)
+  })
+  const first = mountOwner()
+  const guide = async (label: string) => {
+    await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain(label))
+  }
+  await guide(en.onboarding.step0Title)
+  fireEvent.click(screen.getByRole('button', { name: en.projects.createFirst }))
+  await guide(en.onboarding.step1Title)
+  for (const [field, value] of Object.entries({ name: 'Website', scope: 'Five pages excluding alerts', startDate: '2026-10-01', hourlyRate: '100' })) {
+    fireEvent.change(document.getElementById('project-' + field)!, { target: { value } })
+  }
+  fireEvent.click(screen.getByRole('button', { name: en.projects.save }))
+  await guide(en.onboarding.step2Title)
+  fireEvent.change(document.getElementById('request-input')!, { target: { value: 'Add email alerts' } })
+  fireEvent.click(screen.getByRole('button', { name: en.check.checkScope }))
+  await guide(en.onboarding.step4Title)
+  fireEvent.click(screen.getByRole('tab', { name: en.result.tabReply }))
+  await guide(en.onboarding.step5Title)
+  fireEvent.click(screen.getByRole('tab', { name: en.result.tabAgreement }))
+  await guide(en.onboarding.step6Title)
+  expect(events).toEqual(['form_opened', 'project_saved', 'check_submitted'])
+  fireEvent.click(screen.getByRole('button', { name: en.onboarding.done }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(events).toEqual(['form_opened', 'project_saved', 'check_submitted', 'result_viewed'])
+  first.unmount()
+  mountOwner()
+  await screen.findByRole('button', { name: en.check.checkScope })
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('DEV-1061 E07 retains a skipped guide on reload and starts independently for the next owner', async () => {
+  let owner = 'G2'
+  const skipped = new Set<string>()
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/auth/me') return Response.json({ user: { id: owner }, ...(owner === 'G2' ? { guest: true } : {}) })
+    if (path === '/api/v2/profile/onboarding') {
+      const id = new Headers(init?.headers).get('X-SCG-Owner')!
+      if (init?.method === 'POST' && JSON.parse(String(init.body)).event === 'skip') skipped.add(id)
+      return Response.json({ status: skipped.has(id) ? 'skipped' : 'not_started', step: 0 })
+    }
+    return Response.json({ projects: [] })
+  }))
+  let app = mountOwner()
+  for (owner of ['G2', 'B']) {
+    if (owner === 'B') fireEvent(window, new Event('focus'))
+    await screen.findByRole('dialog')
+    fireEvent.click(screen.getAllByRole('button', { name: en.onboarding.skip })[0])
+    await waitFor(() => expect(skipped.has(owner)).toBe(true))
+    app.unmount()
+    app = mountOwner()
+    await screen.findByRole('button', { name: en.projects.createFirst })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  }
+})
 
 it('explains actual tab switches with one guide and persists completion only on acknowledgement', async () => {
   let status = 'in_progress'

@@ -48,7 +48,7 @@ server-side client lives in `scope_guard.integrations.anytoolai`; the domain
 module `scope_guard.domain.auth.portal` stays free of transport and persistence
 types. `AuthService` binds one short-lived attempt to a browser, redeems it once
 and introspects the delegation on every protected request. Startup requires
-revision `0015_portal_access` and its complete catalog. Run the existing
+revision `0016_guest_sessions` and its complete catalog. Run the existing
 migration gate before starting the API.
 
 There is no email process, SMTP adapter or local credential store. Historical
@@ -115,6 +115,28 @@ body carries only the delegated user token. A syntactically valid, unissued
 delegation yields `401 backend_parent_authority_invalid` with the correct
 service key and `401 service_unauthorized` with the reverse-direction key. A
 live delegation yields V2 with the user's Portal UUID and a UTC deadline.
+
+### Local live contract checks
+
+Follow the [browser and deployment checklist](../README.md#проверка-двух-путей-входа-с-локальным-portal).
+On a clean Portal register `scope-creep-guard` with `allowed_products=[]` and
+`backend-session:exchange` and `backend-session:introspect`. Supply matching
+tenant, region and callback settings. Keep the two directional keys distinct.
+
+- Verify both readiness endpoints and the SCG entry endpoint. With a synthetic
+  unissued access token, Portal introspection should refuse the credential with
+  the SCG-to-Portal key and refuse service authorization with the reverse key.
+- Verify code issuance, one V2 exchange, immediate introspection and a second
+  introspection on an authenticated project read. Use the reverse key to read
+  `/internal/v1/capability-manifest?tenant_id=anytoolai&region=ru` directly on SCG.
+  The V1 manifest lists the product and its check metric.
+- Compare catalog responses before and after registration and the mode switch.
+  An empty product list stays empty in the isolated registry. In a populated
+  test registry compare product IDs and available cards as well.
+- Use a separate Portal registry with a second authorized test consumer to
+  verify consumer binding. Issue one SCG code with a valid verifier. The other
+  consumer must not redeem it, SCG must redeem it once, and the other consumer
+  must not introspect the resulting delegation.
 
 ### Paid access rollout
 

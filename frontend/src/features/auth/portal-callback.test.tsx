@@ -62,6 +62,7 @@ function renderRoutes(leave: (url: string) => void, entry = CALLBACK_PATH) {
             <Route path={CALLBACK_PATH} element={<PortalCallbackPage />} />
             <Route element={<PublicAuthLayout />}>
               <Route path="/login" element={<PortalSignIn leave={leave} />} />
+              <Route path="/register" element={<PortalSignIn leave={leave} />} />
             </Route>
             <Route path="/" element={<p>workspace home</p>} />
           </Routes>
@@ -79,6 +80,45 @@ afterEach(() => {
   cleanup(); clearCallback(); vi.unstubAllGlobals()
   window.history.replaceState(null, '', '/')
   document.cookie = 'locale=; Max-Age=0; Path=/'
+})
+
+it.each(['/login', '/register'])('DEV-1061 E03 lets an active guest open %s for Portal', async path => {
+  const fetcher = serve(url => {
+    if (url === '/api/auth/me') return Response.json({ user: { id: 'guest' }, guest: true })
+    if (url === '/api/auth/start') return Response.json({ authorizeUrl: AUTHORIZE })
+    return anonymous(url)
+  })
+  const leave = vi.fn()
+  renderRoutes(leave, path)
+  fireEvent.click(await screen.findByRole('button', { name: en.auth.portalAction }))
+  await waitFor(() => expect(leave).toHaveBeenCalledWith(AUTHORIZE))
+  expect(screen.getByTestId('owner').textContent).toBe('guest')
+  expect(fetcher.mock.calls.some(([url]) => url === '/api/auth/guest')).toBe(false)
+})
+
+it.each([200, 401])('DEV-1061 E03 switches from a guest only on a successful callback (%s)', async status => {
+  seed(pair('guest'))
+  let guest = true
+  const fetcher = serve(path => {
+    if (path === '/api/auth/me') return Response.json({ user: { id: guest ? 'guest' : 'A' }, ...(guest ? { guest: true } : {}) })
+    if (path === '/api/auth/callback') {
+      if (status === 401) return Response.json({ error: 'errors.portalLoginInvalid' }, { status })
+      guest = false
+      return Response.json({ user: { id: 'A' }, returnTo: '/' })
+    }
+    return anonymous(path)
+  })
+  renderRoutes(vi.fn())
+  if (status === 401) {
+    fireEvent.click(await screen.findByRole('button', { name: en.auth.portalRetry }))
+    await screen.findByRole('button', { name: en.auth.portalAction })
+    expect(screen.getByTestId('owner').textContent).toBe('guest')
+  } else {
+    await screen.findByText('workspace home')
+    expect(screen.getByTestId('owner').textContent).toBe('A')
+  }
+  expect(exchanged(fetcher)).toHaveLength(1)
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/auth/guest')).toBe(false)
 })
 
 it('exchanges the erased pair once and resumes the saved destination', async () => {

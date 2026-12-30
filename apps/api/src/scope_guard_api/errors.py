@@ -27,6 +27,8 @@ class ErrorCode(StrEnum):
     request_body_invalid = "errors.requestBodyInvalid"
     request_failed = "errors.requestFailed"
     auth_required = "errors.authRequired"
+    guest_disabled = "errors.guestDisabled"
+    guest_quota_exceeded = "errors.guestQuotaExceeded"
     portal_login_invalid = "errors.portalLoginInvalid"
     portal_unavailable = "errors.portalUnavailable"
     paid_access_required = "errors.paidAccessRequired"
